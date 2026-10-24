@@ -492,6 +492,19 @@ def rate_limit_hold(
     return "rate_limit_cooldown" if (now - ended_at) < hold else None
 
 
+def _coerce_infrastructure_cooldown(value, *, default: int) -> int:
+    """A stamped infrastructure cooldown, clamped to ``[60, 3600]``.
+
+    Falls back to ``default`` for absent or unparseable values, so a run recorded
+    before this stamp existed behaves exactly as it did before the change.
+    """
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(60, min(3600, seconds))
+
+
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
     board: Optional[str] = None,
@@ -499,9 +512,10 @@ def check_respawn_guard(
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
     Called per ready/review row before any claim attempt. Priority order:
-    ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
-    refused — no restart-safe scope — or a ``crashed`` one its gateway never
-    admitted, within the cooldown; counted only after too many stalls in a row),
+    ``"infrastructure_cooldown"`` (latest run is a host-caused loss — a
+    ``spawn_failed`` the host refused, no restart-safe scope, or a ``crashed`` one
+    its gateway never admitted / the gateway owner lost mid-run, within the
+    cooldown; counted only after too many stalls in a row),
     ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
     checked BEFORE ``blocker_auth`` because the run's own recorded error is
     quota-flavored and would otherwise park the task forever — that path never
@@ -539,12 +553,23 @@ def check_respawn_guard(
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
     ).fetchone()
+    meta = _kb._json_dict(latest_run["metadata"]) if latest_run is not None else {}
+    # A host-caused loss is not the card's fault: a spawn refusal (#114720), a crash
+    # its gateway never admitted and a crash booked as infrastructure (# t_82e97446)
+    # all share the cooldown, so a card whose text still says 403 retries forever,
+    # spaced, reaching neither breaker nor blocker_auth.
     infrastructure = (latest_run is not None and latest_run["outcome"] in ("spawn_failed", "crashed")
-                      and not {"infrastructure", "infrastructure_exhausted"}.isdisjoint(
-                          _kb._json_dict(latest_run["metadata"])))
-    ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
-    if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:
-        return "infrastructure_cooldown"
+                      and not {"infrastructure", "infrastructure_exhausted"}.isdisjoint(meta))
+    if infrastructure:
+        # A crashed host-loss run carries its own stamped spacing (a burst widens it);
+        # a spawn refusal carries none and keeps today's flat cooldown. Clamp 60..3600
+        # and fall back to the default on any parse failure.
+        window = _coerce_infrastructure_cooldown(
+            meta.get("infrastructure_cooldown_seconds"), default=rl_cooldown
+        )
+        ended_at = _kb._to_epoch(latest_run["ended_at"])
+        if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < window:
+            return "infrastructure_cooldown"
     if latest_run is not None and latest_run["outcome"] == "rate_limited":
         if rl_cooldown <= 0:
             # Cooldown disabled — respawn immediately, skipping blocker_auth so
