@@ -201,7 +201,10 @@ class CronScheduler(ABC):
         """Durably claim one fire + create its audit attempt. Transports call this synchronously
         before acknowledging, then pass the exact snapshot to ``fire_claimed`` off-thread. Nothing
         is claimed for a profile a plugin runs elsewhere (``hermes_cli.profiles_run_elsewhere``)."""
-        from cron.executions import create_execution, finish_execution, set_execution_occurrence
+        from cron.executions import (
+            create_execution, finish_execution, set_execution_occurrence,
+            set_execution_retry_identity,
+        )
         from cron.jobs import claim_job_for_fire
         from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
         from hermes_constants import get_hermes_home
@@ -219,6 +222,11 @@ class CronScheduler(ABC):
             claimed_job = claim_job_for_fire(job_id, **claim_kwargs)
             if isinstance(claimed_job, dict):
                 set_execution_occurrence(execution["id"], claimed_job.get("_scheduled_instant"))
+                # A retry of a killed occurrence only learns its attempt/parent after the claim.
+                from cron.retry_interrupted import dispatch_identity
+
+                attempt, retry_of = dispatch_identity(claimed_job)
+                set_execution_retry_identity(execution["id"], attempt, retry_of)
         except BaseException as exc:
             finish_execution(
                 execution["id"], success=False,
