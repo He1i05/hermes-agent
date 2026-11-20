@@ -141,9 +141,16 @@ per variant and a name → variant table (`terminal_backends/`, its table still 
 - **Commits and PRs:** search open and merged PRs first; rebase onto `main` before merging (a stale
   squash reverts newer fixes); per fix, extend a covering test, else add 1–2 invariant
   tests, red on the base.
-- **Tests:** always `scripts/run_tests.sh`, never bare `pytest`; behaviour contracts, never
-  change-detectors or source-reading tests; OS-specific code runs on that OS via
-  `@pytest.mark.platforms(...)`, never by faking `sys.platform`; never write to `~/.hermes/`.
+- **Repo work happens in a worktree, never in the installed checkout.** The checkout systemd runs is
+  what every newly spawned worker, `hermes` CLI call and no-agent cron script imports from disk, so a
+  branch in it is a live deploy of unreviewed code. Branch a worktree off the newest `carry/*` lane — a
+  lane, never a frozen SHA. Preflight before the first edit and again when done:
+  `rev-parse --abbrev-ref HEAD` names the carry lane and `status --porcelain` is empty; if either fails,
+  stop and report — never stash or revert another worker's files.
+- **Tests:** always `scripts/run_tests.sh`, never bare `pytest`; behaviour contracts (and
+  Hypothesis for property/stateful contracts), never change-detectors or source-reading tests;
+  OS-specific code runs on that OS via `@pytest.mark.platforms(...)`, never by faking
+  `sys.platform`; never write to `~/.hermes/`.
 
 ## Routing Table
 
