@@ -140,6 +140,8 @@ hermes-agent/
 ├── plugins/memory/           # Memory provider discovery (providers such as
 │                             #   honcho, mem0, openviking are catalog plugins)
 ├── plugins/context_engine/   # Context engine plugin discovery
+├── scripts/                  # Repo tooling: check, run_tests.sh, code_health/, ci/
+├── evals/                    # Live-model A/B and probe harnesses
 ├── skills/                   # Bundled skills (always available)
 ├── optional-skills/          # Official optional skills (install explicitly)
 ├── apps/docs/                # Fumadocs documentation app

@@ -75,16 +75,9 @@ fixes are in `scripts/code_health/config.py`; `# noqa` does not waive a finding,
 
 The filesystem is canonical. Load-bearing entry points:
 
-```
-hermes-agent/
-├── run_agent.py          # AIAgent facade; the turn loop lives in agent/turn_*.py
-├── cli.py                # HermesCLI (REPL, slash dispatch) + hermes_cli/cli_*_mixin.py
-├── persistence/          # storage interface and its sqlite/ backend
-├── hermes_constants.py   # get_hermes_home(), display_hermes_home() — profile-aware paths
-├── scripts/              # check, run_tests.sh, code_health/, ci/
-├── evals/                # live-model A/B and probe harnesses
-└── apps/docs/            # Fumadocs docs app
-```
+- **Entry points:** `run_agent.py`, `cli.py`, `persistence/`, `hermes_constants.py`; tooling:
+  `scripts/`, `evals/`, `apps/docs/`. Full map: `apps/docs/content/en/developer-guide/architecture.md`
+  § Directory Structure.
 
 **User state:** `~/.hermes/config.yaml` (settings), `.env` (secrets only), `logs/` (`hermes logs`);
 all profile-aware via `get_hermes_home()`.
@@ -142,12 +135,8 @@ per variant and a name → variant table (`terminal_backends/`, its table still 
 - **A new config key or slash command ships with its docs** (`tests/ci/test_docs_drift.py`).
 - **Commits and PRs:** rebase onto `main` before merging (a squash from a stale branch silently
   reverts newer fixes); 1–2 invariant tests per fix, proven red on the base.
-- **Repo work happens in a worktree, never in the installed checkout.** The checkout systemd runs is
-  what every newly spawned worker, `hermes` CLI call and no-agent cron script imports from disk, so a
-  branch in it is a live deploy of unreviewed code. Branch a worktree off the newest `carry/*` lane — a
-  lane, never a frozen SHA. Preflight before the first edit and again when done:
-  `rev-parse --abbrev-ref HEAD` names the carry lane and `status --porcelain` is empty; if either fails,
-  stop and report — never stash or revert another worker's files.
+- **Repo work: a worktree off the newest `carry/*` lane, never the installed checkout**
+  (`apps/docs/content/en/developer-guide/contributing.md` § Worktrees: never edit the installed checkout).
 - **Tests:** always `scripts/run_tests.sh`, never bare `pytest`; behaviour contracts (and
   Hypothesis for property/stateful contracts), never change-detectors or source-reading tests;
   OS-specific code runs on that OS via `@pytest.mark.platforms(...)`, never by faking
