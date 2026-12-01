@@ -134,6 +134,8 @@ hermes-agent/
 ├── cron/                     # Scheduler (jobs.py, scheduler.py)
 ├── plugins/memory/           # Memory provider plugins
 ├── plugins/context_engine/   # Context engine plugins
+├── scripts/                  # Repo tooling: check, run_tests.sh, code_health/, ci/
+├── evals/                    # Live-model A/B and probe harnesses
 ├── skills/                   # Bundled skills (always available)
 ├── optional-skills/          # Official optional skills (install explicitly)
 ├── website/                  # Docusaurus documentation site

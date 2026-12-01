@@ -389,6 +389,15 @@ Hermes has terminal access. Security matters.
 
 ## Pull Request Process
 
+### Worktrees: never edit the installed checkout
+
+The checkout that systemd runs is what every newly spawned worker, every `hermes` CLI call and
+every no-agent cron script imports from disk, so a branch in it is a live deploy of unreviewed
+code. Do repo work in a worktree branched off the newest `carry/*` lane — a lane, never a frozen
+SHA. Preflight before the first edit and again when done: `git rev-parse --abbrev-ref HEAD` must
+name the carry lane and `git status --porcelain` must be empty. If either fails, stop and report —
+never stash or revert another worker's files.
+
 ### Branch Naming
 
 ```
