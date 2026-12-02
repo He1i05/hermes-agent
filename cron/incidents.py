@@ -8,6 +8,11 @@ until the error text changes and mints a new one. ``alerted`` means a failure pi
 the operator (``alerted_at`` = when the latest one did; the scheduler withholds repeats until
 ``cron.failure_repeat_alert_hours`` have passed). Incidents share ``cron/executions.db`` with
 ``cron.executions`` (one ledger file).
+
+A row whose ``alerted_at`` is NULL and whose ``silenced_at`` is NULL was recorded but never
+announced: either the failing run had no alert lane, or its send failed. ``cron.incident_sweep``
+sweeps those up and stamps ``alerted_at`` after a confirmed send; an operator ack of a never-alerted
+incident stamps ``silenced_at``/``silence_reason`` instead, so no NULL is left ambiguous.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ import re
 import sqlite3
 import threading
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -41,6 +47,9 @@ _FAILURE_TYPE_ORDER = (
 )
 MAX_ERROR_CHARS = 500
 _MAX_SIGNATURE_ERROR_CHARS = 200
+# Recorded in ``silence_reason`` when an operator ack closes a row that was never announced: the
+# ack IS the disposition (the operator saw it with `hermes cron incidents` and chose silence).
+SILENCE_REASON_OPERATOR_ACK = "operator ack: closed without ever being alerted"
 # Measured durations ("idle for 603s", "retry in 12.5 seconds") differ run to run for the same
 # failure, so they are masked out of the signature. Status codes and other numbers still count.
 _DURATION_RE = re.compile(
@@ -86,6 +95,8 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
              last_seen_at  TEXT NOT NULL,
              acked_at      TEXT,
              alerted_at    TEXT,
+             silenced_at   TEXT,
+             silence_reason TEXT,
              closed_at     TEXT,
              error         TEXT NOT NULL,
              output_file   TEXT
@@ -93,6 +104,9 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
     # Ledgers created before the alert-once gate lack ``alerted_at``; add it in place.
     add_column_if_missing(conn, "cron_incidents", "alerted_at", "alerted_at TEXT")
+    # ... and ledgers created before the unannounced-incident sweeper lack the silencing pair.
+    add_column_if_missing(conn, "cron_incidents", "silenced_at", "silenced_at TEXT")
+    add_column_if_missing(conn, "cron_incidents", "silence_reason", "silence_reason TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_cron_incidents_job "
         "ON cron_incidents(job_id)"
@@ -181,6 +195,8 @@ def upsert_incident(
                    SET last_seen_at=?, error=?, failure_type=?, output_file=?,
                        state=CASE WHEN state='resolved' THEN 'detected' ELSE state END,
                        alerted_at=CASE WHEN state='resolved' THEN NULL ELSE alerted_at END,
+                       silenced_at=CASE WHEN state='resolved' THEN NULL ELSE silenced_at END,
+                       silence_reason=CASE WHEN state='resolved' THEN NULL ELSE silence_reason END,
                        closed_at=CASE WHEN state='resolved' THEN NULL ELSE closed_at END
                    WHERE id=?""",
                 (now, stored_error, failure_type, output_file, incident_id),
@@ -220,11 +236,15 @@ def set_incident_state(incident_id: str, state: str) -> bool:
         if row["state"] == state:
             return False
         if state == "closed":
+            # An ack of a row that was never announced is a deliberate silence: record WHY, so the
+            # sweeper skips it and no NULL is left looking like a missed alert.
             conn.execute(
                 """UPDATE cron_incidents
-                   SET state='closed', closed_at=?, acked_at=?
+                   SET state='closed', closed_at=?, acked_at=?,
+                       silenced_at=CASE WHEN alerted_at IS NULL THEN ? ELSE silenced_at END,
+                       silence_reason=CASE WHEN alerted_at IS NULL THEN ? ELSE silence_reason END
                    WHERE id=? AND state != 'closed'""",
-                (now, now, incident_id),
+                (now, now, now, SILENCE_REASON_OPERATOR_ACK, incident_id),
             )
         else:
             conn.execute(
@@ -308,3 +328,100 @@ def count_incidents(state: Optional[str] = None) -> int:
     with _transaction() as conn:
         row = conn.execute("SELECT COUNT(*) AS n FROM cron_incidents" + where, params).fetchone()
     return int(row["n"]) if row is not None else 0
+
+
+def _parse_instant(value: Any) -> Optional[datetime]:
+    """Parse a stored timestamp; ``None`` when absent/unparseable (callers fail OPEN)."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_hermes_now().tzinfo)
+    return parsed
+
+
+def pending_unannounced(
+    min_age_minutes: float, *, now: Optional[datetime] = None
+) -> list[dict[str, Any]]:
+    """Incidents that were never announced and never explicitly silenced, oldest first.
+
+    ``alerted_at IS NULL AND silenced_at IS NULL`` is the exact hole this closes: the failing run
+    recorded a row but no ping reached the operator (no lane, a failed send, or a suppressed one).
+    Only rows older than *min_age_minutes* qualify, so the in-run delivery path keeps the first
+    shot at stamping them. Unparseable ``first_seen_at`` counts as old — an unknown age must alert,
+    never hide.
+    """
+    moment = now or _hermes_now()
+    cutoff = moment - timedelta(minutes=float(min_age_minutes))
+    with _transaction() as conn:
+        rows = conn.execute(
+            "SELECT * FROM cron_incidents WHERE alerted_at IS NULL AND silenced_at IS NULL "
+            "ORDER BY julianday(first_seen_at) ASC, first_seen_at ASC, id ASC"
+        ).fetchall()
+    pending = []
+    for row in rows:
+        seen = _parse_instant(row["first_seen_at"])
+        if seen is None or seen <= cutoff:
+            pending.append(dict(row))
+    return pending
+
+
+def stamp_alerted(incident_ids: list[str], *, now: Optional[datetime] = None) -> int:
+    """Record that *incident_ids* were announced; returns how many rows changed.
+
+    Call this ONLY after a delivery reported success. ``detected`` rows move to ``alerted`` (the
+    lifecycle state); ``resolved``/``closed`` rows keep their terminal state — an announcement is
+    not a re-open. Rows already stamped or explicitly silenced are left alone (idempotent).
+    """
+    ids = [str(i) for i in incident_ids if str(i or "").strip()]
+    if not ids:
+        return 0
+    when = (now or _hermes_now()).isoformat()
+    placeholders = ",".join("?" for _ in ids)
+    with _transaction() as conn:
+        cursor = conn.execute(
+            f"""UPDATE cron_incidents
+                SET alerted_at=?,
+                    state=CASE WHEN state='detected' THEN 'alerted' ELSE state END
+                WHERE id IN ({placeholders}) AND alerted_at IS NULL
+                  AND silenced_at IS NULL""",
+            (when, *ids),
+        )
+        return int(cursor.rowcount or 0)
+
+
+def silence_incident(incident_id: str, reason: str, *, now: Optional[datetime] = None) -> bool:
+    """Explicitly record that an incident is deliberately NOT announced; ``False`` when the row is
+    missing, was already alerted, or was already silenced (idempotent).
+    """
+    text = str(reason or "").strip()
+    if not text:
+        return False
+    when = (now or _hermes_now()).isoformat()
+    with _transaction() as conn:
+        cursor = conn.execute(
+            """UPDATE cron_incidents SET silenced_at=?, silence_reason=?
+               WHERE id=? AND alerted_at IS NULL AND silenced_at IS NULL""",
+            (when, text[:MAX_ERROR_CHARS], str(incident_id or "")),
+        )
+        return int(cursor.rowcount or 0) > 0
+
+
+def silence_unannounced_acked(*, now: Optional[datetime] = None) -> int:
+    """Stamp the ack disposition on rows an operator closed before the silence columns existed.
+
+    ``closed`` already means "the operator wants this silent", but the reason was recorded only in
+    ``acked_at``. Without this, those rows read as never-announced-and-never-silenced and the
+    sweeper would page about something already handled. Idempotent; returns rows changed.
+    """
+    when = (now or _hermes_now()).isoformat()
+    with _transaction() as conn:
+        cursor = conn.execute(
+            """UPDATE cron_incidents SET silenced_at=?, silence_reason=?
+               WHERE state='closed' AND alerted_at IS NULL AND silenced_at IS NULL""",
+            (when, SILENCE_REASON_OPERATOR_ACK),
+        )
+        return int(cursor.rowcount or 0)
