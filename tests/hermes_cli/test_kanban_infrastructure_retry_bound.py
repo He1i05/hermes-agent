@@ -6,7 +6,7 @@ admission forever, spaced by the respawn cooldown, and never reach a human — m
 161 ``execution_unknown`` crash bookings, one card alone taking 8 in 50 minutes, every one of them
 with ``consecutive_failures`` untouched.
 
-Past ``_INFRASTRUCTURE_MAX_STREAK`` consecutive host losses of ONE card the streak has stopped being
+Past ``ADMISSION_MAX_INFRASTRUCTURE_STREAK`` consecutive host losses of ONE card the streak has stopped being
 evidence about the host (a live gateway does not lose the same card's admission five times running)
 and become a card that cannot be admitted at all: the budget is charged, the streak is named in the
 error, and the breaker parks it. This is the exhausted-budget path; the arms inside the limit keep
@@ -23,6 +23,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_failure_class as kc
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
 WALL_EU = "Kanban owner refused: Kanban execution unknown; retained by owner"
@@ -81,7 +82,7 @@ def _latest_run(conn, tid: str):
 def test_the_streak_limit_charges_the_budget_and_parks_the_card(kanban_home):
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="admission-exhausted", assignee="a")
-        _seed_host_losses(conn, tid, kbd._INFRASTRUCTURE_MAX_STREAK)
+        _seed_host_losses(conn, tid, kc.ADMISSION_MAX_INFRASTRUCTURE_STREAK)
         _claim_dead_worker(conn, tid, 4242, WALL_EU)
 
         assert tid in kbd.detect_crashed_workers(conn)
@@ -89,7 +90,7 @@ def test_the_streak_limit_charges_the_budget_and_parks_the_card(kanban_home):
         run = _latest_run(conn, tid)
         meta = kb._json_dict(run["metadata"])
         task = kb.get_task(conn, tid)
-        streak = kbd._INFRASTRUCTURE_MAX_STREAK + 1
+        streak = kc.ADMISSION_MAX_INFRASTRUCTURE_STREAK + 1
 
         assert meta["infrastructure_exhausted"] == streak
         assert "infrastructure" not in meta, "an exhausted streak is no longer booked as host loss"

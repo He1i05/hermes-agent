@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
-from hermes_cli.kanban_failure_class import ADMISSION_EXHAUSTED_MARKER
+from hermes_cli import kanban_failure_class as _fc
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 
 if TYPE_CHECKING:
@@ -912,13 +912,6 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
     return reconciled
 
 
-def _error_fingerprint(error_text: str) -> str:
-    """Normalize an error message (strip PIDs, timestamps) so same-root-cause errors group."""
-    fp = re.sub(r'\bpid \d+\b', 'pid N', error_text[:80])
-    fp = re.sub(r'\b\d{10,}\b', '<TS>', fp)
-    return fp.lower().strip()
-
-
 # ── host-caused owner loss: classify it, and never charge it to the card ──────
 #
 # A worker dies "of the host" when the gateway owner misses its RPC window; it
@@ -939,14 +932,6 @@ def _error_fingerprint(error_text: str) -> str:
 #     runs) and position cannot decide it: both print orders occur in the wild.
 _INFRASTRUCTURE_TAIL_CHARS = 200
 _INFRASTRUCTURE_BURST_MIN = 3
-# A host-caused loss is retried, spaced (the respawn guard's cooldown ladder), and never charged —
-# but not forever. Past this many consecutive host losses of ONE card the streak has stopped being
-# evidence about the host (a live gateway does not lose the same card's admission five times) and
-# become a card that cannot be admitted at all. It is then booked as the card's, with the streak
-# named and the budget charged, so the breaker parks it for an operator instead of an unbounded
-# respawn loop. Measured before the bound: 161 ``execution_unknown`` crash bookings, one card alone
-# took 8 in 50 minutes, every one of them with ``consecutive_failures`` untouched.
-_INFRASTRUCTURE_MAX_STREAK = 5
 _HOST_LOSS_WRAPPER = "Kanban owner refused:"
 _WRAPPED_CLASSES = (  # ordered: CAUSE first, CONSEQUENCE last
     ("Gateway connection timed out", "gateway_timeout"),
@@ -968,10 +953,6 @@ def _host_loss_class(worker_output: Optional[str]) -> Optional[str]:
     * LABEL — read from the text after the FIRST wrapper of the whole output, with a
       fixed cause-first priority (a named cause outranks the outcome line it produced).
 
-    A third, checked before both: an admission ladder that exhausted having admitted
-    NOTHING (``ADMISSION_EXHAUSTED_MARKER``) is the CARD's booking, however it is
-    wrapped — the attempt never reached a turn, so the budget must be charged.
-
     ``owner_unavailable`` is checked against the tail only: it is raised as a
     ``WorkerPersistenceError`` traceback and never carries the wrapper, but a report
     that merely *mentions* the token must not classify on its own. Absent evidence
@@ -981,13 +962,7 @@ def _host_loss_class(worker_output: Optional[str]) -> Optional[str]:
     tail = text[-_INFRASTRUCTURE_TAIL_CHARS:]
     if not tail:
         return None
-    if ADMISSION_EXHAUSTED_MARKER in tail:
-        # The submitter's bounded admission ladder gave up and admitted NOTHING. It prints behind
-        # the same wrapper as a host loss, but no turn ever started: charging the card's budget is
-        # what turns an unbounded infra respawn into a fresh attempt and, at the breaker, a parked
-        # card whose cause is named. Measured on the fixed text before this arm: the unrecognised
-        # wrapper fell through to ``owner_refused_other`` -> ``infrastructure=True`` ->
-        # ``consecutive_failures`` untouched, which is the loss this whole fix exists to stop.
+    if _fc.is_exhausted_admission(tail):
         return None
     for token in _HOST_LOSS_BARE_TOKENS:
         if token in tail:
@@ -1695,17 +1670,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             # Pre-close on purpose: phase 3's ``_end_run`` is the only writer of this
             # run's metadata, so the streak is computed here, while the run is still
             # open — hence ``1 +`` (it counts the run being booked, never N-1).
-            streak = 1 + _infrastructure_streak_before(conn, cand.task_id)
-            dead.event_payload["infrastructure_streak"] = streak
-            if streak > _INFRASTRUCTURE_MAX_STREAK:
-                # The bounded-retry limit: this card has now lost its admission more times than a
-                # live host plausibly can, so the booking stops being "the host's fault, retry
-                # spaced" and becomes the card's — the budget is charged and the operator is told.
-                # The run's own metadata must agree with the booking (it is written from this
-                # payload in phase 3), or the board would still badge it infra.
-                dead.infrastructure = False
-                dead.event_payload.pop("infrastructure", None)
-                dead.event_payload["infrastructure_exhausted"] = streak
+            _fc.stamp_infrastructure_streak(dead, 1 + _infrastructure_streak_before(conn, cand.task_id))
         bookings.append((cand, dead))
 
     # Burst pass: the same host failure 3+ times in ONE sweep is a host outage, not
@@ -1803,7 +1768,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
-        fp = _error_fingerprint(dead.error_text)
+        fp = _fc.error_fingerprint(dead.error_text)
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
@@ -1867,22 +1832,13 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
             # definition of infrastructure, not of a systemic card defect), and the
             # prefix makes the board's error column greppable by cause.
             infrastructure = bool(getattr(dead, "infrastructure", False))
-            exhausted = int(dead.event_payload.get("infrastructure_exhausted") or 0)
-            is_systemic = (
-                not infrastructure and not exhausted
-                and fp_counts.get(_error_fingerprint(error_text), 0) >= 3
-            )
+            booking = _fc.exhausted_admission_booking(dead, error_text)
+            is_systemic = (not infrastructure and not booking
+                           and fp_counts.get(_fc.error_fingerprint(error_text), 0) >= 3)
             extra = {"pid": pid, "claimer": claimer}
-            if exhausted:
-                # The bounded-retry limit fired: name the streak and charge the card so the breaker
-                # parks it with a diagnosable cause instead of respawning it forever.
-                extra.update({
-                    "infrastructure_exhausted": exhausted,
-                    "infrastructure_class": dead.infrastructure_class,
-                })
-                error_text = (
-                    f"[admission retries exhausted after {exhausted} host-caused attempts] {error_text}"
-                )
+            if booking:
+                error_text, named = booking
+                extra.update(named)
             elif infrastructure:
                 extra.update({
                     "infrastructure": True,
@@ -1901,7 +1857,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 error=error_text,
                 outcome="crashed",
                 failure_limit=1 if is_systemic else None,
-                force_trip=bool(exhausted),
+                force_trip=bool(booking),
                 release_claim=False,
                 end_run=False,
                 event_payload_extra=extra,

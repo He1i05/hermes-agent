@@ -497,3 +497,56 @@ def nearest_fan_in_root_from(task_id: str, *, children: dict[str, list]) -> Opti
             break
         frontier = nxt
     return None
+
+
+
+# ── the host-loss bound: when the host stops being the credible cause ─────────
+#
+# A host-caused loss is retried, spaced and never charged — but not forever. Past this many
+# consecutive host losses of ONE card the streak has stopped being evidence about the host (a live
+# gateway does not lose the same card's admission five times running) and become a card that cannot
+# be admitted at all. Measured before the bound: 205 ``execution_unknown`` crash bookings on this
+# board, one card alone taking 8 in 50 minutes and up to 33 in total, every one of them with
+# ``consecutive_failures`` untouched, so the card never reached a human.
+ADMISSION_MAX_INFRASTRUCTURE_STREAK = 5
+
+
+def is_exhausted_admission(text: Any) -> bool:
+    """True when a submitter gave up having admitted NOTHING — never a turn, so the CARD's booking.
+
+    It prints behind the same ``Kanban owner refused:`` wrapper as a host loss, which is why the
+    booking predicate must test this before it anchors on that wrapper.
+    """
+    return ADMISSION_EXHAUSTED_MARKER in _text(text)
+
+
+def stamp_infrastructure_streak(dead: Any, streak: int) -> None:
+    """Record the host-loss streak, and past the bound make the booking the CARD's.
+
+    The run's own metadata is written from ``event_payload``, so clearing ``infrastructure`` here
+    is what stops the board still badging a charged attempt as host-caused.
+    """
+    dead.event_payload["infrastructure_streak"] = streak
+    if streak <= ADMISSION_MAX_INFRASTRUCTURE_STREAK:
+        return
+    dead.infrastructure = False
+    dead.event_payload.pop("infrastructure", None)
+    dead.event_payload["infrastructure_exhausted"] = streak
+
+
+def exhausted_admission_booking(dead: Any, error_text: str):
+    """``(error_text, extra)`` for a charged exhausted streak, else ``None``: named and greppable."""
+    streak = int(dead.event_payload.get("infrastructure_exhausted") or 0)
+    if not streak:
+        return None
+    return (
+        f"[admission retries exhausted after {streak} host-caused attempts] {error_text}",
+        {"infrastructure_exhausted": streak, "infrastructure_class": dead.infrastructure_class},
+    )
+
+
+def error_fingerprint(error_text: str) -> str:
+    """Normalize an error message (strip PIDs, timestamps) so same-root-cause errors group."""
+    fp = re.sub(r'\bpid \d+\b', 'pid N', error_text[:80])
+    fp = re.sub(r'\b\d{10,}\b', '<TS>', fp)
+    return fp.lower().strip()
