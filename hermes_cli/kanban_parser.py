@@ -274,6 +274,14 @@ _SPECS = [
         _arg("--task", help="Only show diagnostics for one task id"),
         _json_flag(help="Emit JSON (structured) instead of the default human table"),
     ], aliases=["diag"], help="List active diagnostics on the current board"),
+    _cmd("inconsistencies", [
+        _arg("--clear", action="store_true",
+             help="Close the leaked run rows (records a stranded_run_cleared event per card; "
+                  "the dispatcher reaper ends the processes)"),
+        _reason("Why the rows are being cleared (recorded on each event)"),
+        _json_flag(help="Emit JSON (structured) instead of the default human table"),
+    ], aliases=["inconsistent"],
+        help="List cards whose status disagrees with a run still executing them"),
     _cmd("link", [_arg("parent_id"), _arg("child_id")], help="Add a parent->child dependency"),
     _cmd("unlink", [_arg("parent_id"), _arg("child_id")], help="Remove a parent->child dependency"),
     _cmd("claim", [
@@ -325,14 +333,23 @@ _SPECS = [
                   "blocked for a human; 'transient' marks a maybe-flaky failure. "
                   "Repeated same-kind re-blocks after unblock route the task to "
                   "triage to break unblock loops. Omit for a generic block."),
+        _arg("--force", action="store_true",
+             help="Override the live-run guard: block a card even while a worker process "
+                  "is still executing it (the worker is left running; the override is recorded)."),
     ], help="Mark one or more tasks blocked"),
     _cmd("schedule", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),
         _bulk_ids("schedule"),
+        _arg("--force", action="store_true",
+             help="Override the live-run guard: park a card even while a worker process is "
+                  "still executing it (the worker is left running; the override is recorded)."),
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
+        _arg("--force", action="store_true",
+             help="Override the live-run guard: re-queue a card even while a worker process is "
+                  "still executing it (a second worker may then run it; the override is recorded)."),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
     _cmd("request-review", [
