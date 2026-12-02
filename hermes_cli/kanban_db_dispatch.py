@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.kanban_failure_class import ADMISSION_EXHAUSTED_MARKER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 
 if TYPE_CHECKING:
@@ -967,6 +968,10 @@ def _host_loss_class(worker_output: Optional[str]) -> Optional[str]:
     * LABEL — read from the text after the FIRST wrapper of the whole output, with a
       fixed cause-first priority (a named cause outranks the outcome line it produced).
 
+    A third, checked before both: an admission ladder that exhausted having admitted
+    NOTHING (``ADMISSION_EXHAUSTED_MARKER``) is the CARD's booking, however it is
+    wrapped — the attempt never reached a turn, so the budget must be charged.
+
     ``owner_unavailable`` is checked against the tail only: it is raised as a
     ``WorkerPersistenceError`` traceback and never carries the wrapper, but a report
     that merely *mentions* the token must not classify on its own. Absent evidence
@@ -975,6 +980,14 @@ def _host_loss_class(worker_output: Optional[str]) -> Optional[str]:
     text = worker_output or ""
     tail = text[-_INFRASTRUCTURE_TAIL_CHARS:]
     if not tail:
+        return None
+    if ADMISSION_EXHAUSTED_MARKER in tail:
+        # The submitter's bounded admission ladder gave up and admitted NOTHING. It prints behind
+        # the same wrapper as a host loss, but no turn ever started: charging the card's budget is
+        # what turns an unbounded infra respawn into a fresh attempt and, at the breaker, a parked
+        # card whose cause is named. Measured on the fixed text before this arm: the unrecognised
+        # wrapper fell through to ``owner_refused_other`` -> ``infrastructure=True`` ->
+        # ``consecutive_failures`` untouched, which is the loss this whole fix exists to stop.
         return None
     for token in _HOST_LOSS_BARE_TOKENS:
         if token in tail:

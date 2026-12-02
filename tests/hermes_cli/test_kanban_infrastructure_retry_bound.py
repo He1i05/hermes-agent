@@ -125,3 +125,30 @@ def test_one_loss_inside_the_limit_keeps_the_budget_untouched(kanban_home):
         assert "infrastructure_exhausted" not in meta
         assert task.consecutive_failures == 0
         assert task.status == "ready"
+
+
+def test_an_exhausted_admission_that_admitted_nothing_charges_the_card(kanban_home):
+    """The submitter's bounded ladder gave up — so this attempt is the CARD's, not the host's.
+
+    ``kanban_worker_client`` prints its exhaustion behind the host-loss wrapper
+    (``Kanban owner refused: ...``), which is how it was still booked as an unexplained infra loss
+    with the retry budget untouched: every unrecognised wrapper fell through to
+    ``owner_refused_other`` -> ``infrastructure=True``. Having admitted nothing, it must charge.
+    """
+    wall = (
+        "Kanban owner refused: Kanban admission refused 5 times, nothing was admitted: "
+        "storage_unavailable"
+    )
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="admission-ladder-exhausted", assignee="a")
+        _claim_dead_worker(conn, tid, 4245, wall)
+
+        assert tid in kbd.detect_crashed_workers(conn)
+
+        meta = kb._json_dict(_latest_run(conn, tid)["metadata"])
+        task = kb.get_task(conn, tid)
+        assert "infrastructure" not in meta, "an admission that admitted nothing is not host loss"
+        assert "infrastructure_exhausted" not in meta
+        assert task.consecutive_failures == 1, "the exhausted attempt must spend the card's budget"
+        assert task.status == "ready", "the card is retried on its own budget, never parked as host"
+        assert "nothing was admitted" in (task.last_failure_error or "")
