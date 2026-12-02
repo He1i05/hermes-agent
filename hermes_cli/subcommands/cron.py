@@ -236,15 +236,25 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_runs.add_argument("job_id", nargs="?", help="Optional job ID filter")
     cron_runs.add_argument("--limit", type=int, default=20, help="Rows to show (1-500)")
 
-    # cron incidents — durable failure incidents (list/ack)
+    # cron incidents — durable failure incidents (list/ack/silence/sweep)
     cron_incidents = cron_subparsers.add_parser(
-        "incidents", help="List or acknowledge durable cron failure incidents")
+        "incidents", help="List, acknowledge, silence or sweep durable cron failure incidents")
     cron_incidents.add_argument("--state", choices=["detected", "alerted", "resolved", "closed"],
         help="Filter incidents by lifecycle state")
     cron_incidents.add_argument(
-        "incident_action", nargs="?", default="list", choices=["list", "ack"],
+        "incident_action", nargs="?", default="list", choices=["list", "ack", "silence", "sweep"],
         help="Action (default: list)")
-    cron_incidents.add_argument("incident_id", nargs="?", help="Incident ID to acknowledge (ack)")
+    cron_incidents.add_argument("incident_id", nargs="?", help="Incident ID (ack/silence)")
+    cron_incidents.add_argument(
+        "--reason", help="Why a never-announced incident stays quiet (silence)")
+    cron_incidents.add_argument(
+        "--to", dest="to", help="Alert lane override for this sweep, e.g. discord:<chat_id>")
+    cron_incidents.add_argument(
+        "--min-age-minutes", dest="min_age_minutes", type=float,
+        help="Only sweep incidents older than this (default: cron.incident_sweep.SWEEP_MIN_AGE_MINUTES)")
+    cron_incidents.add_argument(
+        "--dry-run", dest="dry_run", action="store_true",
+        help="List what a sweep would announce, without sending or stamping")
 
     # notepad: per-job durable KV, injected into the job prompt each run.
     cron_notepad = cron_subparsers.add_parser(

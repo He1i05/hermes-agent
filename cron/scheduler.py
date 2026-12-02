@@ -3028,7 +3028,7 @@ def _deliver_crash_failure(
         normalized_deliver=normalized_deliver, incident_acked=False, success=False,
         delivery_queued=job.get("last_delivery_queued"),
         notification_suppressed=bool(job.get("_notification_all_targets_suppressed")))
-    if delivery_outcome in ("delivered", "not_configured"):
+    if delivery_outcome == "delivered":
         _mark_incident_alerted(failure_incident_id)
     return delivery_error, delivery_outcome
 

@@ -674,6 +674,8 @@ only the ping is held back).
 cron:
   failure_repeat_alert_hours: 6   # still broken after this long → one reminder ping,
                                   # then silent again; 0 = alert on every failing run
+  incident_alert_delivery: null   # fallback lane for incidents that were never announced,
+                                  # e.g. "discord:<chat_id>"; null = use the job's own lane
 ```
 
 Anything that changes the picture alerts immediately: a *different* error mints
@@ -685,6 +687,8 @@ be read, the ping is delivered rather than swallowed.
 hermes cron incidents                 # list incidents (newest activity first)
 hermes cron incidents --state alerted # filter: detected | alerted | resolved | closed
 hermes cron incidents ack <id>        # acknowledge — silence this signature for good
+hermes cron incidents sweep           # announce incidents that were never announced
+hermes cron incidents silence <id> --reason "..."   # deliberately never announce one
 ```
 
 Acknowledging an incident silences the failure ping for that exact signature
@@ -704,6 +708,20 @@ failure ping reached delivery; `alerted_at` is the latest one and starts the
 reminder cooldown) → `resolved` (the job ran OK afterwards; re-opens on a
 repeat) or `closed` (acknowledged; terminal for that signature). Stored error
 text is secret-redacted and truncated before it is written.
+
+`alerted_at` is stamped only after a send *reports success*, so an incident
+that never reached you — the job's own lane is `local`, the send errored, or
+notification targets suppressed it — keeps `alerted_at` NULL and would
+otherwise resolve silently the next time the job is green. The gateway sweeps
+those rows on its housekeeping tick: any incident older than 15 minutes with no
+`alerted_at` and no `silenced_at` gets one batched notice per job, delivered
+through `cron.incident_alert_delivery` (or the job's own non-local lane), and
+only then is `alerted_at` stamped — a failed send leaves it NULL for the next
+pass. `hermes cron incidents sweep` does the same on demand. A row with no
+usable lane stays pending rather than vanishing, and `hermes cron doctor`
+reports it. Acknowledging a never-announced incident records it as silenced
+with a reason (`hermes cron incidents silence <id> --reason "..."` does that
+explicitly), so "no alert" is never indistinguishable from "nobody noticed".
 
 ### Fleet health check: `hermes cron doctor`
 
@@ -726,7 +744,9 @@ Checks per active job:
   gateway down, or a wedged fire-claim),
 - script missing, not a file, or resolving outside `HERMES_HOME/scripts`,
 - `no_agent` job with no script,
-- configured `workdir` that no longer exists.
+- configured `workdir` that no longer exists,
+- an incident older than 15 minutes that was never announced and never silenced
+  (the sweeper could not deliver it — usually no alert lane resolved).
 
 Doctor never mutates jobs or state — it only reports. Pair it with
 `hermes cron incidents` (durable failure records) and `hermes cron runs`

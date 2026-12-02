@@ -404,11 +404,15 @@ _INCIDENT_STATE_COLORS = {"detected": Colors.RED, "alerted": Colors.YELLOW, "res
 
 
 def cron_incidents(args) -> int:
-    """List (``[--state <s>]``) or ``ack <id>`` durable cron failure incidents.
+    """List (``[--state <s>]``), ``ack <id>``, ``silence <id> --reason ...`` or ``sweep`` cron failure
+    incidents.
 
     Acking closes an incident so its failure ping stays silent until the error signature changes.
+    ``sweep`` announces incidents that were recorded but never announced; ``silence`` records that a
+    never-announced incident is deliberately kept quiet (with the reason kept on the row).
     """
-    from cron.incidents import ack_incident, list_incidents
+    from cron.incidents import ack_incident, list_incidents, silence_incident
+
     action = getattr(args, "incident_action", "list")
     if action == "ack":
         incident_id = getattr(args, "incident_id", None)
@@ -420,6 +424,21 @@ def cron_incidents(args) -> int:
         else:
             print(color(f"Incident {incident_id} not found or already closed.", Colors.YELLOW))
         return 0
+    if action == "silence":
+        incident_id = getattr(args, "incident_id", None)
+        reason = str(getattr(args, "reason", None) or "").strip()
+        if not incident_id or not reason:
+            print(color("✗ Usage: hermes cron incidents silence <id> --reason \"why it stays quiet\"",
+                        Colors.RED))
+            return 1
+        if silence_incident(incident_id, reason):
+            print(color(f"✓ Incident {incident_id} silenced: {reason}", Colors.GREEN))
+        else:
+            print(color(f"Incident {incident_id} not found, already alerted, or already silenced.",
+                        Colors.YELLOW))
+        return 0
+    if action == "sweep":
+        return _cron_incident_sweep(args)
 
     state = getattr(args, "state", None)
     incidents = list_incidents(state=state)
@@ -438,15 +457,118 @@ def cron_incidents(args) -> int:
         rows = [("Job", inc["job_id"]), ("Type", inc.get("failure_type", "unknown")),
                 ("First seen", inc.get("first_seen_at", "?")),
                 ("Last seen", inc.get("last_seen_at", "?")), ("Error", error_text),
+                ("Silenced", inc.get("silence_reason")),
                 ("Output", inc.get("output_file"))]
         print(f"  {color(inc['id'], Colors.YELLOW)}  {state_display}")
         for label, value in rows:
-            if label != "Output" or value:
+            # Optional fields (output path, silence reason) stay off the row when unset.
+            if value or label not in ("Output", "Silenced"):
                 print(f"    {label + ':':<12}{value}")
         print()
     print(color(f"  {len(incidents)} incident(s)  |  ack one with: hermes cron incidents ack <id>",
                 Colors.DIM))
     return 0
+
+
+def _describe_pending(label: str, rows: list[dict], lane_for) -> None:
+    """Print one pending/lane line per incident (shared by ``sweep --dry-run`` and its report)."""
+    for row in rows:
+        lane = lane_for(row)
+        suffix = "" if lane else "  (no alert lane resolved)"
+        print(f"  {color(label, Colors.YELLOW)} {row.get('id')}  job={row.get('job_id')}  "
+              f"state={row.get('state')}  first seen {row.get('first_seen_at')}{suffix}")
+
+
+def _cron_incident_sweep(args) -> int:
+    """``hermes cron incidents sweep [--dry-run] [--to LANE] [--min-age-minutes N]``.
+
+    Announces incidents that were recorded but never announced (``alerted_at IS NULL`` and not
+    silenced), one batched notice per job, and returns 1 while any of them is still unannounced.
+    """
+    from cron.incident_sweep import SWEEP_MIN_AGE_MINUTES, resolve_lane, run
+    from cron.jobs import get_job
+
+    raw_age = getattr(args, "min_age_minutes", None)
+    min_age = SWEEP_MIN_AGE_MINUTES if raw_age is None else max(0.0, float(raw_age))
+    lane_override = str(getattr(args, "to", None) or "").strip()
+
+    def _lane_for(row: dict) -> str:
+        return resolve_lane(get_job(str(row.get("job_id") or "")) or {}, lane_override)
+
+    if getattr(args, "dry_run", False):
+        from cron.incidents import pending_unannounced
+        rows = pending_unannounced(min_age)
+        if not rows:
+            print(color(f"✓ No unannounced cron incidents older than {min_age:g}m.", Colors.GREEN))
+            return 0
+        print(color(f"{len(rows)} unannounced incident(s) older than {min_age:g}m:", Colors.YELLOW))
+        _describe_pending("-", rows, _lane_for)
+        return 0
+
+    report = run(force=True, min_age_minutes=min_age, lane_override=lane_override)
+    if error := report.get("error"):
+        print(color(f"✗ Incident sweep failed: {error}", Colors.RED))
+        return 1
+    if report.get("skipped") == "locked":
+        # Another process (the gateway tick, or a second CLI) owns this home's sweep. It sends the
+        # same rows, so this command reports that honestly instead of claiming nothing was pending.
+        print(color(f"⚠ {report.get('reason') or 'another incident sweep is running'}; "
+                    "nothing was sent by this command.", Colors.YELLOW))
+        return 1
+    if normalized := report.get("normalized_acked"):
+        print(color(f"Recorded the ack disposition on {normalized} already-closed incident(s).",
+                    Colors.DIM))
+    announced, failed = report.get("alerted") or [], report.get("failed") or []
+    undeliverable = report.get("undeliverable") or []
+    if announced:
+        print(color(f"✓ Announced {len(announced)} incident(s): {', '.join(announced)}", Colors.GREEN))
+    if not (failed or undeliverable):
+        if not announced:
+            print(color("✓ No unannounced cron incidents to send.", Colors.GREEN))
+        return 0
+    from cron.incidents import list_incidents
+
+    by_id = {row["id"]: row for row in list_incidents()}
+    if failed:
+        print(color(f"✗ Delivery failed for {len(failed)} incident(s) (left pending):", Colors.RED))
+        for job_id, detail in (report.get("errors") or {}).items():
+            print(f"  job={job_id}: {detail}")
+        _describe_pending("-", [by_id[i] for i in failed if i in by_id], _lane_for)
+    if undeliverable:
+        print(color(f"⚠ {len(undeliverable)} incident(s) have no alert lane "
+                    f"({report.get('undeliverable_reason', 'no lane')}):", Colors.YELLOW))
+        _describe_pending("-", [by_id[i] for i in undeliverable if i in by_id], _lane_for)
+    return 1
+
+
+def _cron_incident_doctor_issues() -> list[str]:
+    """Read-only: incidents recorded but never announced, older than the sweep threshold.
+
+    A row here is a failure the operator was never told about — the exact hole
+    ``cron.incident_sweep`` closes. Rows the sweeper cannot deliver (no lane) are reported too:
+    they are pending, not silent.
+    """
+    try:
+        from cron.incident_sweep import (
+            NO_LANE_REASON, SWEEP_MIN_AGE_MINUTES, _ledger_missing, resolve_lane)
+        from cron.incidents import pending_unannounced
+        from cron.jobs import get_job
+
+        if _ledger_missing():
+            return []  # a profile that never ran cron has no ledger; doctor must not mint one
+        rows = pending_unannounced(SWEEP_MIN_AGE_MINUTES)
+    except Exception:
+        return []  # a store that cannot be read is `hermes cron incidents`' problem, not doctor's
+    issues = []
+    for row in rows:
+        job = get_job(str(row.get("job_id") or "")) or {}
+        label = job.get("name") or row.get("job_id")
+        suffix = "" if resolve_lane(job) else f" — {NO_LANE_REASON}"
+        issues.append(
+            f"incident {row.get('id')} ({row.get('state')}) for {label} was never announced "
+            f"(first seen {row.get('first_seen_at')}){suffix}; run `hermes cron incidents sweep`"
+        )
+    return issues
 
 
 _PERMISSION_HINT = ("  Hint: jobs.json may be owned by another user (e.g. rewritten by a root "
@@ -808,11 +930,22 @@ def cron_doctor() -> int:
     from cron.jobs import list_jobs
     jobs = list_jobs(include_disabled=False)
     findings = [(job, issues) for job in jobs if (issues := _cron_doctor_issues_for_job(job))]
-    if not findings:
+    incident_issues = _cron_incident_doctor_issues()
+    if not findings and not incident_issues:
         print(color("✓ Cron doctor found no issues", Colors.GREEN))
         note = f"  Checked {len(jobs)} active job(s)." if jobs else "  No active jobs configured."
         print(color(note, Colors.DIM))
         return 0
+    if incident_issues:
+        # A recorded failure nobody was told about outranks per-job hygiene: report it first.
+        print(color(f"Cron doctor found {len(incident_issues)} never-announced incident(s):",
+                    Colors.YELLOW))
+        for issue in incident_issues:
+            print(f"    - {issue}")
+        print()
+    if not findings:
+        print(color("Review the findings above, then run `hermes cron doctor` again.", Colors.DIM))
+        return 1
     issue_count = sum(len(issues) for _, issues in findings)
     print(color(f"Cron doctor found {issue_count} issue(s) across {len(findings)} job(s):", Colors.YELLOW))
     print()

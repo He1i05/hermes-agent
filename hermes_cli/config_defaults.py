@@ -1835,6 +1835,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # silences a signature for good. 0 = re-alert on every failing run. Keep in sync with
         # cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS.
         "failure_repeat_alert_hours": 6,
+        # Fallback alert lane ("discord:<chat_id>", "telegram:<chat_id>", "all", ...) for cron
+        # incidents that were recorded but never announced — e.g. a job whose own deliver lane is
+        # "local". Unset = use the failing job's failure_deliver/deliver. `hermes cron doctor`
+        # reports rows that still have no lane. Swept by cron.incident_sweep on the gateway tick.
+        "incident_alert_delivery": None,
     },
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per

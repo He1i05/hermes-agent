@@ -4107,13 +4107,19 @@ def _housekeeping_checkpoint_prune() -> None:
 
 def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
     """Drain each profile's worker queue through its own bots or, on platforms it doesn't own,
-    through the primary's routed native bots or the shared Relay."""
+    through the primary's routed native bots or the shared Relay.
+
+    Also runs the unannounced-incident sweep for the same profile scope: an incident recorded by a run
+    whose alert never left the process (local lane, failed or suppressed send) is announced here, once.
+    """
     from cron import scheduler as cron_scheduler
     from cron import scheduler_preflight as sched_preflight
+    from cron import incident_sweep as cron_incident_sweep
 
     if runner is None:
         if adapters is not None:
             cron_scheduler.drain_delivery_queue(adapters, loop)
+        cron_incident_sweep.run(adapters=adapters, loop=loop)
         return
     for profile_name, profile_home in _handoff_watch_scopes(runner):
         profile_adapters = (adapters if profile_name is None
@@ -4126,6 +4132,7 @@ def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
                     return (getattr(runner, "_profile_bot_platforms", None) or {}).get(name)
                 profile_adapters = sched_preflight.cron_delivery_adapters(profile_adapters, _owned, adapters)
             cron_scheduler.drain_delivery_queue(profile_adapters, loop)
+            cron_incident_sweep.run(adapters=profile_adapters, loop=loop)
 
 
 def _start_gateway_housekeeping(
