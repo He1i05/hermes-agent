@@ -51,9 +51,18 @@ SUCCESS_OUTCOMES = frozenset({"completed"})
 #: exit code / artifact evidence, never from text).
 _CARD_METADATA_MARKERS = ("protocol_violation", "work_present", "terminal_provider")
 
+#: The submitter's bounded admission ladder (``kanban_worker_client``) prints this once it gives up
+#: having admitted NOTHING. It arrives behind ``HOST_LOSS_WRAPPER`` — the submitter prefixes every
+#: refusal — but no turn ever started, so the booking is the CARD's: the budget is charged and the
+#: breaker parks a diagnosable card instead of an infra respawn loop that never reaches a human.
+#: One constant, two readers: this module's text predicate and ``kanban_db_dispatch._host_loss_class``
+#: (the landed booking predicate, which owns the decision).
+ADMISSION_EXHAUSTED_MARKER = "nothing was admitted"
+
 #: Text markers for the same classes, for legacy rows that predate the metadata
 #: keys. Both the underscored and the prose forms occur in the tree.
 _CARD_TEXT_MARKERS = (
+    ADMISSION_EXHAUSTED_MARKER,
     "protocol_violation",
     "protocol violation",
     "work_present",
@@ -127,6 +136,13 @@ ERROR_VECTORS: tuple[tuple[str, Optional[str]], ...] = (
         "pid 42 exited with code 1 Worker's last output: "
         "'Kanban owner refused: Kanban execution unknown; retained by owner'",
         FAILURE_INFRA,
+    ),
+    (
+        # The bounded admission ladder's exhaustion admitted NOTHING: the card's budget, never a
+        # host loss — even though the submitter prints it behind the host-loss wrapper.
+        "pid 42 exited with code 1 Worker's last output: 'Kanban owner refused: Kanban admission "
+        "refused 5 times, nothing was admitted: storage_unavailable'",
+        FAILURE_CARD,
     ),
     (
         "pid 42 exited with code 1 Worker's last output: \"WorkerPersistenceError('owner_unavailable')\"",
