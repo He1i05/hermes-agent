@@ -938,6 +938,14 @@ def _error_fingerprint(error_text: str) -> str:
 #     runs) and position cannot decide it: both print orders occur in the wild.
 _INFRASTRUCTURE_TAIL_CHARS = 200
 _INFRASTRUCTURE_BURST_MIN = 3
+# A host-caused loss is retried, spaced (the respawn guard's cooldown ladder), and never charged —
+# but not forever. Past this many consecutive host losses of ONE card the streak has stopped being
+# evidence about the host (a live gateway does not lose the same card's admission five times) and
+# become a card that cannot be admitted at all. It is then booked as the card's, with the streak
+# named and the budget charged, so the breaker parks it for an operator instead of an unbounded
+# respawn loop. Measured before the bound: 161 ``execution_unknown`` crash bookings, one card alone
+# took 8 in 50 minutes, every one of them with ``consecutive_failures`` untouched.
+_INFRASTRUCTURE_MAX_STREAK = 5
 _HOST_LOSS_WRAPPER = "Kanban owner refused:"
 _WRAPPED_CLASSES = (  # ordered: CAUSE first, CONSEQUENCE last
     ("Gateway connection timed out", "gateway_timeout"),
@@ -1674,9 +1682,17 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             # Pre-close on purpose: phase 3's ``_end_run`` is the only writer of this
             # run's metadata, so the streak is computed here, while the run is still
             # open — hence ``1 +`` (it counts the run being booked, never N-1).
-            dead.event_payload["infrastructure_streak"] = 1 + _infrastructure_streak_before(
-                conn, cand.task_id
-            )
+            streak = 1 + _infrastructure_streak_before(conn, cand.task_id)
+            dead.event_payload["infrastructure_streak"] = streak
+            if streak > _INFRASTRUCTURE_MAX_STREAK:
+                # The bounded-retry limit: this card has now lost its admission more times than a
+                # live host plausibly can, so the booking stops being "the host's fault, retry
+                # spaced" and becomes the card's — the budget is charged and the operator is told.
+                # The run's own metadata must agree with the booking (it is written from this
+                # payload in phase 3), or the board would still badge it infra.
+                dead.infrastructure = False
+                dead.event_payload.pop("infrastructure", None)
+                dead.event_payload["infrastructure_exhausted"] = streak
         bookings.append((cand, dead))
 
     # Burst pass: the same host failure 3+ times in ONE sweep is a host outage, not
@@ -1838,9 +1854,23 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
             # definition of infrastructure, not of a systemic card defect), and the
             # prefix makes the board's error column greppable by cause.
             infrastructure = bool(getattr(dead, "infrastructure", False))
-            is_systemic = (not infrastructure) and fp_counts.get(_error_fingerprint(error_text), 0) >= 3
+            exhausted = int(dead.event_payload.get("infrastructure_exhausted") or 0)
+            is_systemic = (
+                not infrastructure and not exhausted
+                and fp_counts.get(_error_fingerprint(error_text), 0) >= 3
+            )
             extra = {"pid": pid, "claimer": claimer}
-            if infrastructure:
+            if exhausted:
+                # The bounded-retry limit fired: name the streak and charge the card so the breaker
+                # parks it with a diagnosable cause instead of respawning it forever.
+                extra.update({
+                    "infrastructure_exhausted": exhausted,
+                    "infrastructure_class": dead.infrastructure_class,
+                })
+                error_text = (
+                    f"[admission retries exhausted after {exhausted} host-caused attempts] {error_text}"
+                )
+            elif infrastructure:
                 extra.update({
                     "infrastructure": True,
                     "infrastructure_class": dead.infrastructure_class,
@@ -1858,6 +1888,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 error=error_text,
                 outcome="crashed",
                 failure_limit=1 if is_systemic else None,
+                force_trip=bool(exhausted),
                 release_claim=False,
                 end_run=False,
                 event_payload_extra=extra,
