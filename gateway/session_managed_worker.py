@@ -809,6 +809,36 @@ _UNSCOPED_DETACH_CONSEQUENCE = (
 )
 
 
+def _settles_delivered(exc) -> bool:
+    """True when a loss AFTER a delivered result is teardown, not an end the owner must honour.
+
+    A Stop, a superseded generation or a cancelled drain are deliberate ends: they keep the existing
+    unknown/park semantics, because whatever ended them owns the turn's outcome.
+    """
+    if isinstance(exc, asyncio.CancelledError):
+        return False
+    return getattr(exc, 'reason', None) not in ('managed_worker_stopped', 'stale_generation')
+
+
+async def _settle_accepted(authority, ref, row, scope, accepted, usage, process, worker) -> str:
+    """Settle a delivered turn as ITS OWN outcome — the one path 'finished' and a post-result
+    teardown failure both take, so the admission is a function of the accepted result and never of
+    which frame the child managed to send last.
+    """
+    with suppress(subprocess.TimeoutExpired):
+        await asyncio.to_thread(process.wait, 10)
+    accepted = _with_stop_cause(accepted, worker)
+    await _finalize_managed_refusal(authority, scope['session_id'], accepted)
+    from gateway.reply_delivery import settle_managed_reply
+    response = await asyncio.to_thread(settle_managed_reply, authority.persistence, accepted, _automation_kind(row),
+                                       session_id=authority.physical_target(ref))
+    # Like in-process execution, settlement belongs to the drain's stream lock.
+    authority.pending_results[row['admission_id']] = {
+        'result': {**accepted, 'local_viewer': True}, 'usage': usage,
+        **await asyncio.to_thread(_settled_session_usage, authority, scope['session_id'], accepted, scope['execution_id'])}
+    return response
+
+
 async def _spawn_registered_worker(authority, ref, row, policy=None):
     """Spawn the turn's child and register it for Stops: ``(worker, process, detachable)``, or None when the spawn was
     cancelled (the interrupted result is already recorded). The generation stays marked spawning until registration."""
@@ -1014,48 +1044,48 @@ async def _pump(authority, ref, row, worker, process, scope):
     """Consume frames; expose the pending result only after execution.finish returns."""
     from gateway.run_turn_progress import publish_worker_tool_event
     accepted = usage = None
-    while True:
-        frame = await worker.next_frame(None, ack=STOP_ACK_SECONDS)
-        # The claim's execution stamp, not a ledger read per frame (publish_execution fences the same way).
-        if authority.executing.get(ref.session_id) != row['generation']:
-            raise AuthorityRefusal('stale_generation')
-        with authority.sessions[ref.session_id].event_stream.lock:
-            if _prompt_frame(authority, ref, row, worker, frame):
+    try:
+        while True:
+            frame = await worker.next_frame(None, ack=STOP_ACK_SECONDS)
+            # The claim's execution stamp, not a ledger read per frame (publish_execution fences the same way).
+            if authority.executing.get(ref.session_id) != row['generation']:
+                raise AuthorityRefusal('stale_generation')
+            with authority.sessions[ref.session_id].event_stream.lock:
+                if _prompt_frame(authority, ref, row, worker, frame):
+                    continue
+            if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
+                raise AuthorityRefusal('managed_worker_failed')
+            kind = frame.get('type')
+            if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
                 continue
-        if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
-            raise AuthorityRefusal('managed_worker_failed')
-        kind = frame.get('type')
-        if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
-            continue
-        if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
-            authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
-            continue
-        if publish_worker_tool_event(authority, ref.session_id, row['generation'], frame):
-            continue
-        if kind == 'result' and set(frame) == {'type', 'result'} and accepted is None:
-            try:
-                accepted, usage = accept_result(frame['result'])
-            except ValueError as exc:
-                raise AuthorityRefusal('invalid_worker_result') from exc
-            authority.sessions[ref.session_id].controls.snapshot(ref.session_id, None)
-            await asyncio.to_thread(worker.send, {'type': 'finish'})
-            continue
-        if frame == {'type': 'finished'} and accepted is not None:
-            # 'finished' follows the worker's durable execution.finish: the turn is complete.
-            # A slow or non-zero interpreter exit after it is close()'s cleanup, not a loss.
-            with suppress(subprocess.TimeoutExpired):
-                await asyncio.to_thread(process.wait, 10)
-            accepted = _with_stop_cause(accepted, worker)
-            await _finalize_managed_refusal(authority, scope['session_id'], accepted)
-            from gateway.reply_delivery import settle_managed_reply
-            response = await asyncio.to_thread(settle_managed_reply, authority.persistence, accepted, _automation_kind(row),
-                                               session_id=authority.physical_target(ref))
-            # Like in-process execution, settlement belongs to the drain's stream lock.
-            authority.pending_results[row['admission_id']] = {
-                'result': {**accepted, 'local_viewer': True}, 'usage': usage,
-                **await asyncio.to_thread(_settled_session_usage, authority, scope['session_id'], accepted, scope['execution_id'])}
-            return response
-        raise AuthorityRefusal('invalid_worker_frame')
+            if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
+                authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
+                continue
+            if publish_worker_tool_event(authority, ref.session_id, row['generation'], frame):
+                continue
+            if kind == 'result' and set(frame) == {'type', 'result'} and accepted is None:
+                try:
+                    accepted, usage = accept_result(frame['result'])
+                except ValueError as exc:
+                    raise AuthorityRefusal('invalid_worker_result') from exc
+                authority.sessions[ref.session_id].controls.snapshot(ref.session_id, None)
+                await asyncio.to_thread(worker.send, {'type': 'finish'})
+                continue
+            if frame == {'type': 'finished'} and accepted is not None:
+                # 'finished' follows the worker's durable execution.finish: the turn is complete.
+                # A slow or non-zero interpreter exit after it is close()'s cleanup, not a loss.
+                return await _settle_accepted(authority, ref, row, scope, accepted, usage, process, worker)
+            raise AuthorityRefusal('invalid_worker_frame')
+    except (Exception, asyncio.CancelledError) as exc:
+        # The turn's answer is already on the wire: an error frame or a dead socket after it is
+        # the child's own teardown (measured: a starved owner answered its persistence receipt
+        # late, so the child reported ``managed_worker_failed`` after delivering the result).
+        # Settle the delivered answer — one idempotent settle for a delivered result, so no
+        # admission is ever booked ``unknown`` over work the card actually finished.
+        if accepted is not None and _settles_delivered(exc):
+            logger.info('Worker lost after delivery (%s); settling the result', exc)
+            return await _settle_accepted(authority, ref, row, scope, accepted, usage, process, worker)
+        raise
 
 
 async def _turn_lost(authority, ref, row, policy, worker, scope, exc):

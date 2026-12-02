@@ -24,6 +24,85 @@ import time
 
 logger = logging.getLogger(__name__)
 
+# A starved owner answers this child's persistence writes late, not never: measured on this host at
+# load 4.5 on 4 cores, a ``worker.persist`` receipt came back only after the 20 s wait, as
+# ``WorkerPersistenceError('worker_receipt_timeout')``. The outbox journal is the idempotent record
+# — an unanswered entry stays ``pending`` keyed by its sequence, so re-sending it cannot double-apply
+# — and a sticky ``failure`` fails every later write in this worker. So the close drains that journal
+# with bounded backoff instead of failing a turn whose ANSWER is already on the wire.
+OUTBOX_DRAIN_ATTEMPTS = 3
+OUTBOX_DRAIN_BACKOFF_S = 1.0
+OUTBOX_DRAIN_BACKOFF_MAX_S = 4.0
+
+
+class WorkerPersistenceFailed(RuntimeError):
+    """The turn's answer is already delivered; only its durable close could not be confirmed."""
+
+    def __init__(self, cause: str) -> None:
+        super().__init__(cause)
+        self.cause = cause
+
+
+def persistence_cause(exc) -> str:
+    """One bounded line naming a persistence failure (never a traceback; it reaches the board)."""
+    text = str(exc).strip()
+    return text or type(exc).__name__
+
+
+def drain_outbox(store) -> str:
+    """Resend the owner's unanswered persistence entries with bounded, jittered backoff.
+
+    Returns ``""`` when the outbox drained (or was empty), else the last failure's cause. Never
+    raises: the caller decides whether a still-stuck outbox is fatal.
+    """
+    from agent.retry_utils import jittered_backoff
+    cause = ''
+    for attempt in range(OUTBOX_DRAIN_ATTEMPTS):
+        try:
+            store.retry_pending()
+            return ''
+        except Exception as exc:  # health: allow BLE001 -- the cause is returned, never raised
+            cause = persistence_cause(exc)
+            if attempt + 1 >= OUTBOX_DRAIN_ATTEMPTS:
+                break
+            logger.warning('persistence outbox drain failed (%s); retrying', cause)
+            time.sleep(jittered_backoff(attempt + 1, base_delay=OUTBOX_DRAIN_BACKOFF_S,
+                                        max_delay=OUTBOX_DRAIN_BACKOFF_MAX_S, jitter_ratio=0.25))
+    return cause
+
+
+def close_execution(store) -> None:
+    """Durably close the turn, draining the outbox once when the owner missed the first attempt.
+
+    Raises :class:`WorkerPersistenceFailed` carrying the cause: this runs AFTER the result frame, so
+    the owner settles the answer as the turn's outcome and only the close is reported failed.
+    """
+    try:
+        store.finish()
+        return
+    except Exception as exc:  # health: allow BLE001 -- re-raised as the named close failure
+        cause = persistence_cause(exc)
+    if not drain_outbox(store):
+        try:
+            store.finish()  # the drain cleared the sticky failure: close for real
+            return
+        except Exception as exc:  # health: allow BLE001 -- re-raised as the named close failure
+            raise WorkerPersistenceFailed(persistence_cause(exc)) from exc
+    raise WorkerPersistenceFailed(cause)
+
+
+def error_detail(exc) -> str:
+    """The bounded cause the owner books and the board quotes.
+
+    ``managed_worker_failed`` alone cannot tell a starved persistence receipt from a crash, which is
+    what made every loss read as an unexplained ``execution unknown``.
+    """
+    cause = getattr(exc, 'cause', None)
+    if isinstance(cause, str) and cause:
+        return f'worker_persistence:{cause}'[:120]
+    return f'worker_failure:{type(exc).__name__}'[:120]
+
+
 MAX_FRAME = 4 * 1024 * 1024
 BOOTSTRAP_FIELDS = {'version', 'home', 'scope', 'policy', 'api_key', 'text', 'route', 'user_id', 'chat_id',
                     'turn_author', 'safe_mode', 'ignore_user_config'}
@@ -573,13 +652,21 @@ def execute(frame, channel, controls_in=None):
             # after execution.finish is a stale_generation write that fails the close-time flush.
             from agent.title_generator import wait_for_title_upgrades
             wait_for_title_upgrades()
-            store.flush_token_counts()
+            # A starved owner answers late; losing token counters is cosmetic, losing a finished
+            # turn is not (the owner recomputes usage from the rows that DID commit).
+            if drain_outbox(store):
+                logger.warning('persistence outbox still stuck before the usage flush')
+            try:
+                store.flush_token_counts()
+            except Exception as exc:  # health: allow BLE001 -- usage is display-only
+                logger.warning('usage flush abandoned (%s); the turn result is still delivered',
+                               persistence_cause(exc))
             if result.get('final_response') is None and (result.get('interrupted') or result.get('failed')):
                 result['final_response'] = ''
             channel.send('result', result=result_frame(result))
             if not _await_finish(controls, channel):
                 raise ValueError('managed_finish_timeout')
-            store.finish()
+            close_execution(store)
             if detachable:
                 controls.finish_persisted.set()
             channel.send('finished')
@@ -674,10 +761,10 @@ def main():
             from agent.managed_worker_detach.channel import DetachableChannel, detach_spec, identity
             channel = DetachableChannel(channel.stream, detach_spec(frame), identity(frame['scope']))
         execute(frame, channel, controls_in)
-    except Exception:
+    except Exception as exc:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        channel.send('error', reason='managed_worker_failed')
+        channel.send('error', reason='managed_worker_failed', detail=error_detail(exc))
         return 1
     finally:
         drain = getattr(channel, 'drain_before_exit', None)

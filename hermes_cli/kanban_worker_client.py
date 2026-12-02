@@ -25,6 +25,18 @@ from typing import Optional
 OWNER_WAIT_S = 180.0
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
+# The owner's ADMISSION write can lose its board lock — the board is the cross-profile dispatch bus,
+# busy timeout up to 120 s — and answer ``storage_unavailable``; measured: a worker exited rc=1 on
+# exactly that refusal with the card's retry budget untouched. Nothing was admitted, and
+# ``kanban.run`` writes its ``owner_admitted`` marker once per attempt, so asking again meets the
+# marker and resumes the same session instead of double-submitting. Bounded: a board that stays
+# unavailable is the CARD's budget's business (a specific diagnostic, no unbounded worker loop).
+ADMISSION_REFUSAL_ATTEMPTS = 4
+ADMISSION_REFUSAL_BASE_S = 2.0
+ADMISSION_REFUSAL_MAX_S = 60.0
+#: Closed vocabulary of refusals a retry can clear: the board's own availability answers. Never a
+#: permission refusal, and never one of ``restartable``'s restart reasons.
+TRANSIENT_ADMISSION_REFUSALS = ("storage_unavailable", "database is locked", "database table is locked")
 
 
 def admission_answer_budget():
@@ -60,6 +72,7 @@ async def run(params, board_db):
     # worker, and one that stays silent for ``OWNER_WAIT_S`` fails the worker honestly.
     claim = _Claim(answered=time.monotonic())
     failures = 0
+    refusals = 0
     while True:
         seen = claim.answered
         try:
@@ -79,8 +92,16 @@ async def run(params, board_db):
         # A restart also surfaces as a refused or reset dial, a failed handshake, or an answer
         # that never came.
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
-            if not restartable(exc):
+            refused = claim.admission_id is None and _transient_admission_refusal(exc)
+            if not refused and not restartable(exc):
                 raise
+            refusals = refusals + 1 if refused else 0
+            if refusals > ADMISSION_REFUSAL_ATTEMPTS:
+                # Nothing was admitted, so the card must be charged rather than parked as host loss:
+                # the diagnostic names the refusal, not an unexplained "execution unknown".
+                raise GatewayClientError(
+                    f'Kanban admission refused {refusals} times, nothing was admitted: {str(exc)[:120]}'
+                ) from exc
             if claim.silent_for() >= OWNER_WAIT_S:
                 # WebSocket errors can embed remote bodies; only our own messages are quoted.
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
@@ -91,8 +112,27 @@ async def run(params, board_db):
             return _exit_code(receipt, params, board_db)
         failures = 1 if claim.answered != seen else failures + 1
         # Jittered (1-2 s first, up to 16 s): workers of one dead owner do not all redial, and so
-        # start a replacement, in the same instant.
-        await asyncio.sleep(jittered_backoff(failures, base_delay=1.0, max_delay=8.0, jitter_ratio=1.0))
+        # start a replacement, in the same instant. An admission refusal spans a board-lock window
+        # instead (the write already outlived every busy retry), so its ladder starts wider.
+        if refusals:
+            delay = jittered_backoff(refusals, base_delay=ADMISSION_REFUSAL_BASE_S,
+                                     max_delay=ADMISSION_REFUSAL_MAX_S, jitter_ratio=1.0)
+        else:
+            delay = jittered_backoff(failures, base_delay=1.0, max_delay=8.0, jitter_ratio=1.0)
+        await asyncio.sleep(delay)
+
+
+def _transient_admission_refusal(exc) -> bool:
+    """True when the owner refused an as-yet-unadmitted attempt for a reason asking again can clear.
+
+    Closed vocabulary on purpose: the board's own availability answers. A permission refusal, a
+    protocol mismatch or a delivery bug is the owner's final word and must fail the worker at once.
+    """
+    from hermes_cli.gateway_client import GatewayClientError  # lazy: this module boots on a bare ``-m``
+    if not isinstance(exc, GatewayClientError):
+        return False
+    text = str(exc)
+    return any(token in text for token in TRANSIENT_ADMISSION_REFUSALS)
 
 
 async def _discard(events):
