@@ -497,6 +497,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "retention_days": 7,
         "min_interval_hours": 24,
     },
+    # Bounded retention for per-profile caches and checkpoint stores, enforced by
+    # `python3 scripts/profile_retention.py --apply` (dry-run by default). Caches:
+    # evict entries older than max_age_days and, per profile, the oldest eligible
+    # entries until the profile fits max_profile_mb. Checkpoints: always keep the
+    # newest keep_last_projects projects and drop stale/over-ceiling ones. Nothing
+    # younger than the min-age floor is touched, and databases/symlinks/card-owned
+    # scratch are never candidates. See website/docs/user-guide/checkpoints-and-rollback.md.
+    "retention": {
+        "caches": {
+            "max_age_days": 14,
+            "min_age_hours": 6,
+            "max_profile_mb": 2048,
+        },
+        "checkpoints": {
+            "keep_last_projects": 5,
+            "max_age_days": 7,
+            "min_keep_hours": 12,
+            "max_profile_mb": 500,
+        },
+    },
     # Hard cap (chars) for one auto-loaded context file (SOUL.md, AGENTS.md, CLAUDE.md, .hermes.md,
     # .cursorrules) before head/tail truncation. null = scale with the model's context window (floor
     # 20K, ceiling 500K); a positive int pins a fixed cap. Separate from read_file limits.

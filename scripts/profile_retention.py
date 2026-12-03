@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Bounded retention for per-profile caches and checkpoint stores.
+
+Dry-run by default; ``--apply`` deletes. Every planned removal is written to the
+manifest BEFORE anything is deleted (``--manifest``, default
+``retention-manifest.txt`` / ``retention-manifest.dryrun.txt`` next to the CWD).
+
+Policy comes from the ``retention:`` section of the active Hermes config
+(``~/.hermes/config.yaml``), with the flags below as explicit overrides.
+
+Usage (from the repo root, or via the deployed checkout):
+    python3 scripts/profile_retention.py                    # dry run
+    python3 scripts/profile_retention.py --apply --quiet    # what cron runs
+    python3 scripts/profile_retention.py --apply --cache-max-profile-mb 1024
+
+Hot paths are never scanned: only ``profiles/<name>/cache/`` and
+``profiles/<name>/checkpoints/``. ``state.db``/``*.db``/``*.sqlite*`` files,
+symlinks and scratch owned by an open kanban card are excluded in code.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from hermes_cli.storage_retention import (  # sys.path bootstrap above
+    CachePolicy,
+    CheckpointPolicy,
+    format_report,
+    policies_from_config,
+    run_retention,
+)
+
+
+def _config_section() -> dict:
+    try:
+        from hermes_cli.config import load_config
+
+        section = load_config().get("retention")
+        return section if isinstance(section, dict) else {}
+    except Exception:
+        return {}
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--apply", action="store_true", help="delete (default is dry run)")
+    parser.add_argument("--manifest", type=Path, default=None, help="manifest output path")
+    parser.add_argument("--profiles-root", type=Path, default=None,
+                        help="profiles directory (default: <hermes home>/profiles)")
+    parser.add_argument("--kanban-db", type=Path, default=None,
+                        help="kanban database used to protect scratch owned by open cards")
+    parser.add_argument("--quiet", action="store_true", help="only print when something was removed")
+    parser.add_argument("--cache-max-age-days", type=float, default=None)
+    parser.add_argument("--cache-min-age-hours", type=float, default=None)
+    parser.add_argument("--cache-max-profile-mb", type=int, default=None)
+    parser.add_argument("--checkpoint-keep-last", type=int, default=None)
+    parser.add_argument("--checkpoint-max-age-days", type=float, default=None)
+    parser.add_argument("--checkpoint-min-keep-hours", type=float, default=None)
+    parser.add_argument("--checkpoint-max-profile-mb", type=int, default=None)
+    return parser.parse_args(argv)
+
+
+def _hermes_home() -> Path:
+    from hermes_constants import get_hermes_home
+
+    return Path(get_hermes_home())
+
+
+def policies(args: argparse.Namespace) -> tuple[CachePolicy, CheckpointPolicy]:
+    cache_policy, checkpoint_policy = policies_from_config(_config_section())
+    cache_policy = CachePolicy(
+        max_age_days=cache_policy.max_age_days if args.cache_max_age_days is None else args.cache_max_age_days,
+        min_age_hours=cache_policy.min_age_hours if args.cache_min_age_hours is None else args.cache_min_age_hours,
+        max_bytes=cache_policy.max_bytes if args.cache_max_profile_mb is None else args.cache_max_profile_mb * 1024 * 1024,
+    )
+    checkpoint_policy = CheckpointPolicy(
+        keep_last_projects=(
+            checkpoint_policy.keep_last_projects
+            if args.checkpoint_keep_last is None else args.checkpoint_keep_last
+        ),
+        max_age_days=checkpoint_policy.max_age_days if args.checkpoint_max_age_days is None else args.checkpoint_max_age_days,
+        min_keep_hours=checkpoint_policy.min_keep_hours if args.checkpoint_min_keep_hours is None else args.checkpoint_min_keep_hours,
+        max_bytes=(
+            checkpoint_policy.max_bytes
+            if args.checkpoint_max_profile_mb is None
+            else args.checkpoint_max_profile_mb * 1024 * 1024
+        ),
+    )
+    return cache_policy, checkpoint_policy
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    home = _hermes_home()
+    profiles_root = args.profiles_root or home / "profiles"
+    kanban_db = args.kanban_db or home / "kanban.db"
+    manifest = args.manifest or Path.cwd() / (
+        "retention-manifest.txt" if args.apply else "retention-manifest.dryrun.txt"
+    )
+    cache_policy, checkpoint_policy = policies(args)
+    if not profiles_root.is_dir():
+        print(f"no profiles directory at {profiles_root}", file=sys.stderr)
+        return 2
+    report = run_retention(
+        profiles_root,
+        cache_policy=cache_policy,
+        checkpoint_policy=checkpoint_policy,
+        dry_run=not args.apply,
+        manifest_path=manifest,
+        kanban_db=kanban_db if kanban_db.is_file() else None,
+    )
+    if not args.quiet or report.cache_removed or report.checkpoint_removed:
+        print(format_report(report))
+    return 1 if report.errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

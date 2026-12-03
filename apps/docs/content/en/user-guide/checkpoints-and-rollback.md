@@ -321,6 +321,49 @@ hermes checkpoints clear-legacy
 
 to reclaim the space. Legacy archives are also swept by `auto_prune` after `retention_days`.
 
+## Bounded Profile Storage Retention
+
+Each profile under `~/.hermes/profiles/<name>/` keeps its own `cache/` (fetched
+pages, spillover, `scratch/` probe homes) and `checkpoints/` trees. Both are
+regenerable, and on a long-lived multi-profile install neither is bounded by the
+checkpoint auto-prune, which only sees the profile it runs in.
+
+`scripts/profile_retention.py` enforces the bound across every profile. It is a
+dry run unless `--apply` is passed, and it writes the full plan to a manifest
+(`retention-manifest.dryrun.txt` / `retention-manifest.txt`) **before** deleting
+anything:
+
+```bash
+python3 scripts/profile_retention.py                  # preview
+python3 scripts/profile_retention.py --apply --quiet  # cron form
+```
+
+```yaml
+retention:
+  caches:
+    max_age_days: 14          # evict top-level cache entries older than this
+    min_age_hours: 6          # never touch anything newer, even over the ceiling
+    max_profile_mb: 2048      # per-profile ceiling; oldest eligible entries go first
+  checkpoints:
+    keep_last_projects: 5     # always keep the N most recently used workdirs
+    max_age_days: 7           # drop projects untouched longer than this (beyond the newest N)
+    min_keep_hours: 12        # the ceiling never drops a project touched this recently
+    max_profile_mb: 500       # per-profile store cap; oldest remaining projects go first
+```
+
+The pass only scans `profiles/<name>/cache/` and `profiles/<name>/checkpoints/`.
+It never follows a symlink out of a profile, and it never removes SQLite
+databases or their sidecars (`state.db*`, `kanban.db*`, `*.db`, `*.sqlite*`) —
+a directory tree holding one of those is excluded whole. `cache/scratch`
+entries named after a kanban card
+(`t_<id>-…`) are kept while that card is not `done`/`archived`, so a blocked or
+queued card keeps its probe files. Re-running is idempotent: a second pass plans
+nothing new.
+
+When the newest checkpoint projects alone exceed `max_profile_mb`, the store
+stays above the cap and that is reported: one rollback snapshot per live project
+is never sacrificed just to reach the number.
+
 ## Best Practices
 
 - **Enable checkpoints only when you need them** — `hermes chat --checkpoints` or per-agent `enabled: true`.
