@@ -40,6 +40,7 @@ CORE_RUNTIME_KEYS: dict[str, str] = {
     **{f"terminal.{key}": "hermes_cli/terminal_env.py TERMINAL_CONFIG_ENV_MAP" for key in (
         "docker_orphan_reaper", "docker_persist_across_processes", "lifetime_seconds", "sandbox_dir",
         "ssh_host", "ssh_key", "ssh_port", "ssh_user")},
+    "cron.poller_supervisor": "cron/poller_supervisor.py supervisor_config() (unset = disabled)",
 }
 
 
