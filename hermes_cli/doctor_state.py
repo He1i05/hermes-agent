@@ -266,6 +266,30 @@ def unpruned_cache_hogs(hermes_home: Path, min_bytes: int = _UNPRUNED_CACHE_WARN
     return sorted(hogs, key=lambda item: -item[1])
 
 
+# A write-health probe copies state.db into TMPDIR; well above any legitimate scratch file, so this only
+# names the leak: a full store copy under cache/scratch comes from a run killed mid-probe.
+_ORPHANED_PROBE_SNAPSHOT_BYTES = 50 * 1024 * 1024
+
+
+def orphaned_probe_snapshots(scratch: Path, min_bytes: int = _ORPHANED_PROBE_SNAPSHOT_BYTES) -> list[Path]:
+    """``cache/scratch/<tmp>/state.db`` copies a write-health probe left behind when its process died.
+
+    The probe copies the store into TMPDIR and removes the copy on every normal exit path, so a copy this large can
+    only be a killed run (``timeout``/SIGTERM) — the leak that once parked five ~1 GB files on one host."""
+    try:
+        candidates = list(scratch.glob("*/state.db"))
+    except OSError:
+        return []
+    found = []
+    for path in candidates:
+        try:
+            if path.is_file() and path.stat().st_size >= min_bytes:
+                found.append(path)
+        except OSError:  # vanished mid-scan: the prune or the owner removed it
+            continue
+    return found
+
+
 def _check_scratch_dir(hermes_home: Path, _DHH: str) -> None:
     """Report the scratch dir (TMPDIR target) and its size; a user-set TMPDIR elsewhere is shown, not judged."""
     from hermes_constants import (
@@ -273,6 +297,10 @@ def _check_scratch_dir(hermes_home: Path, _DHH: str) -> None:
     scratch = get_scratch_dir(hermes_home, prune=False)
     size = _human_bytes(scratch_dir_usage_bytes(scratch))
     check_ok(f"{_DHH}/cache/scratch/ is the scratch dir (TMPDIR; {size}, entries pruned after {SCRATCH_MAX_IDLE_HOURS}h idle)")
+    for snapshot in orphaned_probe_snapshots(scratch):
+        check_warn(f"{_DHH}/cache/scratch/{snapshot.parent.name}/state.db is a "
+                   f"{_human_bytes(snapshot.stat().st_size)} copy a killed write-health probe left behind "
+                   f"(nothing holds it) — delete {snapshot.parent}")
     from hermes_constants_scratch_stuck import removal_hint, stuck_entries
     for entry in stuck_entries(scratch):
         check_warn(f"{_DHH}/cache/scratch/{entry.name}/ holds files you may not delete, so the prune skips it — {removal_hint(entry)}")

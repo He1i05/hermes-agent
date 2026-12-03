@@ -13,11 +13,12 @@ from typing import Any, Generator, Optional
 from persistence.sqlite._state.dbfile import collect_state_db_stats, count_db_holders, iter_deleted_sqlite_sidecar_holders
 from persistence.sqlite._state.holders import describe_holder_pid, foreign_state_db_holders, held_store_refusal, read_only_db_uri
 from persistence.sqlite._state.repair import (
-    _db_opens_cleanly, _exclusive_repair_db_guard, _install_integrity_check_lease, _live_writer_holds_db,
+    _copy_database_snapshot, _db_opens_cleanly, _exclusive_repair_db_guard, _install_integrity_check_lease,
+    _live_writer_holds_db,
     repair_state_db_schema, state_db_has_structural_damage,
 )
 from persistence import PermanentStoreError, StoreContention
-from persistence.core.admin import WRITE_PROBE_SKIPPED, RepairGuard
+from persistence.core.admin import WRITE_PROBE_BUDGET_EXCEEDED, WRITE_PROBE_SKIPPED, RepairGuard
 from sqlite_support import (
     _on_disk_journal_mode, _set_journal_mode_no_wait, is_sqlite_wal_reset_vulnerable, path_on_cross_vm_fs,
 )
@@ -27,8 +28,13 @@ from ._base import AdminFile
 
 logger = logging.getLogger("gateway.lifecycle_ledger")
 
-# Above this the snapshot copy a held store needs costs more than the probe is worth; should_fix still probes.
-_WRITE_PROBE_SNAPSHOT_MAX_BYTES = 1 << 30
+# A held store is write-probed on a copy, so the probe costs a whole-file copy plus a whole-file integrity scan on
+# the user's disk. Doctor is a reporting command, so both steps share ONE deadline; the byte cap is that deadline at
+# a conservative floor copy rate, so an obviously oversized store is skipped without touching the disk at all.
+# (Unbounded, this ran 5+ minutes on a 1 GB store and left a full state.db copy in TMPDIR under every timeout kill.)
+_WRITE_PROBE_SNAPSHOT_BUDGET_S = 12.0
+_WRITE_PROBE_SNAPSHOT_MIN_THROUGHPUT_BPS = 20 * 1024 * 1024
+_WRITE_PROBE_SNAPSHOT_MAX_BYTES = int(_WRITE_PROBE_SNAPSHOT_BUDGET_S * _WRITE_PROBE_SNAPSHOT_MIN_THROUGHPUT_BPS)
 
 # The integrity check holds this phase's startup-watchdog lease (``_install_integrity_check_lease``).
 _INTEGRITY_CHECK_LEASE_PHASE = "state_db_unclean_integrity_check"
@@ -139,27 +145,37 @@ class DoctorAdmin(AdminFile):
     def write_health_reason(self, *, should_fix: bool) -> Optional[str]:
         """FTS/write-health probe (a rolled-back BEGIN IMMEDIATE). Against a store a live writer holds,
         that probe is the second-writer class, so probe a read-only snapshot instead; a quiet
-        store is probed in place. Returns the failure reason, None when healthy, or :data:`WRITE_PROBE_SKIPPED` when
-        the held store is over 1 GB and ``should_fix`` is False. A failed snapshot copy raises the store error."""
+        store is probed in place. Returns the failure reason, None when healthy, :data:`WRITE_PROBE_SKIPPED` when a
+        held store is too large to snapshot for the probe, or :data:`WRITE_PROBE_BUDGET_EXCEEDED` when the copy did
+        not finish inside the probe's deadline. A failed snapshot copy raises the store error."""
         state_db_path = self.db_path
         if not _live_writer_holds_db(state_db_path):
             return _db_opens_cleanly(state_db_path)
         if not should_fix and state_db_path.stat().st_size > _WRITE_PROBE_SNAPSHOT_MAX_BYTES:
             return WRITE_PROBE_SKIPPED
+        deadline_at = time.monotonic() + _WRITE_PROBE_SNAPSHOT_BUDGET_S
+        return self._write_health_on_snapshot(state_db_path, deadline_at=deadline_at)
+
+    def _write_health_on_snapshot(self, state_db_path: Path, *, deadline_at: float) -> Optional[str]:
+        """Copy the held store into TMPDIR and probe the copy, bounded by *deadline_at* end to end.
+
+        Both steps are bounded because either alone can outrun a reporting command: the copy is a whole file, and
+        the probe runs a whole-file ``integrity_check``. The temp dir is removed on every exit path here, so only a
+        kill can leave a copy behind — and the copy cannot be a full store when the deadline stops it."""
         import tempfile
-        with tempfile.TemporaryDirectory() as tmp, translated():
+        from hermes_cli.sqlite_safe_read import connect_tracked
+        with tempfile.TemporaryDirectory(prefix="hermes-write-probe-") as tmp, translated():
             snapshot = Path(tmp) / "state.db"
-            from hermes_cli.sqlite_safe_read import connect_tracked
             src = connect_tracked(read_only_db_uri(state_db_path), uri=True, timeout=1.0, tracking_path=state_db_path)
             try:
-                dest = sqlite3.connect(str(snapshot))  # health: allow HX015 -- temp snapshot this function owns
                 try:
-                    src.backup(dest)
-                finally:
-                    dest.close()
+                    _copy_database_snapshot(state_db_path, snapshot, source_connection=src,
+                                            timeout_seconds=max(0.0, deadline_at - time.monotonic()))
+                except TimeoutError:
+                    return WRITE_PROBE_BUDGET_EXCEEDED
             finally:
                 src.close()
-            return _db_opens_cleanly(snapshot)
+            return _db_opens_cleanly(snapshot, deadline_at=deadline_at)
 
     def integrity_check(self, *, deadline_s: Optional[float] = None) -> str:
         """``"ok"``, ``"absent"``, or the first ``quick_check`` complaint. Never raises.
