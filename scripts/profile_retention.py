@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Bounded retention for per-profile caches and checkpoint stores.
 
-Dry-run by default; ``--apply`` deletes. Every planned removal is written to the
-manifest BEFORE anything is deleted (``--manifest``, default
-``retention-manifest.txt`` / ``retention-manifest.dryrun.txt`` next to the CWD).
+Dry-run by default; ``--apply`` deletes (``--dry-run`` is the explicit spelling of
+the default). Every planned removal is written to the manifest BEFORE anything is
+deleted (``--manifest``, default ``retention-manifest.txt`` /
+``retention-manifest.dryrun.txt`` next to the CWD).
 
 Policy comes from the ``retention:`` section of the active Hermes config
 (``~/.hermes/config.yaml``), with the flags below as explicit overrides.
+
+All profiles are scanned, so the tree is the REAL Hermes home (``--hermes-home``,
+default ``<real home>/.hermes``) and not a profile's: inside a profile worker,
+gateway or profile-scoped cron tick ``HERMES_HOME`` points at
+``profiles/<name>``, and a run anchored there finds no caches and reports
+success forever (the trap ``scripts/hermes-disk-reaper.py`` names).
 
 Usage (from the repo root, or via the deployed checkout):
     python3 scripts/profile_retention.py                    # dry run
@@ -49,8 +56,13 @@ def _config_section() -> dict:
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--apply", action="store_true", help="delete (default is dry run)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="delete (default is dry run)")
+    mode.add_argument("--dry-run", dest="dry_run", action="store_true",
+                      help="explicit form of the default: report only, delete nothing")
     parser.add_argument("--manifest", type=Path, default=None, help="manifest output path")
+    parser.add_argument("--hermes-home", type=Path, default=None,
+                        help="Hermes home to scan (default: <real home>/.hermes)")
     parser.add_argument("--profiles-root", type=Path, default=None,
                         help="profiles directory (default: <hermes home>/profiles)")
     parser.add_argument("--kanban-db", type=Path, default=None,
@@ -66,10 +78,20 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _hermes_home() -> Path:
-    from hermes_constants import get_hermes_home
+def hermes_home(explicit: Path | None) -> Path:
+    """The Hermes home holding every profile, not one profile's home.
 
-    return Path(get_hermes_home())
+    ``get_hermes_home()`` honours ``HERMES_HOME``, which a profile worker, a
+    profile-scoped gateway and a profile-scoped cron tick all set to
+    ``profiles/<name>``. Anchoring there makes ``<home>/profiles`` and
+    ``<home>/kanban.db`` miss the real tree, so the run finds nothing to do and
+    reports success forever while the ceilings stay unenforced.
+    """
+    if explicit is not None:
+        return explicit
+    from hermes_constants import get_real_home
+
+    return Path(get_real_home()) / ".hermes"
 
 
 def policies(args: argparse.Namespace) -> tuple[CachePolicy, CheckpointPolicy]:
@@ -97,7 +119,7 @@ def policies(args: argparse.Namespace) -> tuple[CachePolicy, CheckpointPolicy]:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    home = _hermes_home()
+    home = hermes_home(args.hermes_home)
     profiles_root = args.profiles_root or home / "profiles"
     kanban_db = args.kanban_db or home / "kanban.db"
     manifest = args.manifest or Path.cwd() / (
