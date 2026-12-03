@@ -8,8 +8,11 @@ branch from the deploy tree … commit there" and the worker ran ``git checkout
 
 The guard under test refuses to spawn a *repo-touching* card while that checkout
 is off-lane or dirty, names the reason in
-``deploy_tree_guard.py``'s vocabulary, books the run ``spawn_failed`` /
-``infrastructure`` (no retry budget spent) and parks the card ``needs_input``.
+``deploy_tree_guard.py``'s vocabulary, and books the run ``spawn_failed`` /
+``infrastructure`` (no retry budget spent). A persistent tree state parks the card
+``needs_input``; a transient probe failure (timeout, exec failure, a lock) is
+retried on a bounded backoff ladder and returns the card to its source phase for
+a spaced retry — it must never become a human gate.
 Scope is not global: only worktree cards anchored inside the checkout and cards
 whose body *names* it are asserted, so a dirty update-day cannot wedge the board.
 
@@ -18,6 +21,7 @@ Every git probe runs against a tmp repo; the live checkout is never touched.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -326,3 +330,308 @@ def test_review_lane_card_is_refused_and_blocked_too(
     with kbc.connect() as conn:
         task = kb.get_task(conn, tid)
         assert (task.status, task.block_kind) == ("blocked", "needs_input")
+
+
+# ---------------------------------------------------------------------------
+# Transient vs persistent classification (defect: a slow probe became a gate)
+# ---------------------------------------------------------------------------
+
+
+def _timeout_git(argv, **kwargs):
+    raise subprocess.TimeoutExpired(cmd=argv, timeout=dt._GIT_TIMEOUT_SECONDS)
+
+
+def test_clean_lane_assessment_is_success_with_probe_evidence(deploy_repo: Path) -> None:
+    assessment = dt.deploy_tree_assessment(
+        _Task(body=f"work in `{deploy_repo}`"), "/tmp/elsewhere",
+    )
+    assert assessment is not None
+    assert assessment.reason is None
+    assert assessment.transient is False
+    assert assessment.exit_code == 0
+    assert assessment.probe == "status"
+
+
+def test_timeout_is_retried_on_the_backoff_ladder_then_transient(
+    deploy_repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    calls: list[list[str]] = []
+
+    def fake_git(argv, **kwargs):
+        calls.append(argv)
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=dt._GIT_TIMEOUT_SECONDS)
+
+    monkeypatch.setattr(dt, "_run_git", fake_git)
+    monkeypatch.setattr(dt, "_sleep", sleeps.append)
+
+    assessment = dt.deploy_tree_assessment(
+        _Task(body=f"work in `{deploy_repo}`"), "/tmp/elsewhere",
+    )
+
+    assert assessment is not None
+    assert assessment.transient is True
+    assert assessment.reason.startswith("deploy-tree-unreadable root=")
+    assert "attempts=3" in assessment.reason
+    assert assessment.probe == "is-inside-work-tree"
+    assert assessment.attempts == dt._PROBE_ATTEMPTS == 3
+    assert assessment.exit_code is None
+    assert "TimeoutExpired" in assessment.stderr
+    assert len(calls) == 3, "a transient probe is retried, not decided on the first stall"
+    assert sleeps == [0.5, 1.0], "bounded backoff ladder, no sleep after the last attempt"
+
+
+def test_status_lock_is_retried_then_transient_with_exit_code_and_stderr(
+    deploy_repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_git = dt._run_git
+    sleeps: list[float] = []
+
+    def fake_git(argv, **kwargs):
+        if argv[3:4] == ["status"]:
+            return subprocess.CompletedProcess(
+                argv, 128, "",
+                "fatal: Unable to create '.git/index.lock': File exists.\n",
+            )
+        return real_git(argv, **kwargs)
+
+    monkeypatch.setattr(dt, "_run_git", fake_git)
+    monkeypatch.setattr(dt, "_sleep", sleeps.append)
+
+    assessment = dt.deploy_tree_assessment(
+        _Task(body=f"work in `{deploy_repo}`"), "/tmp/elsewhere",
+    )
+
+    assert assessment is not None
+    assert assessment.transient is True, "a status run that cannot read the index proves nothing"
+    assert assessment.probe == "status"
+    assert assessment.attempts == 3
+    assert assessment.exit_code == 128
+    assert "index.lock" in assessment.stderr
+    assert sleeps == [0.5, 1.0]
+    payload = assessment.event_payload()
+    assert payload["probe_exit_code"] == 128
+    assert "index.lock" in payload["probe_stderr"]
+    assert payload["probe_attempts"] == 3
+    assert payload["transient"] is True
+
+
+def test_non_git_directory_is_a_persistent_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "deploy" / "hermes-agent"
+    repo.mkdir(parents=True)  # an existing dir that is not a git worktree
+    monkeypatch.setenv(dt.DEPLOY_ROOT_ENV, str(repo))
+
+    assessment = dt.deploy_tree_assessment(
+        _Task(body=f"commit into `{repo}`"), "/tmp/elsewhere",
+    )
+
+    assert assessment is not None
+    assert assessment.transient is False, "an unreadable dir is a tree state, not a stall"
+    assert assessment.reason == f"deploy-tree-not-a-repo root={repo.resolve()}"
+    assert assessment.probe == "is-inside-work-tree"
+    assert assessment.exit_code not in (None, 0)
+    assert "not a git repository" in assessment.stderr
+
+
+def test_off_lane_assessment_is_persistent(deploy_repo: Path) -> None:
+    _off_lane(deploy_repo)
+    assessment = dt.deploy_tree_assessment(
+        _Task(body=f"commit into `{deploy_repo}`"), "/tmp/elsewhere",
+    )
+    assert assessment is not None
+    assert assessment.transient is False
+    assert assessment.reason == (
+        f"deploy-tree-off-lane branch=feature/off-lane head={_head8(deploy_repo)}"
+    )
+    assert assessment.attempts == 1
+
+
+def test_dirty_assessment_is_persistent(deploy_repo: Path) -> None:
+    (deploy_repo / "README.md").write_text("modified\n", encoding="utf-8")
+    assessment = dt.deploy_tree_assessment(
+        _Task(body=f"commit into `{deploy_repo}`"), "/tmp/elsewhere",
+    )
+    assert assessment is not None
+    assert assessment.transient is False
+    assert assessment.reason == "deploy-tree-dirty files=1"
+    assert assessment.probe == "status"
+
+
+def test_transient_timeout_is_retried_and_never_blocks_needs_input(
+    kanban_home, deploy_repo: Path, all_assignees_spawnable,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(dt, "_run_git", _timeout_git)
+    monkeypatch.setattr(dt, "_sleep", sleeps.append)
+
+    spawns, fake_spawn = _spawn_recorder()
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="repo card", assignee="alice",
+            body=f"create a branch in `{deploy_repo}` and commit there",
+        )
+        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
+
+    assert spawns == []
+    assert [row[0] for row in res.deploy_tree_refused] == [tid]
+    assert res.deploy_tree_refused[0][1].startswith("deploy-tree-unreadable root=")
+
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready", "an exhausted transient probe is retried, not parked"
+        assert task.block_kind is None
+        assert task.consecutive_failures == 0
+        assert sleeps == [0.5, 1.0]
+
+        events = kb.list_events(conn, tid)
+        assert not [e for e in events if e.kind == "blocked"], (
+            "a spawn-time probe failure must never map to needs_input"
+        )
+        refused = [e for e in events if e.kind == "deploy_tree_refused"]
+        assert refused, "the probe evidence must be on the card, not discarded"
+        payload = refused[-1].payload
+        assert payload["transient"] is True
+        assert payload["probe"] == "is-inside-work-tree"
+        assert payload["probe_attempts"] == 3
+        assert payload["probe_exit_code"] is None
+        assert "TimeoutExpired" in payload["probe_stderr"]
+
+        runs = conn.execute(
+            "SELECT outcome, status, error, metadata FROM task_runs WHERE task_id = ? "
+            "ORDER BY id", (tid,),
+        ).fetchall()
+        spawn_runs = [r for r in runs if r["outcome"] == "spawn_failed"]
+        assert len(spawn_runs) == 1
+        metadata = json.loads(spawn_runs[0]["metadata"])
+        assert metadata["infrastructure"] is True
+        assert metadata["retry_status"] == "ready"
+        assert metadata["failures"] == 0
+        assert metadata["probe_attempts"] == 3
+        assert metadata["probe_exit_code"] is None
+        assert "TimeoutExpired" in metadata["probe_stderr"]
+
+
+def test_status_lock_dispatcher_retries_with_exit_code_on_the_event(
+    kanban_home, deploy_repo: Path, all_assignees_spawnable,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_git = dt._run_git
+
+    def fake_git(argv, **kwargs):
+        if argv[3:4] == ["status"]:
+            return subprocess.CompletedProcess(
+                argv, 128, "",
+                "fatal: Unable to create '.git/index.lock': File exists.\n",
+            )
+        return real_git(argv, **kwargs)
+
+    monkeypatch.setattr(dt, "_run_git", fake_git)
+    monkeypatch.setattr(dt, "_sleep", lambda seconds: None)
+
+    spawns, fake_spawn = _spawn_recorder()
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="repo card", assignee="alice",
+            body=f"create a branch in `{deploy_repo}` and commit there",
+        )
+        kbd.dispatch_once(conn, spawn_fn=fake_spawn)
+
+    assert spawns == []
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.block_kind) == ("ready", None)
+        payload = [e for e in kb.list_events(conn, tid) if e.kind == "deploy_tree_refused"][-1].payload
+        assert payload["probe"] == "status"
+        assert payload["probe_attempts"] == 3
+        assert payload["probe_exit_code"] == 128
+        assert "index.lock" in payload["probe_stderr"]
+
+
+def test_non_git_deploy_root_blocks_needs_input_with_distinct_reason(
+    tmp_path: Path, kanban_home, monkeypatch: pytest.MonkeyPatch,
+    all_assignees_spawnable,
+) -> None:
+    repo = tmp_path / "deploy" / "hermes-agent"
+    repo.mkdir(parents=True)
+    monkeypatch.setenv(dt.DEPLOY_ROOT_ENV, str(repo))
+
+    spawns, fake_spawn = _spawn_recorder()
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="repo card", assignee="alice",
+            body=f"commit into `{repo}` and push",
+        )
+        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
+
+    assert spawns == []
+    assert [row[0] for row in res.deploy_tree_refused] == [tid]
+    assert res.deploy_tree_refused[0][1] == f"deploy-tree-not-a-repo root={repo.resolve()}"
+
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.block_kind) == ("blocked", "needs_input")
+        blocked = [e for e in kb.list_events(conn, tid) if e.kind == "blocked"]
+        assert blocked[-1].payload["reason"].startswith("deploy-tree-not-a-repo")
+        refused = [e for e in kb.list_events(conn, tid) if e.kind == "deploy_tree_refused"]
+        assert refused[-1].payload["transient"] is False
+        assert refused[-1].payload["probe_exit_code"] not in (None, 0)
+
+
+def test_identity_probe_failure_is_transient_not_a_gate(
+    deploy_repo: Path, kanban_home, monkeypatch: pytest.MonkeyPatch,
+    all_assignees_spawnable,
+) -> None:
+    """A ``rev-parse`` that keeps failing proves nothing about the lane.
+
+    ``needs_input`` is reserved for a *named* tree state (not-a-repo, off-lane,
+    dirty); an identity probe that cannot answer is retried and then booked
+    infrastructure, exactly like a timeout.
+    """
+    real_git = dt._run_git
+
+    def fake_git(argv, **kwargs):
+        if argv[3:6] == ["rev-parse", "--abbrev-ref", "HEAD"]:
+            return subprocess.CompletedProcess(
+                argv, 128, "", "fatal: unable to read HEAD\n",
+            )
+        return real_git(argv, **kwargs)
+
+    monkeypatch.setattr(dt, "_run_git", fake_git)
+    monkeypatch.setattr(dt, "_sleep", lambda seconds: None)
+
+    assessment = dt.deploy_tree_assessment(
+        _Task(body=f"commit into `{deploy_repo}`"), "/tmp/elsewhere",
+    )
+    assert assessment is not None
+    assert assessment.transient is True
+    assert assessment.probe == "abbrev-ref"
+    assert assessment.attempts == dt._PROBE_ATTEMPTS == 3
+    assert assessment.exit_code == 128
+    assert "unable to read HEAD" in assessment.stderr
+    assert assessment.reason.startswith("deploy-tree-unreadable root=")
+
+    spawns, fake_spawn = _spawn_recorder()
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="repo card", assignee="alice",
+            body=f"create a branch in `{deploy_repo}` and commit there",
+        )
+        kbd.dispatch_once(conn, spawn_fn=fake_spawn)
+
+    assert spawns == []
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.block_kind) == ("ready", None), (
+            "no spawn-time probe failure may map to needs_input"
+        )
+        assert not [e for e in kb.list_events(conn, tid) if e.kind == "blocked"]
+        payload = [
+            e for e in kb.list_events(conn, tid) if e.kind == "deploy_tree_refused"
+        ][-1].payload
+        assert payload["probe"] == "abbrev-ref"
+        assert payload["probe_exit_code"] == 128
+        assert "unable to read HEAD" in payload["probe_stderr"]
+
