@@ -913,6 +913,11 @@ _LATER_TASK_COLUMNS = (
     ("worker_started_at", "worker_started_at INTEGER"),
     # Wake deadline (epoch) of a ``scheduled`` park; NULL = woken only by unblock.
     ("scheduled_until", "scheduled_until INTEGER"),
+    # Operator abandonment provenance (`hermes kanban abandon`): archived WITH a
+    # reason instead of silently deleted. NULL = never abandoned.
+    ("abandon_reason", "abandon_reason TEXT"),
+    ("abandoned_at", "abandoned_at INTEGER"),
+    ("abandoned_by", "abandoned_by TEXT"),
 )
 
 _NOTIFY_SUB_COLUMNS = (
