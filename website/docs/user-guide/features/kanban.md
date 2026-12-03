@@ -411,6 +411,42 @@ hermes kanban unblock  t_abc t_def
 hermes kanban block    t_abc "need input" --ids t_def t_hij
 ```
 
+### The live-run guard (`schedule` / `block` / `unblock` / `promote`)
+
+A state transition must never leave a card whose status disagrees with a run that is
+still executing it. `schedule`, `block`, `unblock` and `promote` therefore check for a
+live run first — a worker pid that is alive *and* still the process the dispatcher
+spawned (pid + spawn fingerprint), with a heartbeat inside the dispatcher's max-stale
+window:
+
+```text
+refusing to schedule t_abc: run 3945 is still live (worker pid 1323614, heartbeat
+fresh). Wait for the worker to exit, stop it first with `hermes kanban reclaim
+t_abc`, or re-run with --force to schedule anyway (the override is recorded in the
+task's event history).
+```
+
+Only two callers get through: the run's **own** worker (it is handing its card over —
+that is what `kanban_block` / `kanban_schedule` do from inside a worker), and an
+explicit `--force`, which lands the transition *and* appends a `live_run_forced` event
+naming the run and pid so the override stays visible in the card's history. A dead pid
+or a stale heartbeat is **not** live, so re-scheduling a crashed card keeps working.
+
+The same shape appears after the fact (a row that slipped through before the guard, or
+a `--force`): a worker still running a card whose status says nothing is. List those
+rows, and clear the bookkeeping with an audit event:
+
+```bash
+hermes kanban inconsistencies                      # human table (alias: inconsistent)
+hermes kanban inconsistencies --json               # machine-readable
+hermes kanban inconsistencies --clear --reason "verified stale worker"
+```
+
+`--clear` records a `stranded_run_cleared` event per row and reclaims an open run row;
+it never silently rewrites the run history, and the dispatcher's terminal-worker reaper
+ends the surviving processes. To stop one worker immediately, use
+`hermes kanban reclaim <id>` instead.
+
 ### Abandoning a fan-in root (`hermes kanban abandon`)
 
 A decomposed root is a **fan-in**: it can only reach `done` once every child it
@@ -1044,8 +1080,11 @@ hermes kanban reassign <id>... <profile>               # bulk re-assign tasks to
 hermes kanban edit <id> [--title ...] [--body ...]     # edit task title / body / priority in place
         [--priority N]
 hermes kanban promote <id>...                          # move todo/blocked tasks to ready (recovery)
-hermes kanban schedule <id> --at <ISO8601>             # set/clear a task's scheduled_at start time
+hermes kanban schedule <id> "<reason>"                 # park: waiting on time, not a human
+        [--ids <id>...] [--force]
 hermes kanban diagnostics [--json]                     # board health snapshot (alias: diag)
+hermes kanban inconsistencies [--clear] [--reason "..."] [--json]
+                                              # cards whose status disagrees with a live run
 hermes kanban link <parent_id> <child_id>
 hermes kanban unlink <parent_id> <child_id>
 hermes kanban abandon <id> --reason "<why>" [--dry-run] [--keep-children] [--force] [--json]
@@ -1055,8 +1094,8 @@ hermes kanban comment <id> "<text>" [--author NAME]
 
 # Bulk verbs — accept multiple ids:
 hermes kanban complete <id>... [--result "..."] [--force]
-hermes kanban block <id> "<reason>" [--ids <id>...]
-hermes kanban unblock <id>...
+hermes kanban block <id> "<reason>" [--kind K] [--ids <id>...] [--force]
+hermes kanban unblock <id>... [--force]
 hermes kanban archive <id>...
 
 hermes kanban request-review <id> [--summary "..."] [--metadata JSON] [--reviewer PROFILE]
@@ -1608,6 +1647,8 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `dependency_wait` | `{reason, kind}` or `{reason: parent_not_done, demoted: true, parent}` | Worker blocked with `kind=dependency` while at least one parent is still open — the task is only waiting on another task, so it routes to `todo` (parent-gated, auto-promoted) instead of `blocked` and no recurrence is counted. No human needed. Also emitted when `link`/`kanban_link` puts a `ready` child under a parent that is not `done`: the child drops back to `todo` and this event records why (the `ready → running` claim re-checks parents, so nothing can run it until the parent completes or the link is removed with `hermes kanban unlink`). |
 | `block_loop_detected` | `{reason, kind, recurrences, limit}` | A task was unblocked and re-blocked for the same reason `BLOCK_RECURRENCE_LIMIT` times (default 2). Instead of landing in `blocked` again — where a cron would keep unblocking it — it routes to `triage` for orchestration attention, breaking the unblock↔re-block loop. |
 | `unblocked` | — | `blocked → ready` (or `todo` if parents are still open), either manually or via `/unblock`. Resets the dispatcher's `consecutive_failures` but deliberately preserves `block_recurrences` so the loop breaker keeps its memory. `run_id` is `NULL`. |
+| `live_run_forced` | `{action, state, run_id, worker_pid, heartbeat_age_seconds, note}` | A `schedule` / `block` / `unblock` landed with `--force` while a run still had a worker executing the card, so the override stays auditable. `state` is `live` (the run was still open) or `stranded` (the run row was already closed). |
+| `stranded_run_cleared` | `{run_id, reason, reclaimed_open_run}` | `hermes kanban inconsistencies --clear` acknowledged a card whose status disagreed with a live run; an open leaked run row is reclaimed in the same write, an already-closed one only gets the acknowledgement (its pid evidence stays for the terminal-worker reaper). |
 | `archived` | — | Hidden from the default board. If the task was still running, carries the `run_id` of the run that was reclaimed as a side effect. |
 
 **Edits** (human-driven changes that aren't transitions):

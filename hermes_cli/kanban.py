@@ -215,7 +215,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "promote", "archive", "abandon", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
-    "request-review", "request-changes", "reopen-review",
+    "request-review", "request-changes", "reopen-review", "inconsistencies",
     "gc",
 })
 
@@ -1035,7 +1035,9 @@ def _cmd_block(args: argparse.Namespace) -> int:
     kind = getattr(args, "kind", None)
     author = _profile_author()
     ids = _bulk_ids(args)
+    force = bool(getattr(args, "force", False))
     suffix = f": {reason}" if reason else ""
+    fail: dict[str, str] = {}
     with kbc.connect_closing() as conn:
         def ok_msg(tid):
             # Report where it landed: dependency blocks -> todo, tripped unblock-loop breaker -> triage.
@@ -1052,20 +1054,75 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
             return f"Blocked {tid}{suffix}"
 
-        op = _commented(conn, reason, author, "BLOCKED", lambda tid: kb.block_task(
-            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid)))
-        return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
+        def op(tid):
+            expected = _worker_run_id_for(tid)
+            # Fence before the comment so a refusal never leaves a misleading
+            # "BLOCKED: ..." line on a card nothing happened to.
+            try:
+                kb.fence_live_run(conn, tid, action="block", expected_run_id=expected, force=force)
+            except kb.LiveRunStrandedError as exc:
+                fail[tid] = str(exc)
+                return False
+            return _commented(conn, reason, author, "BLOCKED", lambda t: kb.block_task(
+                conn, t, reason=reason, kind=kind, expected_run_id=expected, force=force))(tid)
+
+        return _bulk_apply(ids, op, ok_msg, lambda tid: fail.get(tid, f"cannot block {tid}"))
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
     reason = _joined_words(args.reason)
     author = _profile_author()
     ids = _bulk_ids(args)
+    force = bool(getattr(args, "force", False))
     suffix = f": {reason}" if reason else ""
+    fail: dict[str, str] = {}
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid)))
-        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", lambda tid: f"cannot schedule {tid}")
+        def op(tid):
+            expected = _worker_run_id_for(tid)
+            try:
+                kb.fence_live_run(conn, tid, action="schedule", expected_run_id=expected, force=force)
+            except kb.LiveRunStrandedError as exc:
+                fail[tid] = str(exc)
+                return False
+            return _commented(conn, reason, author, "SCHEDULED", lambda t: kb.schedule_task(
+                conn, t, reason=reason, expected_run_id=expected, force=force))(tid)
+
+        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}",
+                           lambda tid: fail.get(tid, f"cannot schedule {tid}"))
+
+
+def _cmd_inconsistencies(args: argparse.Namespace) -> int:
+    """List (and optionally clear) cards whose status disagrees with a live run."""
+    report = getattr(args, "json", False)
+    clear = bool(getattr(args, "clear", False))
+    with kbc.connect_closing() as conn:
+        rows = kb.inconsistent_live_runs(conn)
+        cleared = []
+        if clear:
+            for row in rows:
+                if kb.clear_stranded_run(
+                    conn, row["task_id"], row["run_id"],
+                    reason=getattr(args, "reason", None) or "operator cleared the stranded run",
+                ):
+                    cleared.append(row)
+    if report:
+        _print_json({"inconsistent": rows, "cleared": cleared} if clear else rows)
+        return 0
+    if not rows:
+        print("No inconsistent rows: every live worker run agrees with its card's status.")
+        return 0
+    for row in rows:
+        state = "open" if row["open_run"] else f"closed ({row['outcome'] or row['run_status']})"
+        print(f"{row['task_id']}  {row['status']:9s}  run {row['run_id']:>5} {state:22s}  "
+              f"pid {row['worker_pid']:<8}  {row['title']}")
+    if clear:
+        print(f"\nCleared {len(cleared)} of {len(rows)} stranded run(s) with a "
+              f"`stranded_run_cleared` event; the dispatcher reaper ends the processes.")
+        return 0
+    print("\nEach line: a worker process is still executing a card whose status says nothing is. "
+          "Clear the bookkeeping with `hermes kanban inconsistencies --clear`, or stop one "
+          "worker with `hermes kanban reclaim <task-id>`. Nothing was rewritten.")
+    return 0
 
 
 def _cmd_unblock(args: argparse.Namespace) -> int:
@@ -1076,11 +1133,21 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
         return rc
     reason = _stripped_or_none(getattr(args, "reason", None))
     author = _profile_author() if reason else None
+    force = bool(getattr(args, "force", False))
     suffix = f": {reason}" if reason else ""
+    fail: dict[str, str] = {}
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
+        def op(tid):
+            try:
+                kb.fence_live_run(conn, tid, action="unblock", expected_run_id=None, force=force)
+            except kb.LiveRunStrandedError as exc:
+                fail[tid] = str(exc)
+                return False
+            return _commented(conn, reason, author, "UNBLOCK", lambda t: kb.unblock_task(
+                conn, t, force=force))(tid)
+
         return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
-                           lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
+                           lambda tid: fail.get(tid, f"cannot unblock {tid} (not blocked/scheduled?)"))
 
 
 def _cmd_request_review(args: argparse.Namespace) -> int:
@@ -1443,6 +1510,7 @@ _HANDLERS = {
     "assign": _cmd_assign, "set-model": _cmd_set_model,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
+    "inconsistencies": _cmd_inconsistencies, "inconsistent": _cmd_inconsistencies,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
@@ -1475,6 +1543,7 @@ Common subcommands:
   `complete <id>…`      Mark task(s) done
   `request-review <id>` Enter first-class review; `request-changes <id> <reason>` returns an active review to its implementer
   `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work; `unblock <id>` to revive
+  `inconsistencies`     Cards whose status disagrees with a run still executing them
   `assign <id> <profile>`  Reassign
   `boards list`         Show all boards
   `assignees`           Known profiles + counts
