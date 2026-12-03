@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from hermes_constants import get_hermes_home
 from hermes_startup_watchdog import report_startup_progress
-from persistence.core.admin import HealthCheckUnavailable
+from persistence.core.admin import WRITE_PROBE_BUDGET_EXCEEDED, HealthCheckUnavailable
 from persistence.sqlite._state.holders import read_only_db_uri
 from persistence.sqlite._state.common import (
     _acquire_db_flock, _clear_lock_holder_record, _describe_lock_holder, _read_lock_holder_record,
@@ -681,12 +681,17 @@ def _exclusive_repair_db_guard(db_path: Path):
 
 def _copy_database_snapshot(source_path: Path, destination_path: Path, *,
                             source_connection: Optional[sqlite3.Connection] = None,
-                            destination_connection: Optional[sqlite3.Connection] = None) -> None:
+                            destination_connection: Optional[sqlite3.Connection] = None,
+                            timeout_seconds: Optional[float] = None) -> None:
     """Copy one complete SQLite snapshot without replacing either file inode: the online backup API folds
     committed WAL frames into the source snapshot and writes the destination in one transaction (rolled
-    back if interrupted), so ``state.db`` is never swapped out from under handles that refer to it."""
+    back if interrupted), so ``state.db`` is never swapped out from under handles that refer to it.
+
+    *timeout_seconds* overrides the size-derived repair budget for callers with their own deadline (a
+    reporting command may only afford seconds); ``TimeoutError`` when it passes."""
     # Deadline first: a sidecar vanishing mid-stat must not leak a just-opened descriptor.
-    deadline_seconds = _repair_snapshot_timeout_seconds(source_path)
+    deadline_seconds = (_repair_snapshot_timeout_seconds(source_path) if timeout_seconds is None
+                        else timeout_seconds)
     deadline = time.monotonic() + deadline_seconds
 
     def _check_deadline(_status: int, _remaining: int, _total: int) -> None:
@@ -786,6 +791,33 @@ class _ProbeFailure(str):
 
 def _is_temporary_file_failure(failure) -> bool:
     return (getattr(failure, "sqlite_errorcode", 0) & 0xFF) in _TEMPORARY_FILE_FAILURE_CODES or is_disk_full_error(failure)
+
+
+# VM instructions between progress-handler calls while a bounded probe runs; each call is one clock compare.
+_PROBE_PROGRESS_OPS = 100_000
+
+
+def _probe_deadline_handler(deadline_at: float):
+    """Progress handler that aborts the running statement once *deadline_at* passes.
+
+    SQLite turns the non-zero return into ``OperationalError('interrupted')``, which is why the caller needs
+    :func:`_probe_deadline_passed` rather than the message alone to tell a deadline from real damage."""
+
+    def _on_progress() -> int:
+        return 1 if time.monotonic() >= deadline_at else 0
+
+    return _on_progress
+
+
+def _probe_deadline_passed(deadline_at: Optional[float], exc: BaseException) -> bool:
+    """True when *exc* is this probe's own deadline abort.
+
+    SQLite reports a progress-handler abort as ``OperationalError: interrupted``, and the same message can come
+    from a caller's own interrupt, so the clock is half the verdict: nothing aborts on the deadline before it."""
+    return (deadline_at is not None
+            and isinstance(exc, sqlite3.OperationalError)
+            and "interrupt" in str(exc).lower()
+            and time.monotonic() >= deadline_at)
 
 
 def _retired_cjk_snapshot_health(db_path: Path, conn: sqlite3.Connection) -> Optional[str]:
@@ -900,7 +932,7 @@ def _integrity_check_lease(conn: sqlite3.Connection, *, phase: str,
         conn.set_progress_handler(None, 0)
 
 
-def _db_opens_cleanly(db_path: Path) -> Optional[str]:
+def _db_opens_cleanly(db_path: Path, *, deadline_at: Optional[float] = None) -> Optional[str]:
     """Probe a DB on a fresh connection. Returns None if healthy, else a reason.
 
     Runs the first statement that trips the malformed-schema parse (``PRAGMA journal_mode``),
@@ -908,9 +940,16 @@ def _db_opens_cleanly(db_path: Path) -> Optional[str]:
     index corruption (reads and ``integrity_check`` pass, every ``INSERT INTO messages`` fails through the FTS
     triggers) is reported as unhealthy.
 
+    *deadline_at* (a ``time.monotonic`` instant) bounds the whole probe: past it the scan aborts and the answer
+    is :data:`WRITE_PROBE_BUDGET_EXCEEDED`, because an unfinished scan proves nothing about the store.
+
     See #50502.
     """
     from persistence.sqlite._schema import _is_fts5_unavailable_error, retired_cjk_index_present
+    # No budget left means no scan: the progress handler only fires every _PROBE_PROGRESS_OPS instructions, so a
+    # short store could finish a whole-file check that the caller never had the time for.
+    if deadline_at is not None and time.monotonic() >= deadline_at:
+        return WRITE_PROBE_BUDGET_EXCEEDED
     # ── Strategy 0.5: rebuild stale B-tree indexes (#63386) ── PRAGMA integrity_check can report "wrong #
     # of entries in index" when a B-tree index (e.g. idx_sessions_handoff_state) falls out of sync with its
     # base table. REINDEX rewrites the index b-tree from the canonical table rows using the existing index
@@ -918,6 +957,8 @@ def _db_opens_cleanly(db_path: Path) -> Optional[str]:
     conn = _connect_repair_durable(db_path)
     try:
         with contextlib.closing(conn):
+            if deadline_at is not None:
+                conn.set_progress_handler(_probe_deadline_handler(deadline_at), _PROBE_PROGRESS_OPS)
             conn.execute("PRAGMA journal_mode").fetchone()
             # Retirement must not hold the live write lock across a full integrity scan.
             if retired_cjk_index_present(conn.cursor()):
@@ -970,6 +1011,8 @@ def _db_opens_cleanly(db_path: Path) -> Optional[str]:
                 # IntegrityError is a DatabaseError sibling of OperationalError, not a child: catching only the
                 # latter let the trigram-segment collision report "healthy".
                 # Missing messages/sessions tables = brand new file mid-init, not corruption.
+                if _probe_deadline_passed(deadline_at, exc):
+                    return WRITE_PROBE_BUDGET_EXCEEDED
                 if _schema_not_built(exc):
                     return None
                 return _ProbeFailure(f"fts5 write probe failed: {exc}", exc)
@@ -978,6 +1021,8 @@ def _db_opens_cleanly(db_path: Path) -> Optional[str]:
                     conn.execute("ROLLBACK")
             return None
     except (sqlite3.DatabaseError, OSError) as exc:
+        if _probe_deadline_passed(deadline_at, exc):
+            return WRITE_PROBE_BUDGET_EXCEEDED
         return _ProbeFailure(str(exc), exc)
 
 

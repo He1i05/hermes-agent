@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Optional, Protocol, runtime_checkable
 
 __all__ = [
-    "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "ProfileRepairAdmin", "RepairGuard",
+    "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_BUDGET_EXCEEDED", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "ProfileRepairAdmin", "RepairGuard",
     "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError", "StoreAdmin",
 ]
 
@@ -18,8 +18,10 @@ __all__ = [
 PHYSICAL_ADMIN = "physical_admin"
 
 # What ``StoreAdmin.write_health_reason`` answers when it skipped the probe: the notice the doctor prints for it.
-WRITE_PROBE_SKIPPED = ("state.db write-health probe skipped: store is held by a live writer and larger than 1 GB "
-                       "(run 'hermes doctor --fix' to probe it)")
+# The remedy is stopping the writer, not ``--fix``: a held store is only ever probed on a copy, and that copy is
+# exactly what the budget exists to avoid.
+WRITE_PROBE_SKIPPED = ("state.db write-health probe skipped: store is held by a live writer and too large to copy "
+                       "within the probe's budget (stop the profile's gateway and re-run doctor to probe it in place)")
 
 # How long ``StoreAdmin.reconcile_drift_for_browse`` may hold a profile's maintenance lock for its schema catch-up,
 # and the purpose that lock records; a gateway booting meanwhile waits the budget out.
@@ -37,6 +39,13 @@ class AdminUnsupported:
 
 class HealthCheckUnavailable(str):
     """A health-probe reason meaning the probe could not run, not that the store is damaged: callers must neither report the store healthy nor route it to repair."""
+
+
+# What ``StoreAdmin.write_health_reason`` answers when the probe started but ran out of its deadline: a notice, never
+# a verdict — an unfinished probe proves nothing about the store, and the copy it was reading is gone.
+WRITE_PROBE_BUDGET_EXCEEDED = HealthCheckUnavailable(
+    "state.db write-health probe could not run: the copy a live writer forces did not finish within the probe's "
+    "time budget (stop the profile's gateway and re-run doctor to probe it in place)")
 
 
 class SessionRecoveryError(RuntimeError):
@@ -104,7 +113,7 @@ class StoreAdmin(Protocol):
         ...
 
     def write_health_reason(self, *, should_fix: bool) -> Optional[str]:
-        """Why a rolled-back write probe of the store fails, or None when it passes, or a :class:`HealthCheckUnavailable` when the probe could not run; a store a live writer holds is probed on a snapshot. Answers :data:`WRITE_PROBE_SKIPPED` without probing when such a held store is over 1 GB and ``should_fix`` is False. A failed snapshot copy raises the typed store errors (``CorruptStoreError`` for a malformed file)."""
+        """Why a rolled-back write probe of the store fails, or None when it passes, or a :class:`HealthCheckUnavailable` when the probe could not run; a store a live writer holds is probed on a snapshot, bounded by one deadline covering the copy and the probe. Answers :data:`WRITE_PROBE_SKIPPED` without touching the disk when such a held store is too large to copy inside that deadline and ``should_fix`` is False, and :data:`WRITE_PROBE_BUDGET_EXCEEDED` when the copy overruns it. A failed snapshot copy raises the typed store errors (``CorruptStoreError`` for a malformed file)."""
         ...
 
     def integrity_check(self, *, deadline_s: Optional[float] = None) -> str:
