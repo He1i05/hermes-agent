@@ -26,6 +26,17 @@ if TYPE_CHECKING:
 _REMOVABLE_KINDS = ("scratch", "worktree")
 
 
+class WorkspaceShapeError(ValueError):
+    """The card's own workspace declaration cannot be resolved.
+
+    Not a host failure: the row asks for a shape dispatch cannot honour (a
+    ``worktree`` with no anchor and no board ``default_workdir``, a relative
+    path, an unknown kind). The message names the remedy. Dispatch must park
+    such a card ``blocked``/``needs_input`` instead of charging its retry
+    budget — the card never ran, so ``gave_up`` is a lie that hides the fix.
+    """
+
+
 def _path_key(path: Path | str | None) -> str:
     """Unicode-form-insensitive identity for a filesystem path.
 
@@ -738,7 +749,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         board_slug = board if board else _kb.get_current_board()
         board_default = (_kb.read_board_metadata(board_slug).get("default_workdir") or "").strip()
         if not board_default:
-            raise ValueError(
+            raise WorkspaceShapeError(
                 f"task {task.id} has workspace_kind=worktree but no workspace_path, "
                 f"and board {board_slug!r} has no default_workdir set. Set a board "
                 "default workdir (a git repo) or create the task with "
@@ -746,13 +757,13 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
             )
         anchor = Path(board_default).expanduser()
         if not anchor.is_absolute():
-            raise ValueError(
+            raise WorkspaceShapeError(
                 f"board {board_slug!r} default_workdir {board_default!r} is not "
                 "absolute; use an absolute path to a git repo"
             )
         repo_root = _git_toplevel(anchor)
         if repo_root is None:
-            raise ValueError(
+            raise WorkspaceShapeError(
                 f"task {task.id} has workspace_kind=worktree but board "
                 f"{board_slug!r} default_workdir {board_default!r} is not inside a git repo"
             )
@@ -760,7 +771,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
 
     requested = Path(task.workspace_path).expanduser()
     if not requested.is_absolute():
-        raise ValueError(
+        raise WorkspaceShapeError(
             f"task {task.id} has non-absolute worktree path "
             f"{task.workspace_path!r}; use an absolute path"
         )
@@ -791,7 +802,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
 
     repo_root = _repo_root_for_worktree_target(requested.parent)
     if repo_root is None:
-        raise ValueError(
+        raise WorkspaceShapeError(
             f"task {task.id} worktree path {task.workspace_path!r} is not inside a git repo "
             "and does not point at a git repo root"
         )
@@ -820,22 +831,22 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
         # as dir: — same threat model.
         p = Path(task.workspace_path).expanduser()
         if not p.is_absolute():
-            raise ValueError(
+            raise WorkspaceShapeError(
                 f"task {task.id} has non-absolute workspace_path "
                 f"{task.workspace_path!r}; workspace paths must be absolute"
             )
     elif kind == "dir":
         if not task.workspace_path:
-            raise ValueError(f"task {task.id} has workspace_kind=dir but no workspace_path")
+            raise WorkspaceShapeError(f"task {task.id} has workspace_kind=dir but no workspace_path")
         p = Path(task.workspace_path).expanduser()
         if not p.is_absolute():
-            raise ValueError(
+            raise WorkspaceShapeError(
                 f"task {task.id} has non-absolute workspace_path "
                 f"{task.workspace_path!r}; use an absolute path "
                 f"(relative paths are ambiguous against the dispatcher's CWD)"
             )
     else:
-        raise ValueError(f"unknown workspace_kind: {kind}")
+        raise WorkspaceShapeError(f"unknown workspace_kind: {kind}")
     p.mkdir(parents=True, exist_ok=True)
     return p
 
