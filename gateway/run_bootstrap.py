@@ -554,6 +554,31 @@ def _start_gateway_start_cron_and_housekeeping(runner):
         threading.Thread(target=disarm_external_schedules, args=(configured, cron_profile_homes),
                          daemon=True, name="cron-disarm-external").start()
 
+    # Poller supervisor: one in-process timer evaluating configured poll predicates on their own
+    # intervals, instead of one cron spawn per poll (cron.poller_supervisor, off by default).
+    # Returns None unless a served home opted in, so a stock install runs exactly as before.
+    # Built, not started: ``start_writer`` registers a writer before starting it, so a partial
+    # startup cannot leave a live thread the drain does not know about.
+    from cron.poller_supervisor import build_thread as _build_poller_supervisor
+    from gateway.run import _cron_profile_gate
+    poller_kwargs: dict[str, Any] = {}
+    if cron_thread is not None and cron_profile_homes:
+        # Mirrors the kwargs _start_cron_ticker hands the ticker: live profile enumerator, the
+        # per-profile gate and the per-profile adapters, so poll deliveries route like cron's.
+        poller_kwargs = {
+            "profile_homes": lambda: _cron_tick_profile_homes(runner.config),
+            "profile_gate": _cron_profile_gate,
+            "profile_adapters": getattr(runner, "_profile_adapters", None),
+        }
+    poller_supervisor_thread = _build_poller_supervisor(
+        cron_stop,
+        **poller_kwargs,
+        adapters=runner.adapters,
+        loop=asyncio.get_running_loop(),
+    )
+    if poller_supervisor_thread is not None:
+        process_ownership.start_writer(poller_supervisor_thread)
+
     # Gateway-only housekeeping runs independently of the cron provider; shares cron_stop for shutdown.
     housekeeping_thread = threading.Thread(
         target=_start_gateway_housekeeping, args=(cron_stop,),

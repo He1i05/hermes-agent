@@ -530,6 +530,84 @@ On each tick Hermes:
 
 A file lock at `~/.hermes/cron/.tick.lock` prevents overlapping scheduler ticks from double-running the same job batch.
 
+### Poller supervisor: many polls, one timer
+
+A watcher that wakes every five minutes to report nothing still costs an interpreter boot and an
+execution-ledger row *per poller*. When several `no_agent` jobs exist only to poll (a board scan
+that is usually silent), their predicates can be evaluated by **one** supervisor thread inside the
+gateway instead: `cron.poller_supervisor`.
+
+```yaml
+cron:
+  poller_supervisor:
+    enabled: true
+    poll_seconds: 5            # how often the thread re-checks its due set
+    predicates:
+      - name: kanban-user-gate-notifier
+        script: kanban-user-gate-notifier.py     # a file under $HERMES_HOME/scripts
+        interval_seconds: 300                    # the period its cron job carried (job 449e460297d3)
+        self_delivering: true                    # the script POSTs its own Discord message
+        deliver: local                           # ...so the scheduler never re-sends its stdout
+        legacy_job_id: 449e460297d3
+      - name: kanban-release-watchdog
+        script: kanban-release-watchdog.py
+        interval_seconds: 300                    # job 9dfcaa5bad59
+        deliver: discord:1528031211736399892     # its stdout IS the alert
+        legacy_job_id: 9dfcaa5bad59
+      - name: push-claim-watchdog
+        script: push-claim-watchdog.py
+        interval_seconds: 900                    # job 5fd0131d897e
+        deliver: discord:1528031211736399892
+        legacy_job_id: 5fd0131d897e
+      - name: kanban-scheduled-wake
+        script: kanban-scheduled-wake.py
+        interval_seconds: 900                    # job 6a2cef62702c
+        deliver: local                           # it wakes cards; its stdout is a log line
+        legacy_job_id: 6a2cef62702c
+```
+
+Each predicate keeps its own script and its own state file, so its threshold and its
+delivery/suppression behaviour are unchanged: stdout is the payload (exactly as for a `no_agent`
+job), empty stdout is silence, and a non-empty payload is delivered through the same seam the
+scheduler uses for a script job. `self_delivering: true` marks a script that already sent its own
+message — its stdout is log-only, never re-sent. `deliver: local` keeps a predicate's output in the
+log without delivering it.
+
+`interval_seconds` is the cron **period**, not its wall-clock phase: a `2-59/5` job and a `*/5`
+job both become `300`, and the supervisor measures from its own last attempt. That is deliberate —
+the phase offsets existed only to stop four spawns colliding, which a single process cannot do —
+and it never makes a predicate run more often than its job did.
+
+What the supervisor guarantees:
+
+- **One timer, per-predicate intervals.** Predicates are due-checked against their own
+  `interval_seconds`; the supervisor never polls a predicate more often than its cron job did. A
+  long outage runs each predicate once on recovery, never a burst.
+- **Nothing is silently dropped.** A predicate that raises, exits non-zero (including a non-zero
+  **return** from `main()`), times out or points at a missing script is recorded as `failed` with
+  the original error and stays due; a timeout on one predicate does not stop the others (each runs
+  on its own worker thread).
+- **No double delivery.** One evaluation delivers at most one payload, an undelivered payload is
+  retried from the state file rather than by re-evaluating the predicate (on a 30 s → 15 min
+  backoff, so an outage is not pressed every loop cycle), and a predicate that is still running
+  cannot be started twice.
+- **Profile-scoped delivery.** Under a multiplex gateway a predicate delivers through the adapters
+  of the profile whose home it belongs to, never the launch profile's bot.
+- **Off unless configured.** With `enabled: false` (the default) or no `predicates` the supervisor
+  does nothing at all; `enabled: true` with an empty list is refused rather than run
+  half-configured.
+
+State lives in `$HERMES_HOME/cron/poller_supervisor_state.json` (last attempt, last success, last
+outcome, pending payload per predicate); `python -m cron.poller_supervisor --status` prints it and
+`--once --no-deliver` performs a measured dry evaluation without sending anything.
+
+**Rollout / revert.** Enabling the block does not pause the jobs for you: to switch a poller over,
+pause its job (`hermes cron pause <job-id>`) in the same change that adds it as a predicate, and
+restart the gateway so the supervisor thread starts. To revert, set `cron.poller_supervisor.enabled:
+false` (or pause individual predicates) and `hermes cron resume <job-id>` — no code revert. Running
+both at once doubles the deliveries, so a predicate and its cron job should never be active
+together.
+
 ### Restart-safe workers under systemd
 
 When the gateway runs as a systemd service, each due job is handed to an external worker process launched in a transient user scope (`systemd-run --user --scope`), so restarting the gateway mid-job does not kill the job. Creating that scope needs a user systemd session; hosts without one (containers, minimal LXCs, a service user without linger) cannot provide it.

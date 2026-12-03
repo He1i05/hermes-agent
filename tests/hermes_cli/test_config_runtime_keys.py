@@ -156,6 +156,19 @@ def test_computer_use_backend_set_is_what_the_selector_reads(hermes_home, capsys
     assert configured_backend_name() == "widget-driver"
 
 
+def test_poller_supervisor_enable_key_reaches_its_runtime_reader(hermes_home, capsys):
+    """`cron.poller_supervisor` is absent from DEFAULT_CONFIG on purpose; the runtime-key registry is
+    what keeps the documented enable command (`hermes config set ... true`) from warning and what
+    makes the reader below see the value the CLI just wrote."""
+    from cron.poller_supervisor import supervisor_config, supervisor_enabled
+    from hermes_cli.config import load_config
+
+    assert supervisor_config(load_config()) is None  # unset = disabled
+
+    assert not _set_notice("cron.poller_supervisor.enabled", "true", capsys)
+    assert supervisor_enabled(supervisor_config(load_config()))
+
+
 def test_plugin_config_keys_count_only_while_the_plugin_is_enabled(hermes_home, capsys):
     _plugin(hermes_home / "plugins", "widget-plugin", ["display.widget"])
 
