@@ -19,6 +19,7 @@ from hermes_cli.storage_retention import (
     CheckpointPolicy,
     CheckpointProject,
     cache_entries,
+    card_id_from_name,
     is_database_name,
     open_card_ids,
     policies_from_config,
@@ -120,6 +121,48 @@ def test_open_card_ids_reads_board_and_fails_closed(tmp_path):
 
     assert open_card_ids(db) == frozenset({"t_open0003", "t_run00004"})
     assert open_card_ids(tmp_path / "missing.db") is None
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("t_deadbeef", "t_deadbeef"),
+    ("t_deadbeef-share4", "t_deadbeef"),
+    ("t_deadbeef_scratch.py", "t_deadbeef"),
+    ("t_deadbeef.txt", "t_deadbeef"),
+    ("hermes-verify-t_deadbeef-x.py", "t_deadbeef"),
+    ("probe_t_deadbeef.bak", "t_deadbeef"),
+])
+def test_card_id_is_a_delimited_token_anywhere_in_the_name(name, expected):
+    assert card_id_from_name(name) == expected
+
+
+@pytest.mark.parametrize("name", [
+    "attempt_deadbeef",   # preceded by a letter, not a whole token
+    "t_deadbeefg",        # a 9th alphanumeric char means the id is not delimited
+    "t_deadbee",          # too short to be an id
+    "scratch", "probe-home.abcd",
+])
+def test_names_without_a_card_token_are_ignored(name):
+    assert card_id_from_name(name) is None
+
+
+@pytest.mark.parametrize("name", [
+    "t_deadbeef_scratch.py",
+    "hermes-verify-t_deadbeef-x.py",
+])
+def test_protected_reason_covers_underscore_and_prefixed_card_names(tmp_path, name):
+    profile = tmp_path / "builder"
+    profile.mkdir()
+    entry = profile / name
+    entry.write_text("probe", encoding="utf-8")
+
+    # a live card protects every naming shape of its id
+    assert protected_reason(
+        entry, profile, live_card_ids=frozenset({"t_deadbeef"})
+    ) == "open kanban card"
+    # board unreadable -> fail closed
+    assert protected_reason(entry, profile, live_card_ids=None) == "open kanban card"
+    # done/archived counterpart is eligible again
+    assert protected_reason(entry, profile, live_card_ids=frozenset()) is None
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +359,42 @@ def test_executor_apply_deletes_evicts_and_is_idempotent(tmp_path):
     second = run_retention(tmp_path / "profiles", **kwargs)
     assert second.cache_removed == 0
     assert second.removed_paths == 0
+
+
+def test_executor_keeps_live_card_scratch_in_every_name_shape(tmp_path):
+    """A running card's scratch survives APPLY whether its name uses ``_`` or a prefix."""
+    import sqlite3
+
+    profile = tmp_path / "profiles" / "alpha"
+    scratch = profile / "cache" / "scratch"
+    scratch.mkdir(parents=True)
+    live = ("t_c327966a_underscore.txt", "hermes-verify-t_c327966a-x.py")
+    finished = ("t_deadbeef_underscore.txt", "hermes-verify-t_deadbeef-x.py")
+    for name in live + finished:
+        (scratch / name).write_bytes(b"x" * 100)
+        os.utime(scratch / name, (NOW - 2 * DAY, NOW - 2 * DAY))
+
+    db = tmp_path / "kanban.db"
+    conn = sqlite3.connect(db)
+    conn.execute("create table tasks (id text, status text)")
+    conn.executemany("insert into tasks values (?, ?)", [
+        ("t_c327966a", "running"), ("t_deadbeef", "done"),
+    ])
+    conn.commit()
+    conn.close()
+
+    report = run_retention(
+        tmp_path / "profiles",
+        cache_policy=CachePolicy(max_age_days=0, min_age_hours=0, max_bytes=1),
+        checkpoint_policy=CheckpointPolicy(max_age_days=0, min_keep_hours=0, max_bytes=0),
+        dry_run=False,
+        manifest_path=tmp_path / "manifest.txt",
+        kanban_db=db,
+        now=NOW,
+    )
+
+    assert {p.name for p in scratch.iterdir()} == set(live)
+    assert report.cache_removed == 200
 
 
 def test_policies_from_config_reads_knobs_and_falls_back():
