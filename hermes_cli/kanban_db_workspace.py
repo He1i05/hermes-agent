@@ -26,6 +26,17 @@ if TYPE_CHECKING:
 _REMOVABLE_KINDS = ("scratch", "worktree")
 
 
+class WorkspaceShapeError(ValueError):
+    """The card's own workspace declaration cannot be resolved.
+
+    Not a host failure: the row asks for a shape dispatch cannot honour (a
+    ``worktree`` with no anchor and no board ``default_workdir``, a relative
+    path, an unknown kind). The message names the remedy. Dispatch must park
+    such a card ``blocked``/``needs_input`` instead of charging its retry
+    budget — the card never ran, so ``gave_up`` is a lie that hides the fix.
+    """
+
+
 def _path_key(path: Path | str | None) -> str:
     """Unicode-form-insensitive identity for a filesystem path.
 
@@ -738,7 +749,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         board_slug = board if board else _kb.get_current_board()
         board_default = (_kb.read_board_metadata(board_slug).get("default_workdir") or "").strip()
         if not board_default:
-            raise ValueError(
+            raise WorkspaceShapeError(
                 f"task {task.id} has workspace_kind=worktree but no workspace_path, "
                 f"and board {board_slug!r} has no default_workdir set. Set a board "
                 "default workdir (a git repo) or create the task with "
@@ -746,13 +757,13 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
             )
         anchor = Path(board_default).expanduser()
         if not anchor.is_absolute():
-            raise ValueError(
+            raise WorkspaceShapeError(
                 f"board {board_slug!r} default_workdir {board_default!r} is not "
                 "absolute; use an absolute path to a git repo"
             )
         repo_root = _git_toplevel(anchor)
         if repo_root is None:
-            raise ValueError(
+            raise WorkspaceShapeError(
                 f"task {task.id} has workspace_kind=worktree but board "
                 f"{board_slug!r} default_workdir {board_default!r} is not inside a git repo"
             )
@@ -760,7 +771,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
 
     requested = Path(task.workspace_path).expanduser()
     if not requested.is_absolute():
-        raise ValueError(
+        raise WorkspaceShapeError(
             f"task {task.id} has non-absolute worktree path "
             f"{task.workspace_path!r}; use an absolute path"
         )
@@ -791,7 +802,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
 
     repo_root = _repo_root_for_worktree_target(requested.parent)
     if repo_root is None:
-        raise ValueError(
+        raise WorkspaceShapeError(
             f"task {task.id} worktree path {task.workspace_path!r} is not inside a git repo "
             "and does not point at a git repo root"
         )
@@ -820,24 +831,157 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
         # as dir: — same threat model.
         p = Path(task.workspace_path).expanduser()
         if not p.is_absolute():
-            raise ValueError(
+            raise WorkspaceShapeError(
                 f"task {task.id} has non-absolute workspace_path "
                 f"{task.workspace_path!r}; workspace paths must be absolute"
             )
     elif kind == "dir":
         if not task.workspace_path:
-            raise ValueError(f"task {task.id} has workspace_kind=dir but no workspace_path")
+            raise WorkspaceShapeError(f"task {task.id} has workspace_kind=dir but no workspace_path")
         p = Path(task.workspace_path).expanduser()
         if not p.is_absolute():
-            raise ValueError(
+            raise WorkspaceShapeError(
                 f"task {task.id} has non-absolute workspace_path "
                 f"{task.workspace_path!r}; use an absolute path "
                 f"(relative paths are ambiguous against the dispatcher's CWD)"
             )
     else:
-        raise ValueError(f"unknown workspace_kind: {kind}")
+        raise WorkspaceShapeError(f"unknown workspace_kind: {kind}")
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+# ── workspace evidence: did a run leave work behind? ─────────────────────────
+# Bounded artifact probe. Scratch workspaces are small by construction, so the caps are a
+# safety net, not the mechanism; the probe runs OUTSIDE the board write transaction.
+_EVIDENCE_MAX_ENTRIES = 5000
+_EVIDENCE_MAX_SECONDS = 0.25
+_EVIDENCE_MAX_DEPTH = 6
+_EVIDENCE_LIMIT = 5
+_EVIDENCE_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__"})
+_GIT_PROBE_TIMEOUT_SECONDS = 3
+
+
+def _git_probe(workspace: Path, *args: str) -> Optional[str]:
+    """Bounded ``git -C <ws> <args>`` stdout; None on any failure (never raises)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(workspace), *args],
+            capture_output=True, text=True, timeout=_GIT_PROBE_TIMEOUT_SECONDS, check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _relative(path: Path, workspace: Path) -> str:
+    """Path relative to the workspace: no absolute home paths in ``last_failure_error``."""
+    try:
+        return str(path.relative_to(workspace))
+    except ValueError:
+        return path.name
+
+
+def _worktree_evidence(workspace: Path, since: float) -> list[str]:
+    """Dirty paths edited during the run, else a HEAD commit made during the run.
+
+    ``git status`` is authoritative for "edited but not filed" and immune to any entry cap.
+    Each reported path is time-windowed where it still exists, so old dirt carried over from an
+    earlier attempt is not booked as this run's work; a path that no longer exists counts as
+    this run's (deleted work is still work).
+    """
+    status = _git_probe(workspace, "status", "--porcelain", "--untracked-files=normal")
+    hits: list[str] = []
+    for line in (status or "").splitlines():
+        entry = line[3:].strip() if len(line) > 3 else ""
+        if not entry:
+            continue
+        path = workspace / entry.split(" -> ")[-1]
+        try:
+            if path.stat().st_mtime < since:
+                continue
+        except OSError:
+            pass
+        hits.append(_relative(path, workspace))
+        if len(hits) >= _EVIDENCE_LIMIT:
+            return hits
+    if hits:
+        return hits
+    head = _git_probe(workspace, "log", "-1", "--format=%ct")
+    try:
+        if head and int(head.strip()) >= int(since):
+            return ["HEAD committed during this run"]
+    except (TypeError, ValueError):
+        return []
+    return []
+
+
+def _scratch_evidence(workspace: Path, since: float) -> list[str]:
+    """Non-empty regular files in a scratch workspace whose mtime is inside the run window."""
+    deadline = time.monotonic() + _EVIDENCE_MAX_SECONDS
+    hits: list[str] = []
+    seen = 0
+    stack: list[tuple[Path, int]] = [(workspace, 0)]
+    while stack and seen < _EVIDENCE_MAX_ENTRIES and time.monotonic() < deadline:
+        current, depth = stack.pop()
+        try:
+            it = os.scandir(current)
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                seen += 1
+                if seen >= _EVIDENCE_MAX_ENTRIES or time.monotonic() >= deadline:
+                    break
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name not in _EVIDENCE_SKIP_DIRS and depth + 1 <= _EVIDENCE_MAX_DEPTH:
+                            stack.append((Path(entry.path), depth + 1))
+                        continue
+                    stat = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.st_size > 0 and stat.st_mtime >= since:
+                    hits.append(_relative(Path(entry.path), workspace))
+                    if len(hits) >= _EVIDENCE_LIMIT:
+                        return hits
+    return hits
+
+
+def _workspace_evidence(
+    workspace_path: Optional[str], kind: Optional[str], since: Optional[float],
+) -> list[str]:
+    """Relative paths of work this run left in its workspace; ``[]`` on any doubt.
+
+    Kind-aware: a git worktree is probed through ``git status`` / ``git log -1`` (an mtime walk
+    measured 142 ms and 5 000 capped entries without a hit on a real worktree), a scratch
+    workspace through a bounded walk. Every failure path returns ``[]``, so a doubtful probe
+    books the protocol violation rather than a false ``work_present``.
+    """
+    if not workspace_path or since is None:
+        return []
+    try:
+        workspace = Path(workspace_path)
+        if not workspace.is_dir():
+            return []
+        since_epoch = float(since)
+        if kind == "worktree":
+            return _worktree_evidence(workspace, since_epoch)
+        return _scratch_evidence(workspace, since_epoch)
+    except (OSError, ValueError):
+        return []
+
+
+def _work_present_error(evidence: list[str]) -> str:
+    """The retry worker's instruction for a run that landed work but filed no handoff."""
+    return (
+        "worker exited cleanly (rc=0) after landing work but without a terminal kanban "
+        "call — recorded as work_present, not a crash. Evidence in the task workspace: "
+        f"{', '.join(evidence)}. Verify these files before redoing the work, then file "
+        "the handoff."
+    )
 
 
 def _set_task_column(conn: sqlite3.Connection, task_id: str, column: str, value: str) -> None:

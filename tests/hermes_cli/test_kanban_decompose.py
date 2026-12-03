@@ -437,9 +437,63 @@ def test_decompose_worktree_child_falls_back_when_no_anchor_is_reachable(kanban_
     assert outcome.ok, outcome.reason
     with kbc.connect() as conn:
         child = kb.get_task(conn, outcome.child_ids[0])
+        comments = [c.body for c in kb.list_comments(conn, outcome.child_ids[0])]
     assert child.workspace_kind == "scratch"
     # The LLM's un-resolvable path is dropped, never persisted to fail dispatch.
     assert child.workspace_path is None
+    # ...and the decline is explained ON the card, not only in a log line.
+    assert any("declined the requested workspace_kind=worktree" in body for body in comments)
+    assert any("no repo anchor is reachable" in body for body in comments)
+
+
+def test_emission_gate_rejects_a_bare_worktree_shape():
+    """The emitted list is validated before persistence: ``worktree`` without an
+    absolute anchor path is the exact row dispatch cannot spawn."""
+    reason = decomp._validate_emitted_children([{"title": "implement", "workspace_kind": "worktree"}])
+    assert "workspace_kind=worktree" in reason
+    assert "no resolvable workspace path" in reason
+
+    assert decomp._validate_emitted_children(
+        [{"title": "implement", "workspace_kind": "worktree", "workspace_path": "/repo"}]
+    ) == ""
+    assert decomp._validate_emitted_children(
+        [{"title": "implement", "workspace_kind": "dir", "workspace_path": "relative"}]
+    ).endswith("is not absolute")
+
+
+def test_emission_gate_rejection_is_commented_on_the_root(kanban_home, monkeypatch):
+    """A malformed emitted list aborts the fan-out AND says why on the card."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="patch the repo", triage=True)
+
+    monkeypatch.setattr(
+        decomp, "_clean_children",
+        lambda *a, **k: ([{"title": "implement", "assignee": "engineer", "workspace_kind": "worktree"}], "", []),
+    )
+    llm_payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "single child",
+        "tasks": [{"title": "implement", "assignee": "engineer", "workspace_kind": "worktree"}],
+    })
+    patches = _patch_list_profiles(["orchestrator", "engineer"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(llm_payload):
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok is False
+    assert "emitted task list rejected" in outcome.reason
+    with kbc.connect() as conn:
+        # Nothing was persisted: the root is still in triage, with no children.
+        assert kb.get_task(conn, tid).status == "triage"
+        comments = [c.body for c in kb.list_comments(conn, tid)]
+    rejections = [body for body in comments if body.startswith("Decomposer emission rejected:")]
+    assert rejections, "the rejection must be describing, not silent"
+    assert "workspace_kind=worktree" in rejections[0]
 
 
 def test_deploy_tree_state_reads_live_checkout_and_orders_lanes_by_commit(kanban_home):
