@@ -44,6 +44,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import time
@@ -389,14 +390,12 @@ def open_card_ids(kanban_db: Path) -> frozenset[str] | None:
     if not kanban_db.is_file():
         return None
     try:
-        import sqlite3
-
         conn = sqlite3.connect(f"file:{kanban_db}?mode=ro", uri=True, timeout=5)
         try:
             rows = conn.execute("select id, status from tasks").fetchall()
         finally:
             conn.close()
-    except Exception:
+    except (OSError, sqlite3.Error):
         return None
     return frozenset(str(tid) for tid, status in rows if str(status) not in TERMINAL_CARD_STATUSES)
 
@@ -800,7 +799,7 @@ def remove_summary_paths(manifest: Path) -> list[str]:
     """Paths recorded in a manifest (used by the regression test for idempotence)."""
     out: list[str] = []
     try:
-        lines = manifest.read_text(encoding="utf-8").splitlines()
+        lines = manifest.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
         return out
     for line in lines:
