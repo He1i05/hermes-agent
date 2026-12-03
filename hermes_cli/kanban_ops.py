@@ -114,6 +114,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 {"task_id": tid, "reason": reason}
                 for (tid, reason) in res.deploy_tree_refused
             ],
+            "card_shape_blocked": [
+                {"task_id": tid, "reason": reason}
+                for (tid, reason) in res.card_shape_blocked
+            ],
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
@@ -154,6 +158,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(f"Guarded ({reason}): {tid}")
     for tid, reason in res.deploy_tree_refused:
         print(f"Deploy-tree refused: {tid}  {reason}")
+    for tid, reason in res.card_shape_blocked:
+        print(f"Card shape blocked (needs a fix): {tid}  {reason}")
     if res.rate_limited:
         print(f"Rate-limited (released to ready, no failure counted): {', '.join(res.rate_limited)}")
     if res.skipped_locked:

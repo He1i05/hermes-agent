@@ -23,6 +23,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kdg
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
@@ -403,7 +404,7 @@ def test_t14c_git_probe_timeout_is_not_evidence(monkeypatch, tmp_path):
     ws.mkdir()
 
     def _timeout(*_args, **_kwargs):
-        raise subprocess.TimeoutExpired(cmd="git", timeout=kbd._GIT_PROBE_TIMEOUT_SECONDS)
+        raise subprocess.TimeoutExpired(cmd="git", timeout=kbw._GIT_PROBE_TIMEOUT_SECONDS)
 
     monkeypatch.setattr(kbd.subprocess, "run", _timeout)
     assert kbd._workspace_evidence(str(ws), "worktree", time.time()) == []

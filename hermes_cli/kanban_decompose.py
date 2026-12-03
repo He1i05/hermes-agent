@@ -251,10 +251,11 @@ def _worktree_anchor(root_task: Optional[kb.Task] = None) -> Optional[str]:
 
     Dispatch resolves a ``worktree`` task that carries a repo-root
     ``workspace_path`` to ``<repo>/.worktrees/<child-id>``. With *no* path it
-    falls back to the board's ``default_workdir`` and raises when that is
-    unset — the dispatcher records that as ``spawn_failed``, so the child
-    never runs. Naming the anchor explicitly makes a repo-touching child
-    dispatchable with no board configuration at all.
+    falls back to the board's ``default_workdir``; when that is unset the
+    resolver raises a card-shape error, which the dispatcher now parks as
+    ``blocked``/``needs_input`` instead of a bare spawn failure (a card that
+    never ran must not reach ``gave_up``). Naming the anchor explicitly makes a
+    repo-touching child dispatchable with no board configuration at all.
 
     The repo the root task lives in wins — normalised to its MAIN repo root and
     used only when it is a code repo. A dispatched root's scratch workspace
@@ -427,16 +428,23 @@ def _apply_single(task: kb.Task, parsed: dict, routing: _Routing, author: str) -
 
 def _clean_children(
     task_id: str, raw_tasks: list, routing: _Routing, *, worktree_anchor: Optional[str] = None,
-) -> tuple[list[dict], str]:
-    """Validate/normalise the LLM's ``tasks`` list; ``(children, "")`` or ``([], reason)``.
-    Unknown assignees route to the default; never assignee=None."""
+) -> tuple[list[dict], str, list[tuple[int, str]]]:
+    """Validate/normalise the LLM's ``tasks`` list.
+
+    Returns ``(children, reason, declines)``; ``reason`` is ``""`` on success.
+    ``declines`` carries ``(index, why)`` for a child that ASKED for a worktree
+    the decomposer could not anchor — the child is still emitted with the root's
+    kind, and the caller posts the reason on the created card. Unknown
+    assignees route to the default; never assignee=None.
+    """
     children: list[dict] = []
+    declines: list[tuple[int, str]] = []
     for idx, entry in enumerate(raw_tasks):
         if not isinstance(entry, dict):
-            return [], f"tasks[{idx}] is not an object"
+            return [], f"tasks[{idx}] is not an object", declines
         title = entry.get("title")
         if not isinstance(title, str) or not title.strip():
-            return [], f"tasks[{idx}].title is missing or empty"
+            return [], f"tasks[{idx}].title is missing or empty", declines
         body = entry.get("body")
         assignee = entry.get("assignee")
         chosen = _normalize_assignee_choice(
@@ -468,11 +476,16 @@ def _clean_children(
             if worktree_anchor:
                 ws_path = worktree_anchor
             else:
-                logger.warning(
-                    "decompose: task %s child %d asked for a worktree but no repo "
-                    "anchor is reachable — keeping the root's kind (its body still "
-                    "names the git worktree add command)", task_id, idx,
+                why = (
+                    "no repo anchor is reachable (the root card names no repo and "
+                    "the Hermes code checkout is unknown)"
                 )
+                logger.warning(
+                    "decompose: task %s child %d asked for a worktree but %s — "
+                    "keeping the root's kind and noting it on the child",
+                    task_id, idx, why,
+                )
+                declines.append((idx, why))
                 ws_kind = None
                 ws_path = None
         child = {
@@ -487,7 +500,43 @@ def _clean_children(
             if ws_path:
                 child["workspace_path"] = ws_path
         children.append(child)
-    return children, ""
+    return children, "", declines
+
+
+def _validate_emitted_children(children: list[dict]) -> str:
+    """Reject an emitted child list dispatch could not spawn.
+
+    Returns ``""`` when every workspace shape is resolvable, else a describing
+    reason. This is the emission-time gate: a ``worktree`` child must carry an
+    absolute anchor path (dispatch turns it into ``<repo>/.worktrees/<child-id>``)
+    and a ``dir`` child an absolute path. A bare ``worktree`` row is the exact
+    shape that failed to spawn twice on 2026-12-02 and then recorded
+    ``gave_up {failures: 2}`` — a card that never ran.
+    """
+    valid_kinds = set(kb.VALID_WORKSPACE_KINDS)
+    for idx, child in enumerate(children):
+        kind = child.get("workspace_kind")
+        raw_path = child.get("workspace_path")
+        path = raw_path.strip() if isinstance(raw_path, str) else ""
+        if kind is not None and kind not in valid_kinds:
+            return f"tasks[{idx}] has invalid workspace_kind {kind!r}"
+        if kind in ("worktree", "dir") and not path:
+            return (
+                f"tasks[{idx}] requests workspace_kind={kind} with no resolvable "
+                "workspace path; keep the root's workspace kind or name an absolute repo path"
+            )
+        if path and not Path(path).expanduser().is_absolute():
+            return f"tasks[{idx}] workspace_path {path!r} is not absolute"
+    return ""
+
+
+def _post_emission_note(task_id: str, author: str, note: str) -> None:
+    """Advisory board note; a comment failure must never lose the fan-out."""
+    try:
+        with kbc.connect_closing() as conn:
+            kb.add_comment(conn, task_id, author, note)
+    except Exception:
+        logger.warning("decompose: could not post emission note on %s", task_id, exc_info=True)
 
 
 def _apply_fanout(
@@ -497,11 +546,18 @@ def _apply_fanout(
     raw_tasks = parsed.get("tasks") or []
     if not isinstance(raw_tasks, list) or not raw_tasks:
         return DecomposeOutcome(task_id, False, "decomposer returned fanout=true with empty tasks list")
-    children, reason = _clean_children(
+    children, reason, declines = _clean_children(
         task_id, raw_tasks, routing, worktree_anchor=_worktree_anchor(root_task),
     )
     if reason:
         return DecomposeOutcome(task_id, False, reason)
+    gate_reason = _validate_emitted_children(children)
+    if gate_reason:
+        _post_emission_note(
+            task_id, author,
+            f"Decomposer emission rejected: {gate_reason}",
+        )
+        return DecomposeOutcome(task_id, False, f"emitted task list rejected: {gate_reason}")
     try:
         with kbc.connect_closing() as conn:
             child_ids = decompose_triage_task(
@@ -519,6 +575,14 @@ def _apply_fanout(
         return DecomposeOutcome(task_id, False, f"DB error: {type(exc).__name__}")
     if child_ids is None:
         return DecomposeOutcome(task_id, False, "task already decomposed or moved out of triage")
+    for idx, why in declines:
+        if 0 <= idx < len(child_ids):
+            _post_emission_note(
+                child_ids[idx], author,
+                "Decomposer declined the requested workspace_kind=worktree: "
+                f"{why}. This card runs with the root card's workspace kind; create "
+                "the per-card worktree before starting if it needs its own checkout.",
+            )
     return DecomposeOutcome(
         task_id, True, f"decomposed into {len(child_ids)} children", fanout=True, child_ids=child_ids,
     )
