@@ -21,9 +21,17 @@ Two facts are asserted about the deploy root, worded with
 * ``git -C <root> status --porcelain`` is empty — otherwise
   ``deploy-tree-dirty files=<n>``.
 
-A checkout that exists but whose git state cannot be read is refused as
-``deploy-tree-unreadable root=<path>``: for a card that can write there, an
-unprovable tree is not a safe tree.
+A checkout that exists but is not a git worktree is refused as
+``deploy-tree-not-a-repo root=<path>``, and one whose git state cannot be read is
+refused as ``deploy-tree-unreadable root=<path> attempts=<n>``. For a card that
+can write there, an unprovable tree is not a safe tree — but an unprovable tree
+is not a *human decision* either. Probes therefore classify failure explicitly
+(:func:`deploy_tree_assessment`): a transient one (timeout, exec failure, a
+``status`` that keeps hitting a lock) is retried on a bounded backoff ladder and,
+once exhausted, booked as infrastructure and retried on a later tick; only a
+persistent, named tree state (off-lane, dirty, not a git worktree) parks the card
+``needs_input`` for a human. The failing probe's exit code, stderr and attempt
+count travel on the event, so a refusal is diagnosable after the fact.
 
 Scope is deliberately narrow: only cards that can touch that checkout are
 asserted, because a global assertion wedges the whole board on update-day (when
@@ -64,6 +72,8 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 from typing import Optional
@@ -81,7 +91,17 @@ DEPLOY_SUBDIR = "hermes-agent"
 LANE_PREFIX = "carry/"
 LANE_MAIN = "main"
 
-_GIT_TIMEOUT_SECONDS = 15
+_GIT_TIMEOUT_SECONDS = 5
+# A probe that cannot finish is retried, never turned into a human gate: the
+# 2026-12-02 incident was a momentary git stall booked as ``needs_input``. The
+# ladder is bounded so one refused spawn stays well inside a dispatch tick:
+# 3 x 5 s + 1.5 s of backoff = 16.5 s worst case.
+_PROBE_ATTEMPTS = 3
+_PROBE_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
+# Patchable so tests can assert the retry ladder without sleeping, and one git
+# invocation without touching the global ``subprocess`` module.
+_sleep = time.sleep
+_run_git = subprocess.run
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 # Absolute and ``~``/``$VAR`` prefixed path tokens in free-form card prose, so a
@@ -97,18 +117,67 @@ def _truthy(raw: Optional[str]) -> bool:
     return str(raw or "").strip().lower() in _TRUTHY
 
 
-def _git(root: Path, *args: str) -> Optional[str]:
-    """Run ``git -C <root> <args>``; ``None`` on any failure (never raises)."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True, text=True, timeout=_GIT_TIMEOUT_SECONDS, check=False,
+@dataclass(frozen=True)
+class GitProbe:
+    """One named git probe's outcome, including why it failed.
+
+    ``transient`` means every attempt failed in a way that proves nothing about
+    the tree (timeout, spawn failure, or — for a probe whose non-zero exit is a
+    lock/unreadable answer — an exit failure that persisted through the ladder).
+    """
+
+    ok: bool
+    stdout: str = ""
+    exit_code: Optional[int] = None
+    stderr: str = ""
+    attempts: int = 0
+    transient: bool = False
+
+
+def _backoff(attempt: int) -> None:
+    _sleep(_PROBE_BACKOFF_SECONDS[min(attempt - 1, len(_PROBE_BACKOFF_SECONDS) - 1)])
+
+
+def _probe_git(
+    root: Path, *args: str, retry_exit_codes: bool = False, attempts: int = _PROBE_ATTEMPTS,
+) -> GitProbe:
+    """Run ``git -C <root> <args>`` up to *attempts* times, classifying failure.
+
+    ``OSError``/``subprocess.SubprocessError`` (timeout, exec failure) are
+    transient and retried on ``_PROBE_BACKOFF_SECONDS``. A completed non-zero
+    exit is the probe's own answer unless *retry_exit_codes* is set:
+    ``status --porcelain`` and the identity probes (``rev-parse``) then treat it
+    as an unreadable answer — a momentary ``index.lock`` or an unreadable HEAD is
+    exactly the kind of stall that parked cards for a human — and retry it. In
+    both modes ``transient`` is True only once the whole ladder failed.
+    """
+    attempts = max(1, attempts)
+    stderr = ""
+    exit_code: Optional[int] = None
+    for attempt in range(1, attempts + 1):
+        try:
+            result = _run_git(
+                ["git", "-C", str(root), *args],
+                capture_output=True, text=True, timeout=_GIT_TIMEOUT_SECONDS, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            exit_code, stderr = None, f"{type(exc).__name__}: {exc}"
+            if attempt < attempts:
+                _backoff(attempt)
+            continue
+        if result.returncode != 0 and retry_exit_codes and attempt < attempts:
+            exit_code, stderr = result.returncode, result.stderr or ""
+            _backoff(attempt)
+            continue
+        return GitProbe(
+            ok=result.returncode == 0,
+            stdout=result.stdout or "",
+            exit_code=result.returncode,
+            stderr=result.stderr or "",
+            attempts=attempt,
+            transient=bool(retry_exit_codes and result.returncode != 0),
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    return result.stdout or ""
+    return GitProbe(ok=False, exit_code=exit_code, stderr=stderr, attempts=attempts, transient=True)
 
 
 def _resolved(path: Path) -> Path:
@@ -129,12 +198,15 @@ def _inside(path: Optional[str | Path], root: Path) -> bool:
 def deploy_tree_root(
     *, root: Optional[str | Path] = None, env: Optional[Mapping[str, str]] = None,
 ) -> Optional[Path]:
-    """Resolve the deploy checkout to assert, or ``None`` when there is none.
+    """Resolve the deploy checkout directory to assert, or ``None`` when absent.
 
     Order: the explicit *root*, then ``HERMES_KANBAN_DEPLOY_ROOT``, then
-    ``<hermes-home>/hermes-agent``. ``None`` means "no checkout to assert here"
-    (missing path, or not itself a git toplevel) — the guard is then inert rather
-    than blocking every repo-touching card on a host without that install.
+    ``<hermes-home>/hermes-agent``. ``None`` means "there is no directory to
+    assert here" — the guard is inert rather than blocking every repo-touching
+    card on a host without that install. An existing directory is in scope even
+    before git can read it: :func:`deploy_tree_assessment` classifies "dir is not
+    a git worktree" as a named, bypassable refusal instead of silently skipping
+    the guard.
     """
     env = _env_of(env)
     if root is None:
@@ -146,12 +218,7 @@ def deploy_tree_root(
 
             root = get_default_hermes_root() / DEPLOY_SUBDIR
     path = _resolved(Path(root).expanduser())
-    if not path.is_dir():
-        return None
-    toplevel = _git(path, "rev-parse", "--show-toplevel")
-    if toplevel is None or _resolved(Path(toplevel.strip())) != path:
-        return None
-    return path
+    return path if path.is_dir() else None
 
 
 def _root_forms(root: Path) -> set[str]:
@@ -225,15 +292,67 @@ def deploy_tree_bypass(
     return payload
 
 
-def deploy_tree_precondition(
+@dataclass(frozen=True)
+class DeployTreeAssessment:
+    """A deploy-tree verdict: the named reason (None when safe) plus evidence.
+
+    ``transient`` separates "the tree could not be read" from "the tree is in a
+    state a human must judge" (off-lane, dirty, not a git worktree). The
+    dispatcher books a transient verdict as infrastructure and retries it; only a
+    persistent verdict becomes a ``needs_input`` block. The probe's exit code,
+    stderr and attempt count ride along so a refusal is diagnosable after the
+    fact (the 2026-12-02 refusals had none of this).
+    """
+
+    reason: Optional[str] = None
+    root: Optional[Path] = None
+    probe: str = ""
+    attempts: int = 0
+    exit_code: Optional[int] = None
+    stderr: str = ""
+    transient: bool = False
+
+    def event_payload(self) -> dict:
+        """JSON-safe evidence for a ``deploy_tree_refused`` / ``spawn_failed`` event."""
+        return {
+            "root": str(self.root) if self.root is not None else None,
+            "transient": self.transient,
+            "probe": self.probe,
+            "probe_attempts": self.attempts,
+            "probe_exit_code": self.exit_code,
+            "probe_stderr": (self.stderr or "").strip()[:400],
+        }
+
+
+def _verdict(
+    probe: GitProbe, root: Path, name: str, reason: str, *, transient: bool = False,
+) -> DeployTreeAssessment:
+    return DeployTreeAssessment(
+        reason=reason, root=root, probe=name, attempts=probe.attempts,
+        exit_code=probe.exit_code, stderr=probe.stderr, transient=transient,
+    )
+
+
+def _transient_verdict(probe: GitProbe, root: Path, name: str) -> DeployTreeAssessment:
+    return _verdict(
+        probe, root, name,
+        f"deploy-tree-unreadable root={root} attempts={probe.attempts}",
+        transient=True,
+    )
+
+
+def deploy_tree_assessment(
     task, workspace: Optional[str | Path], *,
     root: Optional[str | Path] = None, env: Optional[Mapping[str, str]] = None,
-) -> Optional[str]:
-    """``None`` when spawning *task* is safe, else a named refusal reason.
+) -> Optional[DeployTreeAssessment]:
+    """Classify the deploy checkout for this spawn, or ``None`` when out of scope.
 
-    Pure observation: read-only git probes, no writes, no events. The escape
-    hatch is the caller's business (:func:`deploy_tree_bypass`) — this reports
-    the tree's actual state, so a bypass can name what it overrode.
+    Each fact gets its own probe so the reason is *named* rather than inferred
+    from a failure to shell out: ``--is-inside-work-tree``/``--show-toplevel``
+    for "not a git worktree", ``--abbrev-ref HEAD`` for the lane,
+    ``status --porcelain`` for dirtiness. Transient probe failures (timeout,
+    spawn failure, a ``status`` that keeps hitting a lock) are retried on a
+    bounded backoff ladder and only reported as transient once it is exhausted.
     """
     env = _env_of(env)
     resolved = deploy_tree_root(root=root, env=env)
@@ -242,18 +361,65 @@ def deploy_tree_precondition(
     if not card_touches_deploy_tree(task, workspace, resolved):
         return None
 
-    branch = _git(resolved, "rev-parse", "--abbrev-ref", "HEAD")
-    head = _git(resolved, "rev-parse", "HEAD")
-    if branch is None or head is None:
-        return f"deploy-tree-unreadable root={resolved}"
-    branch = branch.strip()
-    if branch != LANE_MAIN and not branch.startswith(LANE_PREFIX):
-        return f"deploy-tree-off-lane branch={branch} head={head.strip()[:8]}"
+    inside = _probe_git(resolved, "rev-parse", "--is-inside-work-tree")
+    if inside.transient:
+        return _transient_verdict(inside, resolved, "is-inside-work-tree")
+    if not inside.ok or inside.stdout.strip().lower() != "true":
+        return _verdict(inside, resolved, "is-inside-work-tree",
+                        f"deploy-tree-not-a-repo root={resolved}")
 
-    status = _git(resolved, "status", "--porcelain")
-    if status is None:
-        return f"deploy-tree-unreadable root={resolved}"
-    files = sum(1 for line in status.splitlines() if line.strip())
+    toplevel = _probe_git(resolved, "rev-parse", "--show-toplevel")
+    if toplevel.transient:
+        return _transient_verdict(toplevel, resolved, "show-toplevel")
+    if not toplevel.ok or _resolved(Path(toplevel.stdout.strip())) != resolved:
+        # ``git -C <dir>`` walks up: a dir inside some other repo is not itself
+        # the checkout this guard is about.
+        return _verdict(toplevel, resolved, "show-toplevel",
+                        f"deploy-tree-not-a-repo root={resolved}")
+
+    # An identity probe that cannot answer proves nothing about the lane, so it
+    # retries its own failure too: once the ladder is exhausted the verdict is
+    # transient (infrastructure, retried), never the human gate ``needs_input``.
+    branch_probe = _probe_git(
+        resolved, "rev-parse", "--abbrev-ref", "HEAD", retry_exit_codes=True,
+    )
+    if not branch_probe.ok:
+        return _transient_verdict(branch_probe, resolved, "abbrev-ref")
+
+    head_probe = _probe_git(resolved, "rev-parse", "HEAD", retry_exit_codes=True)
+    if not head_probe.ok:
+        return _transient_verdict(head_probe, resolved, "rev-parse-head")
+
+    branch = branch_probe.stdout.strip()
+    if branch != LANE_MAIN and not branch.startswith(LANE_PREFIX):
+        return _verdict(
+            branch_probe, resolved, "abbrev-ref",
+            f"deploy-tree-off-lane branch={branch} head={head_probe.stdout.strip()[:8]}",
+        )
+
+    # A non-zero ``status`` is an unreadable tree, not a dirty one (dirtiness is
+    # exit 0 with porcelain output): a momentary ``index.lock`` retries, then
+    # retries the card instead of parking it for a human.
+    status = _probe_git(resolved, "status", "--porcelain", retry_exit_codes=True)
+    if status.transient or not status.ok:
+        return _transient_verdict(status, resolved, "status")
+    files = sum(1 for line in status.stdout.splitlines() if line.strip())
     if files:
-        return f"deploy-tree-dirty files={files}"
-    return None
+        return _verdict(status, resolved, "status", f"deploy-tree-dirty files={files}")
+    return DeployTreeAssessment(root=resolved, probe="status", attempts=status.attempts, exit_code=0)
+
+
+def deploy_tree_precondition(
+    task, workspace: Optional[str | Path], *,
+    root: Optional[str | Path] = None, env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """``None`` when spawning *task* is safe, else a named refusal reason.
+
+    String view of :func:`deploy_tree_assessment` for callers that only need the
+    reason (the dispatcher uses the assessment to tell transient from
+    persistent). Pure observation: read-only probes, no writes, no events. The
+    escape hatch is the caller's business (:func:`deploy_tree_bypass`) — this
+    reports the tree's actual state, so a bypass can name what it overrode.
+    """
+    assessment = deploy_tree_assessment(task, workspace, root=root, env=env)
+    return None if assessment is None else assessment.reason
