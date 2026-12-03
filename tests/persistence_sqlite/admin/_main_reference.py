@@ -41,8 +41,8 @@ def _write_health_reason(state_db_path: Path, *, should_fix: bool):
     if not _live_writer_holds_db(state_db_path):
         return _db_opens_cleanly(state_db_path)
     if not should_fix and state_db_path.stat().st_size > _WRITE_PROBE_SNAPSHOT_MAX_BYTES:
-        check_info("state.db write-health probe skipped: store is held by a live writer and larger than 1 GB "
-                   "(run 'hermes doctor --fix' to probe it)")
+        check_info("state.db write-health probe skipped: store is held by a live writer and too large to copy "
+                   "within the probe's budget (stop the profile's gateway and re-run doctor to probe it in place)")
         return None
     import sqlite3
     import tempfile
