@@ -50,7 +50,7 @@ def _config_section() -> dict:
 
         section = load_config().get("retention")
         return section if isinstance(section, dict) else {}
-    except Exception:
+    except Exception:  # health: allow BLE001 -- a malformed or unreadable config must fall back to the conservative defaults, never abort a retention run
         return {}
 
 
