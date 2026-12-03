@@ -40,7 +40,22 @@ logger = logging.getLogger(__name__)
 # home.
 EXECUTIONS_FILE: Optional[Path] = None
 MAX_TERMINAL_EXECUTIONS = 1000
-HANDOFF_ADOPTION_GRACE_SECONDS = 30.0
+# Cold adoption of a restart-safe worker on the reference 4-core Pi measures 12-15 s end to end
+# (interpreter start > package import > plugin discovery > secret hydration > the ledger write).
+# The ack ceiling is the worst healthy boot (p100 = 15 s) PLUS the lock-retry budget the adoption
+# write may spend waiting for a contended ledger — and both terms are chosen so the sum is the
+# 30 s ceiling the lane already carried. It is never allowed to shrink below that: a shorter
+# ceiling would expire the ledger recovery window *while* a healthy worker was still retrying a
+# `database is locked` (2026-12-01: two workers adopted <1 s apart, both past 30 s, the loser's
+# UPDATE dying on the lock), and ``LEDGER_BUSY_TIMEOUT_MS`` below is derived from it, so a shorter
+# grace would also shrink the 30 s budget e60de0709f put on every ledger connection.
+_MEASURED_ADOPTION_P100_SECONDS = 15.0
+ADOPTION_LOCK_RETRY_BUDGET_SECONDS = 15.0
+_ADOPTION_LOCK_RETRY_BASE_SECONDS = 0.05
+_ADOPTION_LOCK_RETRY_MAX_SECONDS = 1.0
+HANDOFF_ADOPTION_GRACE_SECONDS = (
+    _MEASURED_ADOPTION_P100_SECONDS + ADOPTION_LOCK_RETRY_BUDGET_SECONDS
+)
 # Floor for the live-owner stale-claim bound (#115692); see _live_owner_stale_after_seconds.
 LIVE_OWNER_STALE_CLAIM_FLOOR_SECONDS = 7200.0
 # Dead-owner sweep scoping (S1). A claim that postdates this process's own start is out of scope
@@ -71,13 +86,18 @@ FIRER_FINISHED_STATES = frozenset({"completed", "failed", "cancelled"})
 # occurrence was not run that tick) and a finished run's receipt was booked ``failed``. One
 # adoption grace, so gateway writes get the same budget as the worker's adoption retry.
 LEDGER_BUSY_TIMEOUT_MS = int(HANDOFF_ADOPTION_GRACE_SECONDS * 1000)
+# The adoption write opens with the LEDGER budget, never a smaller one: e60de0709f's 30 s budget is
+# the guarantee that a handoff transfer waits out an fsync storm, so a dedicated (shorter) adoption
+# timeout would take back exactly what that fix added. The retry deadline below stays the ceiling's
+# lock term; it bounds the number of attempts, not how long one attempt may wait.
+_ADOPTION_BUSY_TIMEOUT_MS = max(int(ADOPTION_LOCK_RETRY_BUDGET_SECONDS * 1000), LEDGER_BUSY_TIMEOUT_MS)
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
 
 
 # --- executions ledger --------------------------------------------------------------------------
 
-def _connect() -> sqlite3.Connection:
+def _connect(busy_timeout_ms: Optional[int] = None) -> sqlite3.Connection:
     # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
     # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
     # not at import time (the guarantee cron/ledger.py used to carry, see e24c8499).
@@ -86,7 +106,10 @@ def _connect() -> sqlite3.Connection:
 
     path = EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
     _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", busy_timeout_ms=LEDGER_BUSY_TIMEOUT_MS,
+    # Every connection keeps the lane's ledger budget unless a caller narrows the wait explicitly
+    # (nothing does today: it exists so a test can prove a single connection's timeout).
+    timeout_ms = LEDGER_BUSY_TIMEOUT_MS if busy_timeout_ms is None else int(busy_timeout_ms)
+    return open_db(path, db_label="cron/executions.db", busy_timeout_ms=timeout_ms,
                    synchronous_full=True, initialize=_initialize_schema)
 
 
@@ -195,11 +218,63 @@ def _widen_status_check(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
+def _transaction(
+    *, immediate: bool = False, busy_timeout_ms: Optional[int] = None,
+) -> Iterator[sqlite3.Connection]:
     from hermes_cli.sqlite_util import transaction
 
-    with _lock, transaction(_connect()) as conn:
+    with _lock, transaction(_connect(busy_timeout_ms), immediate=immediate) as conn:
         yield conn
+
+
+def _adoption_write(
+    sql: str, params: tuple, execution_id: str,
+) -> Optional[dict[str, Any]]:
+    """Run one handoff-transfer UPDATE as a compare-and-set, retrying a contended ledger.
+
+    The UPDATE itself is the compare-and-set: ``rowcount != 1`` means another process already
+    moved the row (or the fence did not hold) and this process must not run side effects. What a
+    plain single-statement UPDATE does NOT survive is SQLite's ``database is locked``: the
+    handoff path runs on a fresh connection in a just-booted process, while the dispatching
+    gateway and the sibling worker are writing the same ledger, and the busy handler's 5 s
+    (``open_db`` default) is shorter than one SD-card fsync storm. Losing that race used to
+    abort adoption outright, so two workers claiming within a second of each other left one
+    execution unadopted and unacknowledged (2026-12-01).
+
+    Two locks defend it, and the second is not redundant:
+
+    * the connection opens with the ledger's 30 s ``busy_timeout`` — never a shorter one — so a
+      SINGLE attempt waits out an fsync storm instead of giving up at ``open_db``'s 5 s default;
+    * ``BEGIN IMMEDIATE`` takes the write lock up front — a deferred read-to-write upgrade
+      returns SQLITE_BUSY without consulting the busy handler at all;
+    * the outer retry re-attempts until the same budget expires, which covers the busy codes the
+      handler cannot absorb (a WAL snapshot/SHM contention path) without ever retrying a lost
+      compare-and-set: that is a verdict, not a lock.
+    """
+    delay = _ADOPTION_LOCK_RETRY_BASE_SECONDS
+    deadline = time.monotonic() + ADOPTION_LOCK_RETRY_BUDGET_SECONDS
+    busy_ms = _ADOPTION_BUSY_TIMEOUT_MS
+    while True:
+        try:
+            with _transaction(immediate=True, busy_timeout_ms=busy_ms) as conn:
+                cur = conn.execute(sql, params)
+                if cur.rowcount != 1:
+                    return None
+                record = _fetch(conn, execution_id)
+        except sqlite3.OperationalError as exc:
+            if "database is locked" not in str(exc).lower():
+                raise
+            if time.monotonic() >= deadline:
+                logger.error(
+                    "Cron execution %s: adoption write still locked after %.0fs; giving up",
+                    execution_id, ADOPTION_LOCK_RETRY_BUDGET_SECONDS,
+                )
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, _ADOPTION_LOCK_RETRY_MAX_SECONDS)
+            continue
+        _emit_execution_state(record)
+        return record
 
 
 def _fetch(conn: sqlite3.Connection, execution_id: str) -> Optional[dict[str, Any]]:
@@ -617,19 +692,14 @@ def set_execution_retry_identity(
 
 def mark_execution_handoff_pending(execution_id: str) -> Optional[dict[str, Any]]:
     """Fence restart recovery while an external worker is adopting a claim."""
-    with _transaction() as conn:
-        cur = conn.execute(
-            """UPDATE executions
-               SET handoff_pending=1, handoff_started_at=?
-               WHERE id=? AND status='claimed'
-                 AND process_id=? AND pid=?""",
-            (time.time(), execution_id, _PROCESS_ID, os.getpid()),
-        )
-        if cur.rowcount != 1:
-            return None
-        record = _fetch(conn, execution_id)
-    _emit_execution_state(record)
-    return record
+    return _adoption_write(
+        """UPDATE executions
+           SET handoff_pending=1, handoff_started_at=?
+           WHERE id=? AND status='claimed'
+             AND process_id=? AND pid=?""",
+        (time.time(), execution_id, _PROCESS_ID, os.getpid()),
+        execution_id,
+    )
 
 
 def adopt_claimed_execution(execution_id: str) -> Optional[dict[str, Any]]:
@@ -638,24 +708,23 @@ def adopt_claimed_execution(execution_id: str) -> Optional[dict[str, Any]]:
     The dispatching gateway creates the row before spawning a restart-safe
     worker.  Adoption is the single ``claimed`` → ``running`` gate: only the
     winner may acknowledge ownership or run side effects.
+
+    The transfer is a compare-and-set on ``(status='claimed', handoff_pending=1)``:
+    two workers claiming the same instant produce exactly one ``rowcount == 1``,
+    the loser gets ``None`` and never acknowledges. Concurrent claims of
+    *different* rows are a lock race, not a logic race — ``_adoption_write``
+    retries that one instead of losing an adoption to ``database is locked``.
     """
     pid = os.getpid()
-    process_started_at = _process_start_time(pid)
-    now = _hermes_now().isoformat()
-    with _transaction() as conn:
-        cur = conn.execute(
-            """UPDATE executions
-               SET process_id=?, pid=?, process_started_at=?,
-                   status='running', started_at=?, handoff_pending=0,
-                   handoff_started_at=NULL
-               WHERE id=? AND status='claimed' AND handoff_pending=1""",
-            (_PROCESS_ID, pid, process_started_at, now, execution_id),
-        )
-        if cur.rowcount != 1:
-            return None
-        record = _fetch(conn, execution_id)
-    _emit_execution_state(record)
-    return record
+    return _adoption_write(
+        """UPDATE executions
+           SET process_id=?, pid=?, process_started_at=?,
+               status='running', started_at=?, handoff_pending=0,
+               handoff_started_at=NULL
+           WHERE id=? AND status='claimed' AND handoff_pending=1""",
+        (_PROCESS_ID, pid, _process_start_time(pid), _hermes_now().isoformat(), execution_id),
+        execution_id,
+    )
 
 
 def mark_execution_running(execution_id: str) -> Optional[dict[str, Any]]:
