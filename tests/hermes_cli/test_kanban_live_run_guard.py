@@ -204,6 +204,9 @@ def test_promote_refuses_a_stranded_worker(conn):
 
     ok, reason = kb.promote_task(conn, tid, actor="operator")
     assert ok is False and "refusing to promote" in (reason or "")
+    # `promote` has no override flag: a message naming `--force` would be untruthful.
+    assert "--force" not in reason
+    assert f"`hermes kanban reclaim {tid}`" in reason
     assert kb.get_task(conn, tid).status == "todo"
 
 
