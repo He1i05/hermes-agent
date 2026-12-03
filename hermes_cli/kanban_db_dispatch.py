@@ -1210,15 +1210,6 @@ _RUN_SEGMENT_TAIL_BYTES = 200_000
 # Tail used for the worker-output diagnostic when the log carries no attributable run block.
 _WORKER_OUTPUT_TAIL_BYTES = 8000
 
-# Bounded artifact probe. Scratch workspaces are small by construction, so the caps are a
-# safety net, not the mechanism; the probe runs OUTSIDE the board write transaction.
-_EVIDENCE_MAX_ENTRIES = 5000
-_EVIDENCE_MAX_SECONDS = 0.25
-_EVIDENCE_MAX_DEPTH = 6
-_EVIDENCE_LIMIT = 5
-_EVIDENCE_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__"})
-_GIT_PROBE_TIMEOUT_SECONDS = 3
-
 
 def _run_scoped_log_segment(log_text: Optional[str]) -> Optional[str]:
     """Log text belonging to this run; None when the log cannot be attributed to it.
@@ -1247,128 +1238,6 @@ def _run_scoped_log_segment(log_text: Optional[str]) -> Optional[str]:
         return None
     start = summaries[-2].end() if len(summaries) >= 2 else 0
     return log_text[start:summaries[-1].start()]
-
-
-def _git_probe(workspace: Path, *args: str) -> Optional[str]:
-    """Bounded ``git -C <ws> <args>`` stdout; None on any failure (never raises)."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(workspace), *args],
-            capture_output=True, text=True, timeout=_GIT_PROBE_TIMEOUT_SECONDS, check=False,
-        )
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    return proc.stdout if proc.returncode == 0 else None
-
-
-def _relative(path: Path, workspace: Path) -> str:
-    """Path relative to the workspace: no absolute home paths in ``last_failure_error``."""
-    try:
-        return str(path.relative_to(workspace))
-    except ValueError:
-        return path.name
-
-
-def _worktree_evidence(workspace: Path, since: float) -> list[str]:
-    """Dirty paths edited during the run, else a HEAD commit made during the run.
-
-    ``git status`` is authoritative for "edited but not filed" and immune to any entry cap.
-    Each reported path is time-windowed where it still exists, so old dirt carried over from an
-    earlier attempt is not booked as this run's work; a path that no longer exists counts as
-    this run's (deleted work is still work).
-    """
-    status = _git_probe(workspace, "status", "--porcelain", "--untracked-files=normal")
-    hits: list[str] = []
-    for line in (status or "").splitlines():
-        entry = line[3:].strip() if len(line) > 3 else ""
-        if not entry:
-            continue
-        path = workspace / entry.split(" -> ")[-1]
-        try:
-            if path.stat().st_mtime < since:
-                continue
-        except OSError:
-            pass
-        hits.append(_relative(path, workspace))
-        if len(hits) >= _EVIDENCE_LIMIT:
-            return hits
-    if hits:
-        return hits
-    head = _git_probe(workspace, "log", "-1", "--format=%ct")
-    try:
-        if head and int(head.strip()) >= int(since):
-            return ["HEAD committed during this run"]
-    except (TypeError, ValueError):
-        return []
-    return []
-
-
-def _scratch_evidence(workspace: Path, since: float) -> list[str]:
-    """Non-empty regular files in a scratch workspace whose mtime is inside the run window."""
-    deadline = time.monotonic() + _EVIDENCE_MAX_SECONDS
-    hits: list[str] = []
-    seen = 0
-    stack: list[tuple[Path, int]] = [(workspace, 0)]
-    while stack and seen < _EVIDENCE_MAX_ENTRIES and time.monotonic() < deadline:
-        current, depth = stack.pop()
-        try:
-            it = os.scandir(current)
-        except OSError:
-            continue
-        with it:
-            for entry in it:
-                seen += 1
-                if seen >= _EVIDENCE_MAX_ENTRIES or time.monotonic() >= deadline:
-                    break
-                try:
-                    if entry.is_symlink():
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        if entry.name not in _EVIDENCE_SKIP_DIRS and depth + 1 <= _EVIDENCE_MAX_DEPTH:
-                            stack.append((Path(entry.path), depth + 1))
-                        continue
-                    stat = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.st_size > 0 and stat.st_mtime >= since:
-                    hits.append(_relative(Path(entry.path), workspace))
-                    if len(hits) >= _EVIDENCE_LIMIT:
-                        return hits
-    return hits
-
-
-def _workspace_evidence(
-    workspace_path: Optional[str], kind: Optional[str], since: Optional[float],
-) -> list[str]:
-    """Relative paths of work this run left in its workspace; ``[]`` on any doubt.
-
-    Kind-aware: a git worktree is probed through ``git status`` / ``git log -1`` (an mtime walk
-    measured 142 ms and 5 000 capped entries without a hit on a real worktree), a scratch
-    workspace through a bounded walk. Every failure path returns ``[]``, so a doubtful probe
-    books the protocol violation rather than a false ``work_present``.
-    """
-    if not workspace_path or since is None:
-        return []
-    try:
-        workspace = Path(workspace_path)
-        if not workspace.is_dir():
-            return []
-        since_epoch = float(since)
-        if kind == "worktree":
-            return _worktree_evidence(workspace, since_epoch)
-        return _scratch_evidence(workspace, since_epoch)
-    except (OSError, ValueError):
-        return []
-
-
-def _work_present_error(evidence: list[str]) -> str:
-    """The retry worker's instruction for a run that landed work but filed no handoff."""
-    return (
-        "worker exited cleanly (rc=0) after landing work but without a terminal kanban "
-        "call — recorded as work_present, not a crash. Evidence in the task workspace: "
-        f"{', '.join(evidence)}. Verify these files before redoing the work, then file "
-        "the handoff."
-    )
 
 
 @dataclass
@@ -2712,6 +2581,52 @@ def _block_card_shape_spawn_failure(
     _kb.block_task(conn, task.id, reason=error, kind="needs_input")
 
 
+def _resolve_claimed_workspace(
+    conn: sqlite3.Connection,
+    claimed: Task,
+    result: DispatchResult,
+    *,
+    lane: str,
+    board: Optional[str],
+    failure_limit: int,
+) -> Optional[tuple[Path, Optional[str]]]:
+    """Resolve the claimed row's workspace, or park the card and return ``None``.
+
+    A ``worktree`` card with no path anchors on the board's ``default_workdir``; the
+    fallback event names WHICH board and path resolved it, so an implicit default is
+    auditable rather than invisible. A shape the resolver cannot honour is the CARD's
+    declaration, not the host's health: it parks ``needs_input`` with the resolver's own
+    remedy and spends no retry budget (see ``_block_card_shape_spawn_failure``). Every
+    other failure propagates to the caller, which books it as a spawn failure.
+    """
+    fallback: Optional[dict] = None
+    try:
+        branch_name = None
+        if claimed.workspace_kind == "worktree":
+            if not (claimed.workspace_path or "").strip():
+                fallback_board = board if board else _kb.get_current_board()
+                fallback = {
+                    "board": fallback_board,
+                    "default_workdir": (
+                        _kb.read_board_metadata(fallback_board).get("default_workdir") or ""
+                    ).strip(),
+                }
+            workspace, branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
+        else:
+            workspace = _kbw.resolve_workspace(claimed, board=board)
+    except _kbw.WorkspaceShapeError as exc:
+        _block_card_shape_spawn_failure(
+            conn, claimed, str(exc), lane=lane, failure_limit=failure_limit,
+        )
+        result.card_shape_blocked.append((claimed.id, str(exc)))
+        return None
+    if fallback is not None:
+        fallback["workspace"] = str(workspace)
+        with _kb.write_txn(conn):
+            _kb._append_event(conn, claimed.id, "workspace_default_workdir_fallback", fallback)
+    return workspace, branch_name
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2790,29 +2705,9 @@ def _dispatch_lane_task(
     if claimed is None:
         return False
     try:
-        resolved_branch_name = None
-        worktree_fallback: Optional[dict] = None
-        if claimed.workspace_kind == "worktree":
-            if not (claimed.workspace_path or "").strip():
-                # No path: the board's ``default_workdir`` is the anchor the
-                # resolver uses. Record WHICH board and path resolved the card
-                # so a fallback is auditable instead of an invisible default.
-                fallback_board = board if board else _kb.get_current_board()
-                worktree_fallback = {
-                    "board": fallback_board,
-                    "default_workdir": (
-                        _kb.read_board_metadata(fallback_board).get("default_workdir") or ""
-                    ).strip(),
-                }
-            workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
-        else:
-            workspace = _kbw.resolve_workspace(claimed, board=board)
-    except _kbw.WorkspaceShapeError as exc:
-        _block_card_shape_spawn_failure(
-            conn, claimed, str(exc), lane=lane, failure_limit=failure_limit,
+        resolved = _resolve_claimed_workspace(
+            conn, claimed, result, lane=lane, board=board, failure_limit=failure_limit,
         )
-        result.card_shape_blocked.append((claimed.id, str(exc)))
-        return False
     except Exception as exc:
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
@@ -2820,10 +2715,9 @@ def _dispatch_lane_task(
         ):
             result.auto_blocked.append(claimed.id)
         return False
-    if worktree_fallback is not None:
-        worktree_fallback["workspace"] = str(workspace)
-        with _kb.write_txn(conn):
-            _kb._append_event(conn, claimed.id, "workspace_default_workdir_fallback", worktree_fallback)
+    if resolved is None:
+        return False
+    workspace, resolved_branch_name = resolved
     # Deploy-tree precondition: a card that can write to the install tree systemd
     # runs must not spawn while that tree is off-lane or dirty — the worker would
     # serve unreviewed WIP to every newly spawned process (incident 2026-11-10).
@@ -3647,3 +3541,6 @@ from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_deploy_tree as _kbdt
 from hermes_cli import kanban_db_workspace as _kbw
+# The artifact probe lives with the workspace topic; the classifier below reads these
+# through this module's own binding (tests monkeypatch ``kanban_db_dispatch`` here).
+from hermes_cli.kanban_db_workspace import _work_present_error, _workspace_evidence
