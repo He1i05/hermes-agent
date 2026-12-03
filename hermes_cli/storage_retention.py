@@ -27,7 +27,10 @@ Hard exclusions, enforced in both the selection and the executor:
 * never a symlink, and never a path whose real location escapes the profile
   directory (``lstat`` only — ``os.walk(followlinks=False)`` when measuring);
 * never a cache entry named after a kanban card that is not ``done`` or
-  ``archived`` — a blocked/todo/running card may still need its scratch.
+  ``archived`` — a blocked/todo/running card may still need its scratch. The
+  card id (``t_`` + 8 hex) is matched as a delimited token anywhere in the
+  name, so ``t_<id>``, ``t_<id>-suffix``, ``t_<id>_suffix`` and prefixed names
+  such as ``hermes-verify-t_<id>-x.py`` all protect the entry.
 * ``~/.hermes/kanban/**`` and ``~/.hermes/profiles/*/{state.db,...}`` are never
   scanned in the first place: only ``cache/`` and ``checkpoints/`` are roots.
 
@@ -58,7 +61,11 @@ CACHE_EXPANDED_DIRS = frozenset({"scratch"})
 _DB_BASES = (".db", ".sqlite", ".sqlite3")
 _DB_SIDECARS = ("-wal", "-shm", "-journal")
 _DB_NAME_PREFIXES = ("state.db", "kanban.db")
-_CARD_RE = re.compile(r"^t_([0-9a-f]{8})(?:$|[-.])")
+# A card id is ``t_`` + 8 hex (``kanban_db.new_task_id``: ``token_hex(4)``). It
+# counts only as a whole token, so ``attempt_<id>`` never matches, but any
+# non-alphanumeric delimiter (start/end, ``-``, ``_``, ``.``) and any prefix
+# (``hermes-verify-``) does.
+_CARD_RE = re.compile(r"(?<![0-9A-Za-z])t_([0-9a-f]{8})(?![0-9A-Za-z])")
 TERMINAL_CARD_STATUSES = frozenset({"done", "archived"})
 _GIT_TIMEOUT = 120
 _GC_TIMEOUT = 900
@@ -176,8 +183,13 @@ def tree_contains_database(path: Path) -> bool:
 
 
 def card_id_from_name(name: str) -> str | None:
-    """Kanban card id a scratch entry belongs to (``t_<hex>``, optionally suffixed)."""
-    match = _CARD_RE.match(name)
+    """Kanban card id this scratch entry belongs to, or None.
+
+    The id (``t_`` + 8 hex) is matched as a delimited token anywhere in the
+    name: ``t_<id>``, ``t_<id>-suffix``, ``t_<id>_suffix`` and prefixed names
+    such as ``hermes-verify-t_<id>-x.py`` all resolve to ``t_<id>``.
+    """
+    match = _CARD_RE.search(name)
     return f"t_{match.group(1)}" if match else None
 
 

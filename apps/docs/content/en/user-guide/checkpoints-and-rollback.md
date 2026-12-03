@@ -355,8 +355,9 @@ The pass only scans `profiles/<name>/cache/` and `profiles/<name>/checkpoints/`.
 It never follows a symlink out of a profile, and it never removes SQLite
 databases or their sidecars (`state.db*`, `kanban.db*`, `*.db`, `*.sqlite*`) —
 a directory tree holding one of those is excluded whole. `cache/scratch`
-entries named after a kanban card
-(`t_<id>-…`) are kept while that card is not `done`/`archived`, so a blocked or
+entries named after a kanban card — the `t_<id>` token anywhere in the name,
+so `t_<id>-…`, `t_<id>_…` and prefixed names like `hermes-verify-t_<id>-…` all
+count — are kept while that card is not `done`/`archived`, so a blocked or
 queued card keeps its probe files. Re-running is idempotent: a second pass plans
 nothing new.
 
