@@ -105,27 +105,33 @@ def release_lsp_clients(wt_path: str) -> None:
         logger.debug("LSP release for worktree %s failed: %s", wt_path, e)
 
 
-def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str) -> None:
+def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str,
+                                *, delete_branch: bool = True, remove_dir: bool = True) -> None:
     """Sweep the leftovers of a failed/timed-out ``git worktree add`` (fail-soft).
 
     ``worktree add`` is not transactional: killed mid-checkout it leaves the partial dir, a
     LOCKED admin entry naming the *live* pid (immune to the pruner's dead-pid unlock) and
-    sometimes the branch, so any retry of the same name fails.
+    sometimes the branch, so any retry of the same name fails. *delete_branch* must be False
+    whenever the branch may predate the failed add: a pre-existing branch can carry work.
+    *remove_dir* must be False whenever ``wt_path`` may predate the add (a caller-named path that
+    already held files): git wrote nothing there, so unlocking and deleting it destroys data.
     """
     try:
-        # Unlock first: `worktree remove --force` refuses a locked tree.
-        _git_quiet(["worktree", "unlock", str(wt_path)], repo_root, timeout=15)
-        _git_quiet(["worktree", "remove", "--force", str(wt_path)], repo_root, timeout=15)
-        if wt_path.exists():
-            shutil.rmtree(wt_path, ignore_errors=True)
+        if remove_dir:
+            # Unlock first: `worktree remove --force` refuses a locked tree.
+            _git_quiet(["worktree", "unlock", str(wt_path)], repo_root, timeout=15)
+            _git_quiet(["worktree", "remove", "--force", str(wt_path)], repo_root, timeout=15)
+            if wt_path.exists():
+                shutil.rmtree(wt_path, ignore_errors=True)
         # `remove` needs the dir; `prune` drops the admin entry when it is already gone.
         _git_quiet(["worktree", "prune"], repo_root, timeout=15,
                    stdin=subprocess.DEVNULL, env=noninteractive_git_env())
-        # A ref update runs the repository's reference-transaction hooks (core.hooksPath, hook.*).
-        git, env = workspace_git(repo_root) or (None, None)
-        if env is not None:
-            _git_quiet(["branch", "-D", branch_name], repo_root, timeout=15, stdin=subprocess.DEVNULL, env=env,
-                       executable=git)
+        if delete_branch:
+            # A ref update runs the repository's reference-transaction hooks (core.hooksPath, hook.*).
+            git, env = workspace_git(repo_root) or (None, None)
+            if env is not None:
+                _git_quiet(["branch", "-D", branch_name], repo_root, timeout=15, stdin=subprocess.DEVNULL, env=env,
+                           executable=git)
     except Exception as e:
         logger.debug("cleanup after failed worktree add: %s", e)
 

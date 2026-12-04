@@ -18,7 +18,7 @@ from typing import Optional
 from typing import TYPE_CHECKING
 import contextlib
 
-from hermes_cli.worktree_ops import release_lsp_clients
+from hermes_cli.worktree_ops import _cleanup_failed_worktree_add, release_lsp_clients
 from utils.git import run_git
 
 if TYPE_CHECKING:
@@ -641,12 +641,26 @@ def _git_toplevel(path: Path) -> Optional[Path]:
         return Path(out).expanduser()
 
 
-def _git_branch_exists(repo_root: Path, branch_name: str) -> bool:
+def _git_branch_exists(repo_root: Path, branch_name: str) -> Optional[bool]:
+    """Whether ``refs/heads/<branch>`` exists: True, False, or ``None`` when unknowable.
+
+    ``None`` matters for cleanup. A ``rev-parse`` that could not run answers nothing about the
+    branch (the filter-discovery sentinel, a locked or broken repo), and the sweep deletes a
+    branch only when this call is known to have created it — an inconclusive probe must never be
+    read as "absent" and turn a pre-existing branch that carries work into a deletion.
+    """
     try:
-        result = _git(repo_root, "show-ref", "--verify", f"refs/heads/{branch_name}", timeout=30)
+        result = _git(
+            repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}", timeout=30
+        )
     except Exception:
+        return None
+    if result.returncode == 0:
+        return True
+    # ``rev-parse --verify --quiet`` exits 1 and prints nothing for a genuinely absent ref.
+    if result.returncode == 1 and not (result.stderr or "").strip():
         return False
-    return result.returncode == 0
+    return None
 
 
 def _git_abs_path(path: Path, flag: str) -> Optional[Path]:
@@ -694,20 +708,104 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
+# ``git worktree add`` materializes a full checkout. hermes-agent tracks ~28.4k files: one add
+# measured 46s on an idle Pi 4 and exceeds 60s under normal multi-agent load, where the old
+# hardcoded 60s killed the checkout mid-write (``spawn_failed``) and left a poisoned tree.
+_WORKTREE_ADD_TIMEOUT = 240
+
+
+def _worktree_add_locked_initializing(target: Path) -> bool:
+    """True when *target*'s admin entry is still locked by an unfinished ``worktree add``.
+
+    ``git worktree add`` locks ``.git/worktrees/<name>/locked`` with ``initializing`` for the
+    whole checkout and only drops the lock on a clean exit. A killed or timed-out add leaves it
+    behind next to a partial working tree and a half-written index, so such a tree must never be
+    reported as ready.
+    """
+    admin = _git_abs_path(target, "--git-dir")
+    if admin is None:
+        return False
+    try:
+        reason = (admin / "locked").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    first = reason.strip().splitlines()[:1]
+    return bool(first) and first[0].strip() == "initializing"
+
+
+def _removable_worktree_leftover(repo_root: Path, target: Path) -> bool:
+    """True when *target* may be deleted as the leftover of THIS repo's failed ``worktree add``.
+
+    A caller-named ``workspace_path`` can already hold real files, in which case ``worktree add``
+    fails without having written anything; clean-up must not delete what it did not create. Only
+    a path that is absent, empty, or a checkout of *repo_root*'s own common dir qualifies.
+    """
+    if not target.exists():
+        return True
+    repo_common = _git_common_dir(repo_root)
+    target_common = _git_common_dir(target)
+    if (
+        repo_common is not None
+        and target_common is not None
+        and _path_key(target_common) == _path_key(repo_common)
+    ):
+        return True
+    try:
+        return next(target.iterdir(), None) is None
+    except OSError:
+        return False
+
+
+def _sweep_partial_worktree_add(
+    repo_root: Path, target: Path, branch_name: str, *, delete_branch: bool
+) -> None:
+    """Fail-soft removal of the leftovers of a failed ``git worktree add`` (mirrors ``hermes -w``).
+
+    *delete_branch* is False whenever the branch could predate this call: cleanup must never
+    delete a pre-existing branch that may carry work. *target* itself is only removed when it is
+    this repo's own half-written checkout (see :func:`_removable_worktree_leftover`).
+    """
+    _cleanup_failed_worktree_add(
+        str(repo_root),
+        target,
+        branch_name,
+        delete_branch=delete_branch,
+        remove_dir=_removable_worktree_leftover(repo_root, target),
+    )
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
     repo_common = _git_common_dir(repo_root)
     if target.exists() and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common):
-        return
+        if not _worktree_add_locked_initializing(target):
+            return
+        # A prior add was killed mid-checkout: the admin entry still reads ``initializing`` over
+        # a partial tree whose half-written index reports every tracked file deleted. Sweep and
+        # rebuild instead of handing that to a worker. The branch survives, so any work it
+        # already carried (a pre-existing branch) is kept and simply checked out again below.
+        _sweep_partial_worktree_add(repo_root, target, branch_name, delete_branch=False)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if _git_branch_exists(repo_root, branch_name):
+    existed = _git_branch_exists(repo_root, branch_name)
+    # Only a definite False proves THIS call creates the branch, and only then may the sweep
+    # delete it: a pre-existing branch can carry work. An inconclusive probe (``None``) still
+    # takes the ``-b`` path — it fails loudly instead of reusing a branch it cannot see.
+    created_branch = existed is False
+    if existed:
         args = ["worktree", "add", str(target), branch_name]
     else:
         args = ["worktree", "add", "-b", branch_name, str(target), "HEAD"]
-    result = _git(repo_root, *args, timeout=60)
+    try:
+        result = _git(repo_root, *args, timeout=_WORKTREE_ADD_TIMEOUT)
+    except Exception:
+        # Timed out / git unusable: the checkout is already half-written, so sweep it before the
+        # dispatcher records ``spawn_failed`` — otherwise the retry inherits the poisoned tree.
+        _sweep_partial_worktree_add(repo_root, target, branch_name, delete_branch=created_branch)
+        raise
     if result.returncode != 0:
         stderr = (result.stderr or result.stdout or "").strip()
+        _sweep_partial_worktree_add(repo_root, target, branch_name, delete_branch=created_branch)
         raise RuntimeError(
             f"git worktree add failed for {target} on branch {branch_name}: {stderr}"
         )
@@ -760,23 +858,36 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
     requested_resolved = requested.resolve(strict=False)
 
     if requested.exists() and _is_linked_worktree_checkout(requested):
-        actual_branch = _git_current_branch(requested)
-        if actual_branch == branch_name:
-            return requested_resolved, actual_branch
-        # The requested path is an existing checkout of a DIFFERENT task's
-        # branch (decompose children inherit the root's workspace_path
-        # verbatim, so siblings all point here). Reusing it would run this task
-        # on the other task's branch — silent cross-task provenance corruption,
-        # unsafe under concurrency — so fall back to our own worktree.
-        fallback_root = _repo_root_for_worktree_target(requested.parent)
-        if fallback_root is not None:
-            fallback = fallback_root / ".worktrees" / task.id
-            if _path_key(fallback.resolve(strict=False)) != _path_key(requested_resolved):
-                _ensure_git_worktree(fallback_root, fallback, branch_name)
-                return fallback.resolve(strict=False), branch_name
-        # No repo to anchor a fallback on (or the occupied path IS this task's
-        # own canonical worktree): keep the legacy reuse rather than fail dispatch.
-        return requested_resolved, actual_branch or branch_name
+        if _worktree_add_locked_initializing(requested):
+            # Same poisoned leftovers at a caller-named path: an interrupted ``worktree add``
+            # locked the admin entry ``initializing``. Sweep it (keeping the branch, which may
+            # predate the add) and fall through to rebuild the checkout at this path.
+            anchor = _repo_root_for_worktree_target(requested.parent)
+            if anchor is None:
+                raise RuntimeError(
+                    f"task {task.id} worktree path {task.workspace_path!r} was left "
+                    "half-initialized by an interrupted `git worktree add` and is not inside a "
+                    "git repo to rebuild from"
+                )
+            _sweep_partial_worktree_add(anchor, requested, branch_name, delete_branch=False)
+        else:
+            actual_branch = _git_current_branch(requested)
+            if actual_branch == branch_name:
+                return requested_resolved, actual_branch
+            # The requested path is an existing checkout of a DIFFERENT task's
+            # branch (decompose children inherit the root's workspace_path
+            # verbatim, so siblings all point here). Reusing it would run this task
+            # on the other task's branch — silent cross-task provenance corruption,
+            # unsafe under concurrency — so fall back to our own worktree.
+            fallback_root = _repo_root_for_worktree_target(requested.parent)
+            if fallback_root is not None:
+                fallback = fallback_root / ".worktrees" / task.id
+                if _path_key(fallback.resolve(strict=False)) != _path_key(requested_resolved):
+                    _ensure_git_worktree(fallback_root, fallback, branch_name)
+                    return fallback.resolve(strict=False), branch_name
+            # No repo to anchor a fallback on (or the occupied path IS this task's
+            # own canonical worktree): keep the legacy reuse rather than fail dispatch.
+            return requested_resolved, actual_branch or branch_name
 
     repo_root = _git_toplevel(requested)
     if repo_root is not None and _path_key(requested_resolved) == _path_key(repo_root):
