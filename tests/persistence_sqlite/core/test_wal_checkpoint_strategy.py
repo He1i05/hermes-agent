@@ -1,13 +1,19 @@
-"""Tests for the store holder's WAL checkpoint strategy (issue #45383).
+"""Tests for the store holder's WAL checkpoint strategy (issue #45383, StoreContention 2026-12).
 
 Verifies that ALL checkpoints on the shared state.db use PASSIVE mode:
 periodic, close(), and pre-VACUUM. TRUNCATE fires a full WAL reset, and
 transient per-cron-run connections closing many times an hour would race
 the live gateway writer and corrupt B-tree pages (#45383).
+
+Also pins the periodic checkpoint OFF the writer path: it runs on a dedicated
+connection and never holds the writer mutex, so a slow checkpoint cannot make a
+concurrent writer (the delegation-ledger sweep with its 10 s patience) time out.
 """
 
 import logging
 import sqlite3
+import threading
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -33,6 +39,35 @@ class TrackingConnection:
         return getattr(self._conn, name)
 
 
+class BlockingCheckpointConnection(TrackingConnection):
+    """Stands in for the dedicated checkpoint connection and parks inside the checkpoint."""
+
+    def __init__(self, conn, entered, release):
+        super().__init__(conn)
+        self._entered = entered
+        self._release = release
+
+    def execute(self, sql, *args, **kwargs):
+        if "wal_checkpoint" in sql.lower():
+            self._entered.set()
+            if not self._release.wait(20):
+                raise AssertionError("checkpoint was never released")
+        return super().execute(sql, *args, **kwargs)
+
+
+class WriterConnProbe(TrackingConnection):
+    """Writer-connection proxy: records checkpoints and signals when it is closed."""
+
+    def __init__(self, conn, closed=None):
+        super().__init__(conn)
+        self._closed = closed
+
+    def close(self):
+        if self._closed is not None:
+            self._closed.set()
+        return self._conn.close()
+
+
 @pytest.fixture()
 def db(tmp_path):
     """Create a store holder with a temp database file."""
@@ -46,47 +81,42 @@ def db(tmp_path):
 
 
 class TestTryWalCheckpointPassive:
-    """_try_wal_checkpoint() should use PASSIVE mode for periodic use."""
+    """_try_wal_checkpoint() should use PASSIVE mode on a dedicated connection."""
 
-    def test_checkpoint_uses_passive_mode(self, db):
+    def test_checkpoint_uses_passive_mode(self, db, monkeypatch):
         """PASSIVE checkpoint does not require exclusive lock: safe for large DBs."""
-        # Capture the real connection's execute before mocking
-        real_conn = db._conn
-        execute_calls = []
-
-        def tracking_execute(sql, *args, **kwargs):
-            execute_calls.append(sql)
-            return real_conn.execute(sql, *args, **kwargs)
-
-        # sqlite3.Connection.execute is read-only (C extension): replace _conn
-        mock_conn = MagicMock()
-        mock_conn.execute.side_effect = tracking_execute
-        mock_conn.fetchone.return_value = None
-        db._conn = mock_conn
+        writer = WriterConnProbe(db._conn)
+        db._conn = writer
+        checkpoint_conn = TrackingConnection(sqlite3.connect(db.db_path))
+        monkeypatch.setattr(db, "_open_checkpoint_conn", lambda: checkpoint_conn)
 
         db._try_wal_checkpoint()
 
-        passive_calls = [c for c in execute_calls if "wal_checkpoint(PASSIVE)" in c]
-        truncate_calls = [c for c in execute_calls if "wal_checkpoint(TRUNCATE)" in c]
+        passive_calls = [c for c in checkpoint_conn.execute_calls if "wal_checkpoint(PASSIVE)" in c]
+        truncate_calls = [c for c in checkpoint_conn.execute_calls if "wal_checkpoint(TRUNCATE)" in c]
         assert len(passive_calls) == 1, (
             f"Expected 1 PASSIVE checkpoint call, got {len(passive_calls)}"
         )
         assert len(truncate_calls) == 0, (
             "Periodic checkpoint should NOT use TRUNCATE"
         )
+        assert writer.execute_calls == [], (
+            "the periodic checkpoint must not run on the writer connection"
+        )
 
     def test_failed_checkpoint_never_raises_and_is_not_silent(self, db, caplog):
         """The periodic checkpoint runs from the write path: a failing PASSIVE
         checkpoint must not raise into the caller, and must leave a WARNING."""
-        real_conn = db._conn
-        mock_conn = MagicMock()
-        mock_conn.execute.side_effect = sqlite3.OperationalError("disk I/O error")
-        db._conn = mock_conn
-        try:
-            with caplog.at_level(logging.WARNING, logger="hermes_state"):
-                db._try_wal_checkpoint()
-        finally:
-            db._conn = real_conn
+        class FailingCheckpointConn:
+            def execute(self, sql, *args, **kwargs):
+                raise sqlite3.OperationalError("disk I/O error")
+
+            def close(self):
+                pass
+
+        db._open_checkpoint_conn = FailingCheckpointConn
+        with caplog.at_level(logging.WARNING, logger="hermes_state"):
+            db._try_wal_checkpoint()
         assert any(r.levelno >= logging.WARNING for r in caplog.records)
 
 
@@ -205,25 +235,121 @@ class TestCheckpointFrequency:
     """Checkpoint triggers every N writes."""
 
     def test_checkpoint_triggers_at_interval(self, db):
-        """_try_wal_checkpoint is called every _CHECKPOINT_EVERY_N_WRITES writes."""
+        """The periodic checkpoint hook is consulted every _CHECKPOINT_EVERY_N_WRITES writes."""
         call_count = [0]
-        original = db._try_wal_checkpoint
+        original = db._maybe_wal_checkpoint
 
         def counting_checkpoint():
             call_count[0] += 1
             original()
 
-        db._try_wal_checkpoint = counting_checkpoint
+        db._maybe_wal_checkpoint = counting_checkpoint
 
         # Write exactly _CHECKPOINT_EVERY_N_WRITES sessions to trigger one checkpoint
         n = db._CHECKPOINT_EVERY_N_WRITES
-        import time as _time
         for i in range(n):
             db._execute_write(lambda conn, _i=i: conn.execute(
                 "INSERT INTO sessions (id, source, started_at) VALUES (?, ?, ?)",
-                (f"sess_{_i}", "test", _time.time()),
+                (f"sess_{_i}", "test", time.time()),
             ))
 
         assert call_count[0] == 1, (
             f"Expected 1 checkpoint after {n} writes, got {call_count[0]}"
         )
+
+
+class TestPeriodicCheckpointLeavesTheWriterPath:
+    """The periodic checkpoint must never make a writer queue behind it.
+
+    Regression for the 2026-12-01..04 StoreContention burst: the checkpoint ran
+    on the writer connection under the writer mutex, so one long checkpoint made
+    every queued writer (first of all the delegation-ledger sweep, patience 10 s)
+    time out.
+    """
+
+    def test_slow_checkpoint_does_not_hold_the_writer_mutex(self, db, monkeypatch):
+        entered, release = threading.Event(), threading.Event()
+        # Both the writer connection and the dedicated checkpoint connection park inside the
+        # checkpoint: on the pre-fix code the checkpoint runs on self._conn under self._lock
+        # (so this test goes red there), on the fixed code it runs on _open_checkpoint_conn.
+        writer = BlockingCheckpointConnection(db._conn, entered, release)
+        db._conn = writer
+        checkpoint_conn = sqlite3.connect(db.db_path, check_same_thread=False)
+        checkpoint_wrapper = BlockingCheckpointConnection(checkpoint_conn, entered, release)
+        monkeypatch.setattr(
+            db, "_open_checkpoint_conn", lambda: checkpoint_wrapper, raising=False,
+        )
+
+        checkpoint = threading.Thread(target=db._try_wal_checkpoint, daemon=True)
+        checkpoint.start()
+        try:
+            assert entered.wait(10), "the checkpoint never started"
+
+            # While the checkpoint is parked, the writer mutex must be free.
+            acquired = db._lock.acquire(timeout=2.0)
+            try:
+                assert acquired, "the periodic checkpoint held the writer mutex"
+            finally:
+                if acquired:
+                    db._lock.release()
+
+            # ...and a real write must land while the checkpoint is still running.
+            errors, written = [], []
+
+            def write_one():
+                try:
+                    written.append(db._execute_write(
+                        lambda conn: conn.execute(
+                            "INSERT INTO sessions (id, source, started_at) VALUES (?, ?, ?)",
+                            ("during-checkpoint", "test", time.time()),
+                        )
+                    ))
+                except BaseException as exc:  # surfaced by the assertion below
+                    errors.append(exc)
+
+            writer_thread = threading.Thread(target=write_one, daemon=True)
+            writer_thread.start()
+            writer_thread.join(10)
+            assert not writer_thread.is_alive(), "a writer had to wait for the checkpoint"
+            assert not errors, f"a writer failed while the checkpoint ran: {errors!r}"
+            assert len(written) == 1
+        finally:
+            release.set()
+            checkpoint.join(10)
+            db._conn = writer._conn
+            checkpoint_conn.close()
+
+        assert not [c for c in writer.execute_calls if "wal_checkpoint" in c.lower()], (
+            "the periodic checkpoint must not run on the writer connection"
+        )
+
+    def test_close_waits_for_an_in_flight_checkpoint(self, db, monkeypatch):
+        """close() must not unlink the WAL under a checkpoint (#102827)."""
+        entered, release = threading.Event(), threading.Event()
+        writer_closed = threading.Event()
+        db._conn = WriterConnProbe(db._conn, closed=writer_closed)
+        checkpoint_conn = sqlite3.connect(db.db_path, check_same_thread=False)
+        monkeypatch.setattr(
+            db, "_open_checkpoint_conn",
+            lambda: BlockingCheckpointConnection(checkpoint_conn, entered, release),
+            raising=False,
+        )
+
+        checkpoint = threading.Thread(target=db._try_wal_checkpoint, daemon=True)
+        checkpoint.start()
+        try:
+            assert entered.wait(10), "the checkpoint never started"
+            closer = threading.Thread(target=db.close, daemon=True)
+            closer.start()
+            try:
+                assert not writer_closed.wait(2.0), (
+                    "close() closed the writer connection under an in-flight checkpoint"
+                )
+            finally:
+                release.set()
+            closer.join(20)
+            assert not closer.is_alive(), "close() never finished after the checkpoint"
+            assert writer_closed.is_set()
+        finally:
+            release.set()
+            checkpoint.join(20)
