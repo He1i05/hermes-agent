@@ -311,17 +311,17 @@ class StoreHolder:
     _WRITE_RETRY_MIN_S, _WRITE_RETRY_MAX_S = 0.020, 0.150  # fast jitter for the first _SLOW_AFTER_S
     _WRITE_RETRY_SLOW_AFTER_S = 2.0
     _WRITE_RETRY_SLOW_MIN_S, _WRITE_RETRY_SLOW_MAX_S = 0.250, 1.000
-    # PASSIVE WAL checkpoint every N successful writes, but only when the WAL is worth
-    # reclaiming and the last checkpoint is older than the cooldown (see _maybe_wal_checkpoint).
+    # PASSIVE WAL checkpoint every N successful writes, rate-limited by a cooldown and floored
+    # on WAL size (see _maybe_wal_checkpoint).
     # The checkpoint runs on a DEDICATED connection outside the writer mutex: inline on the
     # writer connection it made every queued writer wait out a checkpoint of a 1.0-1.6 GB store
     # (measured p50 15 s, max 202 s), and the delegation-ledger sweep's 10 s patience
     # (LEDGER_PATIENCE_S) was the first waiter refused (StoreContention, 2026-12-01..04).
     _CHECKPOINT_EVERY_N_WRITES = 50
-    # Checkpoint well below SQLite's 1000-page (~4 MiB) auto-checkpoint, which rides inside
-    # commit() — i.e. inside the writer mutex, where it cannot be moved.
+    # Never checkpoint a store whose WAL has not reached this. A WAL keeps its high-water file
+    # size after a checkpoint, so past this floor the cooldown below is the real rate limit.
     _CHECKPOINT_MIN_WAL_BYTES = 1 << 20
-    # Bound how often a hot store pays for a checkpoint at all.
+    # Bound how often a busy store checkpoints at all.
     _CHECKPOINT_COOLDOWN_S = 5.0
     # Bounded FTS ``'merge'`` (ms of lock each) instead of ``'optimize'`` (9-18s per index on a 10GB
     # DB, longer than a writer's patience); up to _COMMANDS_PER_PASS per index, stopping on no-progress.
@@ -1488,13 +1488,15 @@ class StoreHolder:
         return None
 
     def _maybe_wal_checkpoint(self) -> None:
-        """Run the periodic checkpoint only when the WAL is worth reclaiming, never hot-path.
+        """Run the periodic checkpoint when due, never on the hot path.
 
-        Called after every ``_CHECKPOINT_EVERY_N_WRITES`` commits. The WAL-size floor keeps a
-        small store from paying for a checkpoint at all and, more importantly, keeps the WAL
-        below SQLite's own 1000-page auto-checkpoint — which fires inside ``commit()``, i.e.
-        inside the writer mutex, where it cannot be moved. The cooldown bounds how often a hot
-        store checkpoints. Never raises; a skipped checkpoint is retried at the next interval.
+        Called after every ``_CHECKPOINT_EVERY_N_WRITES`` commits. The cooldown is what bounds
+        a busy store: a WAL keeps its high-water file size after a checkpoint, so once a store
+        has passed the size floor this checkpoints roughly every ``_CHECKPOINT_COOLDOWN_S`` of
+        writes. Small increments are the point — they keep the WAL clear of SQLite's own
+        1000-page auto-checkpoint, which fires inside ``commit()``, i.e. inside the writer
+        mutex, where it cannot be moved; the floor only spares stores whose WAL never got that
+        big. Never raises; a skipped checkpoint is retried at the next interval.
         """
         if self.read_only or not self._wal_active:
             return
