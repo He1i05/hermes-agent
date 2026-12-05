@@ -466,12 +466,17 @@ def nearest_fan_in_root(conn, task_id: str, *, max_depth: int = 8) -> Optional[s
     return nearest_fan_in_root_from(task_id, children=children)
 
 
-def nearest_fan_in_root_from(task_id: str, *, children: dict[str, list]) -> Optional[str]:
-    """In-memory twin of :func:`nearest_fan_in_root` over a preloaded ``children`` map.
+def build_dependents_index(children: dict[str, list]) -> dict[str, list[str]]:
+    """Invert a fan-in ``children`` map into ``{child_id: [root_id, ...]}``.
 
-    ``children[root]`` = the root's fan-out children (``task_links.child_id = root``).
-    The upward walk therefore inverts that map (a card's dependents are the roots
-    that list it as a child). One implementation of the rule, two loaders.
+    ``children[root]`` lists the roots' fan-out children (``task_links.child_id =
+    root``); the upward walk of :func:`nearest_fan_in_root_from` needs the inverse,
+    a card's *dependents*. Building that per call made a whole-board explain
+    ``O(tasks x edges)``; one build plus a threaded-through index is
+    ``O(tasks + edges)``.
+
+    Edge order matches the ``children`` map's iteration order, so the index is
+    byte-for-byte what the per-call build produced (the walk still sorts).
     """
     dependents: dict[str, list[str]] = {}
     for root_id, kids in (children or {}).items():
@@ -479,6 +484,27 @@ def nearest_fan_in_root_from(task_id: str, *, children: dict[str, list]) -> Opti
             cid = kid.get("id") if isinstance(kid, dict) else kid
             if cid:
                 dependents.setdefault(cid, []).append(root_id)
+    return dependents
+
+
+def nearest_fan_in_root_from(
+    task_id: str,
+    *,
+    children: dict[str, list],
+    dependents: Optional[dict[str, list[str]]] = None,
+) -> Optional[str]:
+    """In-memory twin of :func:`nearest_fan_in_root` over a preloaded ``children`` map.
+
+    ``children[root]`` = the root's fan-out children (``task_links.child_id = root``).
+    The upward walk therefore inverts that map (a card's dependents are the roots
+    that list it as a child). One implementation of the rule, two loaders.
+
+    ``dependents`` is that inversion, prebuilt. Bulk callers (``board_explain``)
+    pass one index for the whole read; leaving it out preserves the historical
+    signature and builds it on demand.
+    """
+    if dependents is None:
+        dependents = build_dependents_index(children)
     if children.get(task_id):
         return task_id
     seen = {task_id}
