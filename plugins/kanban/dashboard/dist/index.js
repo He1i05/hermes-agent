@@ -313,6 +313,80 @@
     return `${url}${sep}board=${encodeURIComponent(board)}`;
   }
 
+  // ---------------------------------------------------------------------------
+  // WS reload gate
+  // ---------------------------------------------------------------------------
+  // The event tail pushes a row every ~0.3 s whenever any worker writes, and each
+  // push used to arm a 250 ms timer that called loadBoard() unconditionally. On a
+  // 1,600-card board a full read takes seconds, so a busy board stacked full reads
+  // back to back and the tab never settled. This gate allows at most ONE fetch in
+  // flight plus ONE queued refetch, and never starts a new one sooner than
+  // ``minIntervalMs`` after the last, so a burst of events collapses into a single
+  // read. A user-initiated change (filters, board switch) goes through
+  // ``invalidate()`` and is never delayed — the newest fetch wins upstream via a
+  // sequence guard.
+  // BEGIN reload-gate — extracted verbatim by tests/plugins/test_kanban_reload_gate.py
+  function createReloadGate(opts) {
+    const fetchBoard = opts.fetchBoard;
+    const debounceMs = opts.debounceMs == null ? 250 : opts.debounceMs;
+    const minIntervalMs = opts.minIntervalMs == null ? 1500 : opts.minIntervalMs;
+    const clock = opts.now || function () { return Date.now(); };
+    const setTimer = opts.setTimer || function (fn, ms) { return setTimeout(fn, ms); };
+    const clearTimer = opts.clearTimer || function (id) { clearTimeout(id); };
+    let inflight = 0;
+    let queued = false;
+    let timer = null;
+    let lastStart = 0;
+
+    function arm(extraDelay) {
+      if (timer !== null) return;
+      const sinceLast = lastStart === 0 ? Infinity : clock() - lastStart;
+      const wait = Math.max(debounceMs + (extraDelay || 0), minIntervalMs - sinceLast);
+      timer = setTimer(function () {
+        timer = null;
+        if (inflight > 0) { queued = true; return; }
+        start();
+      }, wait);
+    }
+
+    function start() {
+      inflight += 1;
+      lastStart = clock();
+      let result;
+      try { result = Promise.resolve(fetchBoard()); } catch (err) { result = Promise.reject(err); }
+      return result.catch(function () { /* the fetch path owns its error state */ })
+        .then(function () {
+          inflight -= 1;
+          if (inflight > 0 || !queued) return;
+          queued = false;
+          arm(0);
+        });
+    }
+
+    return {
+      // An event arrived on the socket: coalesce into the armed/queued refetch.
+      request: function () {
+        if (timer !== null) return;
+        if (inflight > 0) { queued = true; return; }
+        arm(0);
+      },
+      // Filters or the board changed: fetch now; a running fetch is superseded.
+      invalidate: function () {
+        if (timer !== null) { clearTimer(timer); timer = null; }
+        queued = false;
+        return start();
+      },
+      cancel: function () {
+        if (timer !== null) { clearTimer(timer); timer = null; }
+        queued = false;
+      },
+      state: function () {
+        return { inflight: inflight, queued: queued, armed: timer !== null };
+      },
+    };
+  }
+  // END reload-gate
+
   // The SDK's Select component fires ``onValueChange(value)`` directly
   // (it's a shadcn-style popup, not a native <select>). Older plugin
   // code calls ``onChange({target: {value}})`` which silently never
@@ -664,7 +738,9 @@
     const [taskEventTick, setTaskEventTick] = useState({});
 
     const cursorRef = useRef(0);
-    const reloadTimerRef = useRef(null);
+    const reloadGateRef = useRef(null);
+    const fetchBoardRef = useRef(null);
+    const boardSeqRef = useRef(0);
     const wsRef = useRef(null);
     const wsBackoffRef = useRef(1000);
     const wsClosedRef = useRef(false);
@@ -685,22 +761,40 @@
     }, []);  // eslint-disable-line react-hooks/exhaustive-deps
 
     // --- fetch full board ---------------------------------------------------
-    const loadBoard = useCallback(() => {
+    const fetchBoard = useCallback(() => {
       const qs = new URLSearchParams();
       if (tenantFilter) qs.set("tenant", tenantFilter);
       if (includeArchived) qs.set("include_archived", "true");
       const url = qs.toString() ? `${API}/board?${qs}` : `${API}/board`;
+      // A filter/board switch while a slow read is still running must win: the
+      // sequence guard drops the older response instead of letting it overwrite
+      // the newer board.
+      const seq = ++boardSeqRef.current;
       return SDK.fetchJSON(withBoard(url, board))
         .then(function (data) {
+          if (seq !== boardSeqRef.current) return;
           setBoardData(data);
           cursorRef.current = data.latest_event_id || 0;
           setError(null);
         })
         .catch(function (err) {
+          if (seq !== boardSeqRef.current) return;
           setError(String(err && err.message ? err.message : err));
         })
-        .finally(function () { setLoading(false); });
+        .finally(function () {
+          if (seq === boardSeqRef.current) setLoading(false);
+        });
     }, [tenantFilter, includeArchived, board]);
+
+    useEffect(function () { fetchBoardRef.current = fetchBoard; }, [fetchBoard]);
+
+    // One gate for the whole page: WS events coalesce through request(), user
+    // changes go through invalidate() so they are never held back.
+    if (!reloadGateRef.current) {
+      reloadGateRef.current = createReloadGate({
+        fetchBoard: function () { return fetchBoardRef.current(); },
+      });
+    }
 
     // --- load list of boards for the switcher ------------------------------
     const loadBoardList = useCallback(function () {
@@ -726,23 +820,24 @@
 
     useEffect(function () { loadBoardList(); }, [loadBoardList]);
 
+    // WS events route through the gate: a 0.3 s event push can no longer stack
+    // full board reads (see createReloadGate).
     const scheduleReload = useCallback(function () {
-      if (reloadTimerRef.current) return;
-      reloadTimerRef.current = setTimeout(function () {
-        reloadTimerRef.current = null;
-        loadBoard();
-      }, 250);
-    }, [loadBoard]);
+      reloadGateRef.current.request();
+    }, []);
 
+    // Post-mutation refresh: a user action must not wait for the event gate's
+    // interval, and recording it keeps the next WS push from duplicating the read.
+    const reloadBoard = useCallback(function () {
+      reloadGateRef.current.invalidate();
+    }, []);
+
+    // Initial load, and an immediate (never delayed) read whenever the filters or
+    // the selected board change.
     useEffect(function () {
-      loadBoard();
-      return function () {
-        if (reloadTimerRef.current) {
-          clearTimeout(reloadTimerRef.current);
-          reloadTimerRef.current = null;
-        }
-      };
-    }, [loadBoard]);
+      reloadGateRef.current.invalidate();
+      return function () { reloadGateRef.current.cancel(); };
+    }, [fetchBoard]);
 
     // --- WebSocket ---------------------------------------------------------
     useEffect(function () {
@@ -881,11 +976,11 @@
           }
           setSelectedIds(new Set());
           setLastSelectedId(null);
-          loadBoard();
+          reloadBoard();
         }).catch(function (err) {
           setError(`Move failed: ${err.message || err}`);
           setFailedIds(new Set(selectedIds));
-          loadBoard();
+          reloadBoard();
         });
         return;
       }
@@ -912,9 +1007,9 @@
         body: JSON.stringify(finalPatch),
       }).catch(function (err) {
         setError(tx(t, "moveFailed", "Move failed: ") + parseApiErrorMessage(err));
-        loadBoard();
+        reloadBoard();
       });
-    }, [loadBoard, board, t, selectedIds]);
+    }, [reloadBoard, board, t, selectedIds]);
 
     // Pre-dispatch dialog step for both moveTask and moveSelected. Drives
     // the new in-app ConfirmDialog instead of window.confirm. The flow:
@@ -1015,11 +1110,11 @@
         if (res && res.warning) {
           setError(tx(t, "taskCreatedWarning", "Task created, but: ") + res.warning);
         }
-        loadBoard();
+        reloadBoard();
         loadBoardList();  // refresh counts in the switcher
         return res;
       });
-    }, [loadBoard, loadBoardList, board, t]);
+    }, [reloadBoard, loadBoardList, board, t]);
 
     const toggleSelected = useCallback(function (id, additive) {
       setSelectedIds(function (prev) {
@@ -1136,12 +1231,12 @@
             }
             setSelectedIds(new Set());
             setLastSelectedId(null);
-            loadBoard();
+            reloadBoard();
           })
           .catch(function (e) {
             setError(String(e.message || e));
             setFailedIds(new Set(selectedIds));
-            loadBoard();
+            reloadBoard();
           });
       };
       if (!confirmMsg) {
@@ -1157,14 +1252,14 @@
       }).then(function (r) {
         if (r.confirmed) run();
       }).catch(function () { /* cancelled */ });
-    }, [selectedIds, loadBoard, board, t, kanbanDialogs]);
+    }, [selectedIds, reloadBoard, board, t, kanbanDialogs]);
 
     // --- board switching ----------------------------------------------------
     const switchBoard = useCallback(function (nextSlug) {
       if (!nextSlug || nextSlug === board) return;
       // Optimistic UI: clear the current grid + show loading, reset the
       // event cursor so the WS reopens aligned to the new board's
-      // latest_event_id on the next loadBoard.
+      // latest_event_id on the next board read.
       setBoardData(null);
       cursorRef.current = 0;
       setLoading(true);
@@ -1227,7 +1322,7 @@
        return SDK.fetchJSON(`${API}/tasks/${encodeURIComponent(taskId)}`, {
          method: "DELETE",
        }).then(function () {
-         loadBoard();
+         reloadBoard();
          setSelectedIds(function (prev) {
            const next = new Set(prev);
            next.delete(taskId);
@@ -1235,7 +1330,7 @@
          });
        }).catch(function (e) { setError(String(e.message || e)); });
      }).catch(function () { /* cancelled */ });
-   }, [board, loadBoard, t, kanbanDialogs]);
+   }, [board, reloadBoard, t, kanbanDialogs]);
 
     const deleteSelected = useCallback(function (count) {
       if (selectedIds.size === 0) return Promise.resolve();
@@ -1252,10 +1347,10 @@
         return Promise.all(ids.map(function (id) {
           return SDK.fetchJSON(`${API}/tasks/${encodeURIComponent(id)}`, { method: "DELETE" });
         })).then(function () {
-          loadBoard();
+          reloadBoard();
         }).catch(function (e) { setError(String(e.message || e)); });
       }).catch(function () { /* cancelled */ });
-    }, [selectedIds, board, loadBoard, t, kanbanDialogs]);
+    }, [selectedIds, board, reloadBoard, t, kanbanDialogs]);
 
     // --- render -------------------------------------------------------------
     if (loading && !boardData) {
@@ -1320,10 +1415,10 @@
           search, setSearch,
           onNudgeDispatch: function () {
             SDK.fetchJSON(withBoard(`${API}/dispatch?max=8`, board), { method: "POST" })
-              .then(loadBoard)
+              .then(reloadBoard)
               .catch(function (e) { setError(String(e.message || e)); });
           },
-          onRefresh: loadBoard,
+          onRefresh: reloadBoard,
         }),
        selectedIds.size > 0 ? h(BulkActionBar, {
          count: selectedIds.size,
@@ -1363,7 +1458,7 @@
           boardSlug: board,
           onClose: function () { setSelectedTaskId(null); },
           onOpenTask: setSelectedTaskId,
-          onRefresh: loadBoard,
+          onRefresh: reloadBoard,
           renderMarkdown: renderMd,
           allTasks: boardData.columns.reduce(function (acc, c) { return acc.concat(c.tasks); }, []),
           assignees: (boardData && boardData.assignees) || [],
