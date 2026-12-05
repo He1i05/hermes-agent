@@ -275,32 +275,90 @@ _TOPOLOGY_CACHE_LOCK = threading.Lock()
 _TOPOLOGY_CACHE_TTL = 10.0
 
 
-def _topology_cache_get(fn: Any) -> Optional[dict[str, Any]]:
-    c = _TOPOLOGY_CACHE
-    fresh = c["fn"] is fn and time.monotonic() - c["ts"] < _TOPOLOGY_CACHE_TTL
-    return c["data"] if fresh and c["data"] is not None else None
+def _ttl_cache_get(cache: dict[str, Any], fn: Any, ttl: float, key: Any = None) -> Any:
+    """Fresh entry of ``cache`` for producer ``fn`` (and optional scope ``key``), else ``None``.
+
+    ``None`` is never a cached value: no producer here returns ``None`` (containers, or an
+    integer count of 0), so a miss and a stored entry stay distinguishable.
+    """
+    fresh = (cache["fn"] is fn and cache.get("key") == key
+             and time.monotonic() - cache["ts"] < ttl)
+    return cache["data"] if fresh and cache["data"] is not None else None
 
 
-def _collect_profile_gateway_topology_cached() -> dict[str, Any]:
-    fn = _collect_profile_gateway_topology
-    cached = _topology_cache_get(fn)
+def _ttl_cached(cache: dict[str, Any], lock: Any, fn: Any, ttl: float, key: Any = None) -> Any:
+    """Run ``fn`` at most once per ``ttl`` window, collapsing concurrent callers onto one run.
+
+    ``key`` scopes the slot to whatever the producer's answer depends on besides the function
+    (a profile home for the ``?profile=`` requests): a different key is a miss, never a
+    cross-serve. One slot per cache means alternating keys re-read instead of hitting.
+    """
+    cached = _ttl_cache_get(cache, fn, ttl, key)
     if cached is not None:
         return cached
-    with _TOPOLOGY_CACHE_LOCK:
-        cached = _topology_cache_get(fn)
+    with lock:
+        cached = _ttl_cache_get(cache, fn, ttl, key)
         if cached is not None:
             return cached
         data = fn()
-        _TOPOLOGY_CACHE.update(data=data, fn=fn, ts=time.monotonic())
+        cache.update(data=data, fn=fn, ts=time.monotonic(), key=key)
         return data
 
 
-def _load_configured_gateway_platforms() -> set[str]:
-    """Connected platform names; synchronous by design — the first ``load_gateway_config()`` does
-    platform discovery and can outlast Desktop's WS connect timeout on Windows, so ``get_status``
-    runs this in Starlette's worker pool."""
+def _topology_cache_get(fn: Any) -> Optional[dict[str, Any]]:
+    return _ttl_cache_get(_TOPOLOGY_CACHE, fn, _TOPOLOGY_CACHE_TTL)
+
+
+def _collect_profile_gateway_topology_cached() -> dict[str, Any]:
+    return _ttl_cached(_TOPOLOGY_CACHE, _TOPOLOGY_CACHE_LOCK,
+                       _collect_profile_gateway_topology, _TOPOLOGY_CACHE_TTL)
+
+
+# The poll's other half is ``load_gateway_config()``: a YAML parse + env overlay + validation with
+# platform discovery — measured at ~215 ms warm and ~15 s on the first call after a restart (plugin
+# imports), paid again on every 1 s poll. Connected platforms only change when config.yaml or the
+# environment changes, so the same 10 s window as the topology scan bounds staleness to one TTL
+# while cutting the parse to one per window. Invalidation is that TTL by default and explicit via
+# ``_invalidate_status_caches()`` when a caller knows it just wrote config.
+_CONFIGURED_PLATFORMS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None, "fn": None}
+_CONFIGURED_PLATFORMS_CACHE_LOCK = threading.Lock()
+_CONFIGURED_PLATFORMS_CACHE_TTL = _TOPOLOGY_CACHE_TTL  # one window for every /api/status read
+
+
+def _invalidate_status_caches() -> None:
+    """Drop the /api/status TTL caches so a known config write surfaces on the next read."""
+    for cache, lock in ((_TOPOLOGY_CACHE, _TOPOLOGY_CACHE_LOCK),
+                        (_CONFIGURED_PLATFORMS_CACHE, _CONFIGURED_PLATFORMS_CACHE_LOCK)):
+        with lock:
+            cache.update(ts=0.0, data=None, fn=None, key=None)
+
+
+def _status_scope_key() -> str:
+    """The profile home a /api/status answer is scoped to: ``?profile=`` polls run under a
+    task-local HERMES_HOME override, so each home needs its own cache slot (never cross-served)."""
+    try:
+        return str(get_hermes_home())
+    except Exception:  # an unreadable home still gets a (shared) slot instead of raising
+        return ""
+
+
+def _read_configured_gateway_platforms() -> frozenset[str]:
+    """Uncached producer: the connected platform names from a fresh ``load_gateway_config()``."""
     from gateway.config import load_gateway_config
-    return {platform.value for platform in load_gateway_config().get_connected_platforms()}
+    return frozenset(platform.value for platform in load_gateway_config().get_connected_platforms())
+
+
+def _load_configured_gateway_platforms() -> set[str]:
+    """Connected platform names, TTL-cached (one ``load_gateway_config()`` per 10 s window, and
+    concurrent polls collapse onto that one read).
+
+    Synchronous by design — the first ``load_gateway_config()`` does platform discovery and can
+    outlast Desktop's WS connect timeout on Windows, so ``get_status`` runs this in Starlette's
+    worker pool. A fresh ``set`` is returned from the cached ``frozenset`` so callers cannot
+    mutate the shared entry."""
+    return set(_ttl_cached(_CONFIGURED_PLATFORMS_CACHE, _CONFIGURED_PLATFORMS_CACHE_LOCK,
+                           _read_configured_gateway_platforms, _CONFIGURED_PLATFORMS_CACHE_TTL,
+                           key=_status_scope_key()))
 
 
 _WINDOWS_11_MIN_BUILD = 22000
