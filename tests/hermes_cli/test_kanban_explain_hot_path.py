@@ -23,6 +23,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_graph as kbg
 from hermes_cli import kanban_explain as ke
 from hermes_cli import kanban_failure_class as fc
@@ -185,7 +186,10 @@ def test_memo_restamps_the_abandon_plan_clock(board):
 
 
 def test_memo_invalidates_on_a_new_event(board, monkeypatch):
-    """``MAX(task_events.id)`` is the watermark: a new event busts the memo."""
+    """The payload watermark moves on an event that CAN change the payload.
+
+    An unknown kind is not on the inert denylist, so it errs toward recomputing.
+    """
     conn = board
     tid, = [kb.create_task(conn, title="card")]
     tasks = kb.list_tasks(conn)
@@ -201,24 +205,132 @@ def test_memo_invalidates_on_a_new_event(board, monkeypatch):
     ke.board_explain(conn, tasks, kanban_cfg={})
     assert loads["runs"] == 1
 
-    # Same connection, so ``data_version`` does NOT move; the event id does.
     kb._append_event(conn, tid, "noted", {"n": 1})
     conn.commit()
     ke.board_explain(conn, tasks, kanban_cfg={})
     assert loads["runs"] == 2, "a new task_event must invalidate the memo"
 
 
-def test_memo_invalidates_on_a_foreign_commit(board):
-    """``PRAGMA data_version`` catches a commit from ANOTHER connection.
+def test_heartbeat_only_window_reuses_the_memo_across_fresh_connections(board, monkeypatch):
+    """A heartbeat cannot change a payload, so it must not close the memo window.
 
-    This is the case the event id alone would miss (a writer that touches the
-    board without appending a ``task_events`` row).
+    Production shape: ``plugin_api._board_conn`` -> ``kbc.connect()`` opens a fresh
+    connection per request. Heartbeats are ~95 % of recent event traffic and write
+    only ``last_heartbeat_at``, which no explain field reads. Before the watermark
+    was narrowed, the read that follows every heartbeat was a cold one.
     """
     conn = board
-    tid, = [kb.create_task(conn, title="card")]
+    tid = kb.create_task(conn, title="card")
+    kb.claim_task(conn, tid)
     tasks = kb.list_tasks(conn)
 
-    first = ke.board_explain(conn, tasks, kanban_cfg={})
+    loads = {"runs": 0}
+    real_runs = ke._load_runs
+    monkeypatch.setattr(
+        ke, "_load_runs",
+        lambda c, ids: (loads.__setitem__("runs", loads["runs"] + 1), real_runs(c, ids))[1],
+    )
+
+    with kbc.connect_closing() as reader:
+        first = ke.board_explain(reader, tasks, kanban_cfg={}, now=1796496202)
+    assert loads["runs"] == 1
+
+    # The heartbeat lands on a DIFFERENT connection, exactly as the dispatcher writes it.
+    with kbc.connect_closing() as writer:
+        assert kbd.heartbeat_worker(writer, tid)
+        assert writer.execute(
+            "SELECT COUNT(*) FROM task_events WHERE kind = 'heartbeat' AND task_id = ?",
+            (tid,),
+        ).fetchone()[0] == 1
+
+    with kbc.connect_closing() as reader:
+        second = ke.board_explain(reader, tasks, kanban_cfg={}, now=1796496202)
+
+    assert loads["runs"] == 1, "a heartbeat must not invalidate the payload memo"
+    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
+@pytest.mark.parametrize("kind", ke._PAYLOAD_INERT_EVENT_KINDS)
+def test_inert_event_kinds_do_not_move_the_payload_watermark(board, kind):
+    """Every denylisted kind is inert *at the watermark*, not just by convention."""
+    conn = board
+    tid = kb.create_task(conn, title="card")
+    before = ke._graph_event_id(conn)
+    kb._append_event(conn, tid, kind, {"n": 1})
+    conn.commit()
+    assert ke._graph_event_id(conn) == before
+
+
+def test_watermark_moves_on_each_kind_that_can_change_the_payload(board):
+    """Status / run-finalisation / link events all move the watermark."""
+    conn = board
+    tid = kb.create_task(conn, title="card")
+    before = ke._graph_event_id(conn)
+    for kind in ("status", "completed", "crashed", "linked", "unlinked", "edited"):
+        kb._append_event(conn, tid, kind, {"n": 1})
+        conn.commit()
+        after = ke._graph_event_id(conn)
+        assert after is not None and before is not None and after > before, kind
+        before = after
+
+
+def test_a_relevant_event_from_another_connection_busts_the_memo(board, monkeypatch):
+    """Fresh-connection pattern: a foreign commit WITH an event is seen.
+
+    This is the protection the dashboard actually has. ``PRAGMA data_version``
+    cannot provide it (a per-request connection never sees another connection's
+    bump), which is why the memo key no longer carries it.
+    """
+    conn = board
+    tid = kb.create_task(conn, title="card")
+    tasks = kb.list_tasks(conn)
+
+    loads = {"runs": 0}
+    real_runs = ke._load_runs
+    monkeypatch.setattr(
+        ke, "_load_runs",
+        lambda c, ids: (loads.__setitem__("runs", loads["runs"] + 1), real_runs(c, ids))[1],
+    )
+
+    with kbc.connect_closing() as reader:
+        first = ke.board_explain(reader, tasks, kanban_cfg={})
+    assert first[tid]["blocking_children"] == []
+    assert loads["runs"] == 1
+
+    with kbc.connect_closing() as writer:
+        kb.block_task(writer, tid, reason="needs input", kind="needs_input")
+
+    with kbc.connect_closing() as reader:
+        second = ke.board_explain(reader, tasks, kanban_cfg={})
+
+    assert loads["runs"] == 2, "a relevant event must invalidate the memo"
+    assert second[tid]["abandon"]["root_status"] == "blocked"
+
+
+def test_a_commit_with_no_event_is_the_documented_residual(board, monkeypatch):
+    """The one residual: a write that appends NO ``task_events`` row.
+
+    The dashboard opens a fresh connection per request, so ``PRAGMA data_version``
+    cannot invalidate the memo for it (only a connection already open across the
+    foreign commit sees the bump — previously the memo keyed on that and the
+    invalidation never ran in production). Everything the API writes appends an
+    event; a raw out-of-band UPDATE does not. It can therefore leave the memo one
+    window stale, and ``_reset_explain_memo()`` is the escape hatch. This test
+    pins the residual so a change that widens it is visible.
+    """
+    conn = board
+    tid = kb.create_task(conn, title="card")
+    tasks = kb.list_tasks(conn)
+
+    loads = {"runs": 0}
+    real_runs = ke._load_runs
+    monkeypatch.setattr(
+        ke, "_load_runs",
+        lambda c, ids: (loads.__setitem__("runs", loads["runs"] + 1), real_runs(c, ids))[1],
+    )
+
+    with kbc.connect_closing() as reader:
+        first = ke.board_explain(reader, tasks, kanban_cfg={})
     assert first[tid]["retry_budget"]["used"] == 0
 
     db_file = next(
@@ -231,5 +343,13 @@ def test_memo_invalidates_on_a_foreign_commit(board):
     finally:
         other.close()
 
-    second = ke.board_explain(conn, tasks, kanban_cfg={})
-    assert second[tid]["retry_budget"]["used"] == 7, "a foreign commit must invalidate the memo"
+    with kbc.connect_closing() as reader:
+        second = ke.board_explain(reader, tasks, kanban_cfg={})
+
+    assert loads["runs"] == 1, "a no-event commit leaves the memo in place (residual)"
+    assert second[tid]["retry_budget"]["used"] == 0  # stale by design, until the next event
+
+    ke._reset_explain_memo()
+    with kbc.connect_closing() as reader:
+        third = ke.board_explain(reader, tasks, kanban_cfg={})
+    assert third[tid]["retry_budget"]["used"] == 7, "_reset_explain_memo is the escape hatch"
