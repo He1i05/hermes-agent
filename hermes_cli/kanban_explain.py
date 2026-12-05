@@ -11,10 +11,12 @@ Cost contract: :func:`board_explain` is a bulk loader — the board's tasks plus
 ``task_runs`` query plus one ``task_links`` query, regardless of board size (the
 shape ``plugin_api._compute_task_diagnostics`` already uses). The inverted
 ``dependents`` map the fan-in walk needs is built ONCE per read (``O(tasks +
-edges)``, not per card), and the finished payload is memoized per event window
-(``PRAGMA data_version`` + ``MAX(task_events.id)``), so a board that re-reads
-faster than it changes pays two bulk queries instead of ~4,000 run
-classifications. See :func:`board_explain`.
+edges)``, not per card), and the finished payload is memoized for its current
+*payload event window* — the newest ``task_events`` row whose kind can change a
+payload (:func:`_graph_event_id`; heartbeats, comments and attachments cannot),
+so a board that re-reads faster than it changes pays two bulk queries instead of
+~4,000 run classifications, and a heartbeat never invalidates a payload it
+cannot change. See :func:`board_explain`.
 
 Read-only: nothing here writes to the board.
 """
@@ -304,9 +306,10 @@ def cooldown_state(
 # ``nearest_fan_in_root_from`` needs the inverse of the ``children`` map. Building
 # that inversion inside the walk made a whole-board explain O(tasks x edges)
 # (1,639 x ~2,000 dict ops per ``GET /board``); it is O(edges) once. The memo
-# reuses one index across repeated reads inside a single event window: every edge
-# mutation (``link_tasks`` / ``unlink`` / the decomposer) appends a ``task_events``
-# row, so ``MAX(task_events.id)`` is the graph's watermark. The id tuple is stored
+# reuses one index across repeated reads inside a single payload event window
+# (:func:`_graph_event_id`): every edge mutation (``link_tasks`` / ``unlink`` / the
+# decomposer) appends ``linked`` / ``unlinked`` / ``decomposed``, none of which is
+# inert, so the watermark moves on every graph change. The id tuple is stored
 # alongside the index and compared exactly on lookup, so a filtered board read can
 # never be served an index built for a different id set.
 _DEPENDENTS_MEMO: OrderedDict[
@@ -315,15 +318,48 @@ _DEPENDENTS_MEMO: OrderedDict[
 _DEPENDENTS_MEMO_MAX = 8
 _DEPENDENTS_MEMO_LOCK = threading.Lock()
 
+# Event kinds that provably cannot change an explain payload. ``board_explain``
+# reads only ``tasks.{status,max_retries,consecutive_failures}``, ended
+# ``task_runs`` (``outcome`` / ``error`` / ``metadata`` / ``ended_at``),
+# ``task_links`` and the ``kanban`` cfg. Each kind below writes nothing outside
+# that set:
+#   * ``heartbeat`` — ``last_heartbeat_at`` on ``tasks`` / ``task_runs`` only
+#     plus the event row itself (``kanban_db_dispatch.heartbeat_worker``);
+#   * ``commented`` — one ``task_comments`` row (``add_comment``);
+#   * ``attached`` / ``attachment_removed`` — one ``task_attachments`` row.
+# This is a DENYLIST on purpose: a kind added later is not listed, so it moves the
+# watermark and the memo recomputes. An allowlist would silently go stale the day
+# someone introduces an explain-relevant event. (Boards carry a handful of legacy
+# ``comment`` rows with no writer in this tree; that kind is deliberately NOT
+# listed, so it stays conservative instead of being blessed as inert.)
+_PAYLOAD_INERT_EVENT_KINDS = (
+    "heartbeat",
+    "commented",
+    "attached",
+    "attachment_removed",
+)
+_INERT_KIND_PLACEHOLDERS = ",".join("?" for _ in _PAYLOAD_INERT_EVENT_KINDS)
+
 
 def _graph_event_id(conn) -> Optional[int]:
-    """The graph watermark: ``MAX(task_events.id)``, or ``None`` when unavailable.
+    """The payload watermark: newest ``task_events`` row that can change a payload.
+
+    ``MAX(id)`` over every kind except :data:`_PAYLOAD_INERT_EVENT_KINDS`.
+    Heartbeats are ~64 % of this board's event history and more than 90 % of its
+    recent traffic, and they cannot move a single field the payload reads, so
+    carrying them in the watermark closed the memo window after every heartbeat —
+    and the dashboard re-reads on the event push, which made every production read
+    a cold one.
 
     ``None`` disables the memo (a caller with no event table still gets a correct
     per-read index; it just does not get reuse).
     """
     try:
-        row = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events").fetchone()
+        row = conn.execute(
+            f"SELECT COALESCE(MAX(id), 0) AS m FROM task_events "
+            f"WHERE kind NOT IN ({_INERT_KIND_PLACEHOLDERS})",
+            _PAYLOAD_INERT_EVENT_KINDS,
+        ).fetchone()
     except Exception:
         return None
     if row is None:
@@ -362,21 +398,42 @@ def _reset_dependents_memo() -> None:
         _DEPENDENTS_MEMO.clear()
 
 
-# --- per-task payload memo (one event window) --------------------------------
+# --- per-task payload memo (one payload event window) ------------------------
 #
 # The index above removes the quadratic term; what remains is linear but still
 # ~1.2 s on a 1,600-card board (4,100 closed runs to classify, JSON to parse).
 # A board tab re-reads faster than the board changes, so the per-task payload is
-# memoized for the graph's current *event window*.
+# memoized for the payload's current event window.
 #
-# The key is self-validating, not a guess about who writes what:
-#   * ``PRAGMA data_version`` — bumps on ANY commit by another connection (the
-#     dashboard opens a connection per request, so its own writers are "another
-#     connection" to the next read);
-#   * ``MAX(task_events.id)`` — bumps on every event-emitting mutation on THIS
-#     connection too (edge and status writes all append one);
-#   * the exact ``ids`` tuple — a filtered read never sees a whole-board index;
-#   * the ``kanban`` cfg digest — retry_budget is computed from it.
+# The watermark is :func:`_graph_event_id` — ``MAX(task_events.id)`` over the kinds
+# that can change a payload — and it is queried on THIS connection on every call.
+# That is the mechanism production relies on: ``plugin_api._board_conn`` ->
+# ``kanban_db_connect.connect()`` opens a fresh connection per request, so each
+# read re-reads the watermark and sees every commit that appended a relevant
+# event, whoever wrote it and on which connection.
+#
+# ``PRAGMA data_version`` is NOT usable here, and the earlier revision of this
+# memo was wrong to claim it: a fresh connection reads the same ``data_version``
+# before and after another connection's commit (only a connection already open
+# across the commit sees the bump), so it can never invalidate a per-request read.
+# It is gone from the key rather than kept as decoration.
+#
+# Contract, and its one residual: every steady-state writer that moves
+# ``tasks.status`` / ``consecutive_failures`` / ``max_retries``, closes a
+# ``task_runs`` row, or changes ``task_links`` appends a non-inert event in the
+# same transaction (audited: all ``_end_run`` callers append one;
+# ``link_tasks`` / ``unlink_tasks`` / the decomposer append their own). The
+# residual is a write that appends NO ``task_events`` row at all —
+# ``_clear_failure_counter`` (``kanban_db.py``) resets ``consecutive_failures`` in
+# its own txn after the ``completed`` / ``reclaimed`` event has already landed —
+# plus out-of-band SQL. Such a write can leave the memo one window stale (until
+# the next relevant event, seconds away on a live board); ``_reset_explain_memo()``
+# is the escape hatch for a caller that performs one deliberately.
+#
+# The rest of the key:
+#   * the exact ``ids`` tuple — a filtered read never sees a whole-board payload;
+#   * the ``kanban`` cfg digest — retry_budget is computed from it;
+#   * ``rl_cooldown`` — the stored cooldown seed is computed from it.
 # ``cooldown``, ``abandon.decided_at`` and ``computed_at`` carry the read's clock,
 # so they are the only fields recomputed on a hit; every other field is a pure
 # function of the rows.
@@ -387,31 +444,16 @@ _EXPLAIN_MEMO_MAX = 2
 _EXPLAIN_MEMO_LOCK = threading.Lock()
 
 
-def _data_version(conn) -> Optional[int]:
-    """SQLite's cross-connection commit counter; ``None`` when unavailable."""
-    try:
-        row = conn.execute("PRAGMA data_version").fetchone()
-    except Exception:
-        return None
-    if row is None:
-        return None
-    try:
-        return int(row[0])
-    except (TypeError, ValueError, IndexError):
-        return None
-
-
 def _memo_key(conn, ids: list[str], cfg: dict, rl_cooldown: int) -> Optional[tuple]:
-    """The event-window key for a whole-board read, or ``None`` to skip the memo."""
-    data_version = _data_version(conn)
+    """The payload event-window key for a whole-board read, or ``None`` to skip."""
     event_id = _graph_event_id(conn)
-    if data_version is None or event_id is None:
+    if event_id is None:
         return None
     try:
         cfg_digest = repr(sorted((cfg or {}).items()))
     except Exception:
         return None
-    return (data_version, event_id, len(ids), hash(tuple(ids)), cfg_digest, int(rl_cooldown))
+    return (event_id, len(ids), hash(tuple(ids)), cfg_digest, int(rl_cooldown))
 
 
 def _reset_explain_memo() -> None:
@@ -607,9 +649,9 @@ def board_explain(conn, tasks: Iterable[Any], *, kanban_cfg: Optional[dict] = No
     """``{task_id: explain}`` for a whole board in three queries (see module doc).
 
     One inverted ``dependents`` index serves the whole read (O(N+E) instead of
-    O(NxE)), and the finished payload is memoized for the graph's current event
+    O(NxE)), and the finished payload is memoized for its current payload event
     window — a board tab re-reads faster than the board changes, so the second
-    read inside a window is a dict copy plus the two time-dependent fields.
+    read inside a window is a dict copy plus the three time-dependent fields.
     """
     rows = list(tasks)
     ids = [_row_get(t, "id", None) for t in rows]
