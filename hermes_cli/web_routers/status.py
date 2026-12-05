@@ -16,7 +16,7 @@ import threading
 import time
 from fastapi import APIRouter
 from hermes_cli.web_deps import LateState, late
-from hermes_cli.web_server_gateway import _display_system_platform
+from hermes_cli.web_server_gateway import _display_system_platform, _status_scope_key, _ttl_cached
 from starlette.concurrency import run_in_threadpool
 from fastapi import HTTPException, Request
 from gateway.status import (
@@ -131,10 +131,43 @@ def _count_status_active_sessions() -> int:
         flight.release()
 
 
+# The count above is a full read of state.db (warm ~120 ms, ~3.4 s on the first call after a
+# restart) and /api/status is polled ~1/s. The 0.75 s pool timeout only abandons the await — the
+# scan keeps running, so stacked polls pile scans up. ``active_sessions`` is a garnish over a 300 s
+# window, far coarser than the 10 s TTL window the topology/platform caches use, so caching it
+# changes nothing a caller can observe beyond that window. Keyed on the producer object, so a
+# test's monkeypatch of _count_status_active_sessions is a miss (the topology cache's seam).
+_STATUS_ACTIVE_SESSIONS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None, "fn": None}
+_STATUS_ACTIVE_SESSIONS_CACHE_LOCK = threading.Lock()
+_STATUS_ACTIVE_SESSIONS_TTL = 10.0
+
+
+def _count_status_active_sessions_cached() -> int:
+    return _ttl_cached(_STATUS_ACTIVE_SESSIONS_CACHE, _STATUS_ACTIVE_SESSIONS_CACHE_LOCK,
+                       _count_status_active_sessions, _STATUS_ACTIVE_SESSIONS_TTL,
+                       key=_status_scope_key())
+
+
+# ``check_config_version()`` reads and parses the whole config.yaml to report one schema stamp
+# (measured 61 ms/poll on the Pi 4B) — the last config parse on the poll after the gateway-config
+# cache. Same 10 s window; keyed on the function the late-bound proxy would resolve, so a test's
+# monkeypatch of hermes_cli.config.check_config_version is a miss instead of a stale hit.
+_CONFIG_VERSION_CACHE: dict[str, Any] = {"ts": 0.0, "data": None, "fn": None}
+_CONFIG_VERSION_CACHE_LOCK = threading.Lock()
+_CONFIG_VERSION_TTL = 10.0
+
+
+def _config_version_cached() -> tuple[int, int]:
+    from hermes_cli import config as _config_module
+    return _ttl_cached(_CONFIG_VERSION_CACHE, _CONFIG_VERSION_CACHE_LOCK,
+                       _config_module.check_config_version, _CONFIG_VERSION_TTL,
+                       key=_status_scope_key())
+
+
 async def _status_active_sessions() -> int:
     try:
         return await asyncio.wait_for(
-            run_in_threadpool(_count_status_active_sessions),
+            run_in_threadpool(_count_status_active_sessions_cached),
             timeout=_STATUS_ACTIVE_SESSIONS_TIMEOUT)
     except TimeoutError:
         _log.debug("/api/status active session count exceeded %.2fs; returning 0",
@@ -579,8 +612,12 @@ async def _advisory_pressure(status: dict[str, Any], home: Path) -> None:
 def _status_local_reads() -> dict[str, Any]:
     """The probe's synchronous local reads: the raw config.yaml stamp, the install method, the
     auth store and (first call only) git provenance. Run on a worker thread: on the event loop that
-    also serves the session WebSocket they stalled every Desktop request behind the disk (#143561)."""
-    current_ver, latest_ver = check_config_version()
+    also serves the session WebSocket they stalled every Desktop request behind the disk (#143561).
+
+    ``check_config_version()`` re-reads and re-parses the whole config.yaml for one integer stamp
+    (measured 61 ms/poll on the Pi 4B), so it rides the same 10 s window as the other /api/status
+    caches: a migration or a ``hermes config`` stamp edit surfaces within one window."""
+    current_ver, latest_ver = _config_version_cached()
     return {"version": get_version_info().base_version, "config_version": current_ver,
             "latest_config_version": latest_ver,
             "can_update_hermes": not _dashboard_local_update_managed_externally(),
