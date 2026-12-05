@@ -9,14 +9,21 @@ badge and the gate cannot disagree.
 
 Cost contract: :func:`board_explain` is a bulk loader — the board's tasks plus one
 ``task_runs`` query plus one ``task_links`` query, regardless of board size (the
-shape ``plugin_api._compute_task_diagnostics`` already uses).
+shape ``plugin_api._compute_task_diagnostics`` already uses). The inverted
+``dependents`` map the fan-in walk needs is built ONCE per read (``O(tasks +
+edges)``, not per card), and the finished payload is memoized per event window
+(``PRAGMA data_version`` + ``MAX(task_events.id)``), so a board that re-reads
+faster than it changes pays two bulk queries instead of ~4,000 run
+classifications. See :func:`board_explain`.
 
 Read-only: nothing here writes to the board.
 """
 
 from __future__ import annotations
 
+import threading
 import time
+from collections import OrderedDict
 from typing import Any, Iterable, Optional
 
 from hermes_cli import kanban_failure_class as fc
@@ -227,6 +234,52 @@ def _first_booking(rows: list):
 
 # --- cooldown (mirrors check_respawn_guard) ---------------------------------
 
+def cooldown_seed(latest_run: Any, *, rl_cooldown: int) -> Optional[tuple]:
+    """Everything about ``cooldown_state`` that does not depend on ``now``.
+
+    ``(kind, window, ended_at)`` for a run that starts a cooldown, else ``None``
+    (no run, no cooldown outcome, a disabled window, or a stamp with no end).
+    Split out because it is the expensive half — it parses the run's metadata —
+    while the clock half is arithmetic. A memo that replays a payload at a later
+    ``now`` re-uses the seed instead of re-parsing JSON per card.
+    """
+    if latest_run is None:
+        return None
+    from hermes_cli import kanban_db_dispatch as kdd
+
+    outcome = _row_get(latest_run, "outcome", None) or ""
+    meta = fc._meta(latest_run)
+    if outcome in ("spawn_failed", "crashed") and meta.get("infrastructure"):
+        if rl_cooldown <= 0:
+            return None
+        kind = "infrastructure_cooldown"
+        window = kdd._coerce_infrastructure_cooldown(
+            meta.get("infrastructure_cooldown_seconds"), default=rl_cooldown
+        )
+    elif outcome == "rate_limited":
+        if rl_cooldown <= 0:
+            return None
+        kind, window = "rate_limit_cooldown", rl_cooldown
+    else:
+        return None
+    ended_at = _row_get(latest_run, "ended_at", None)
+    if ended_at is None or window <= 0:
+        return None
+    return (kind, int(window), int(ended_at))
+
+
+def cooldown_from_seed(seed: Optional[tuple], *, now: int) -> dict:
+    """The clock half of :func:`cooldown_state`."""
+    if seed is None:
+        return {"kind": None, "until": None, "seconds_remaining": 0}
+    kind, window, ended_at = seed
+    until = ended_at + window
+    remaining = max(0, until - int(now))
+    if remaining <= 0:
+        return {"kind": None, "until": until, "seconds_remaining": 0}
+    return {"kind": kind, "until": until, "seconds_remaining": remaining}
+
+
 def cooldown_state(
     latest_run: Any,
     *,
@@ -243,37 +296,137 @@ def cooldown_state(
     cooldown reads as ``kind=None`` with ``seconds_remaining=0`` — never a stale
     negative number.
     """
-    empty = {"kind": None, "until": None, "seconds_remaining": 0}
-    if latest_run is None:
-        return empty
-    from hermes_cli import kanban_db_dispatch as kdd
+    return cooldown_from_seed(cooldown_seed(latest_run, rl_cooldown=rl_cooldown), now=now)
 
-    outcome = _row_get(latest_run, "outcome", None) or ""
-    meta = fc._meta(latest_run)
-    if outcome in ("spawn_failed", "crashed") and meta.get("infrastructure"):
-        if rl_cooldown <= 0:
-            return empty
-        kind = "infrastructure_cooldown"
-        window = kdd._coerce_infrastructure_cooldown(
-            meta.get("infrastructure_cooldown_seconds"), default=rl_cooldown
-        )
-    elif outcome == "rate_limited":
-        if rl_cooldown <= 0:
-            return empty
-        kind, window = "rate_limit_cooldown", rl_cooldown
-    else:
-        return empty
-    ended_at = _row_get(latest_run, "ended_at", None)
-    if ended_at is None or window <= 0:
-        return empty
-    until = int(ended_at) + int(window)
-    remaining = max(0, until - int(now))
-    if remaining <= 0:
-        return {"kind": None, "until": until, "seconds_remaining": 0}
-    return {"kind": kind, "until": until, "seconds_remaining": remaining}
+
+# --- inverted dependents index (one per board read) --------------------------
+
+# ``nearest_fan_in_root_from`` needs the inverse of the ``children`` map. Building
+# that inversion inside the walk made a whole-board explain O(tasks x edges)
+# (1,639 x ~2,000 dict ops per ``GET /board``); it is O(edges) once. The memo
+# reuses one index across repeated reads inside a single event window: every edge
+# mutation (``link_tasks`` / ``unlink`` / the decomposer) appends a ``task_events``
+# row, so ``MAX(task_events.id)`` is the graph's watermark. The id tuple is stored
+# alongside the index and compared exactly on lookup, so a filtered board read can
+# never be served an index built for a different id set.
+_DEPENDENTS_MEMO: OrderedDict[
+    tuple[int, int, int], tuple[tuple[str, ...], dict[str, list[str]]]
+] = OrderedDict()
+_DEPENDENTS_MEMO_MAX = 8
+_DEPENDENTS_MEMO_LOCK = threading.Lock()
+
+
+def _graph_event_id(conn) -> Optional[int]:
+    """The graph watermark: ``MAX(task_events.id)``, or ``None`` when unavailable.
+
+    ``None`` disables the memo (a caller with no event table still gets a correct
+    per-read index; it just does not get reuse).
+    """
+    try:
+        row = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events").fetchone()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    try:
+        return int(_row_get(row, "m", 0))
+    except (TypeError, ValueError):
+        return None
+
+
+def _dependents_index(conn, children: dict[str, list[dict]]) -> dict[str, list[str]]:
+    """The inverted dependents index for ``children``, memoized per event window."""
+    ordered = tuple(children.keys())
+    event_id = _graph_event_id(conn)
+    key: Optional[tuple[int, int, int]] = None
+    if event_id is not None:
+        key = (event_id, len(ordered), hash(ordered))
+        with _DEPENDENTS_MEMO_LOCK:
+            hit = _DEPENDENTS_MEMO.get(key)
+            if hit is not None and hit[0] == ordered:
+                _DEPENDENTS_MEMO.move_to_end(key)
+                return hit[1]
+    index = fc.build_dependents_index(children)
+    if key is not None:
+        with _DEPENDENTS_MEMO_LOCK:
+            _DEPENDENTS_MEMO[key] = (ordered, index)
+            _DEPENDENTS_MEMO.move_to_end(key)
+            while len(_DEPENDENTS_MEMO) > _DEPENDENTS_MEMO_MAX:
+                _DEPENDENTS_MEMO.popitem(last=False)
+    return index
+
+
+def _reset_dependents_memo() -> None:
+    """Drop the memo (tests, and any caller that mutates the graph out-of-band)."""
+    with _DEPENDENTS_MEMO_LOCK:
+        _DEPENDENTS_MEMO.clear()
+
+
+# --- per-task payload memo (one event window) --------------------------------
+#
+# The index above removes the quadratic term; what remains is linear but still
+# ~1.2 s on a 1,600-card board (4,100 closed runs to classify, JSON to parse).
+# A board tab re-reads faster than the board changes, so the per-task payload is
+# memoized for the graph's current *event window*.
+#
+# The key is self-validating, not a guess about who writes what:
+#   * ``PRAGMA data_version`` — bumps on ANY commit by another connection (the
+#     dashboard opens a connection per request, so its own writers are "another
+#     connection" to the next read);
+#   * ``MAX(task_events.id)`` — bumps on every event-emitting mutation on THIS
+#     connection too (edge and status writes all append one);
+#   * the exact ``ids`` tuple — a filtered read never sees a whole-board index;
+#   * the ``kanban`` cfg digest — retry_budget is computed from it.
+# ``cooldown``, ``abandon.decided_at`` and ``computed_at`` carry the read's clock,
+# so they are the only fields recomputed on a hit; every other field is a pure
+# function of the rows.
+_EXPLAIN_MEMO: OrderedDict[
+    tuple, tuple[tuple[str, ...], dict[str, tuple[dict, Any]]]
+] = OrderedDict()
+_EXPLAIN_MEMO_MAX = 2
+_EXPLAIN_MEMO_LOCK = threading.Lock()
+
+
+def _data_version(conn) -> Optional[int]:
+    """SQLite's cross-connection commit counter; ``None`` when unavailable."""
+    try:
+        row = conn.execute("PRAGMA data_version").fetchone()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    try:
+        return int(row[0])
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _memo_key(conn, ids: list[str], cfg: dict, rl_cooldown: int) -> Optional[tuple]:
+    """The event-window key for a whole-board read, or ``None`` to skip the memo."""
+    data_version = _data_version(conn)
+    event_id = _graph_event_id(conn)
+    if data_version is None or event_id is None:
+        return None
+    try:
+        cfg_digest = repr(sorted((cfg or {}).items()))
+    except Exception:
+        return None
+    return (data_version, event_id, len(ids), hash(tuple(ids)), cfg_digest, int(rl_cooldown))
+
+
+def _reset_explain_memo() -> None:
+    """Drop the payload memo (tests; also safe to call when in doubt)."""
+    with _EXPLAIN_MEMO_LOCK:
+        _EXPLAIN_MEMO.clear()
 
 
 # --- the payload -------------------------------------------------------------
+
+# "cooldown input not supplied by the caller" — distinct from a supplied ``None``,
+# which means "this card has no cooldown". Kept as a sentinel so a bulk caller can
+# hand over an already-computed seed (including ``None``) without it being redone.
+_COOLDOWN_INPUT_UNSET = object()
+
 
 def _explain_for(
     task_id: str,
@@ -283,6 +436,9 @@ def _explain_for(
     children: dict[str, list[dict]],
     kanban_cfg: dict,
     now: int,
+    dependents: Optional[dict[str, list[str]]] = None,
+    rl_cooldown: Optional[int] = None,
+    cooldown_input: Any = _COOLDOWN_INPUT_UNSET,
 ) -> dict:
     row = tasks.get(task_id) or {}
     task_runs = runs.get(task_id, [])
@@ -355,7 +511,9 @@ def _explain_for(
             "failure_class": fc.classify_run(_first_booking(runs.get(child["id"], []))),
         })
 
-    root = fc.nearest_fan_in_root_from(task_id, children=children)
+    root = fc.nearest_fan_in_root_from(
+        task_id, children=children, dependents=dependents,
+    )
     plan = abandon_plan(
         root or task_id, tasks=tasks, runs=runs, children=children, now=now,
     )
@@ -364,10 +522,15 @@ def _explain_for(
         "failure_class": klass,
         "failure_evidence": evidence,
         "retry_budget": retry_budget,
-        "cooldown": cooldown_state(
-            latest_run,
+        "cooldown": cooldown_from_seed(
+            # None is a legitimate seed (no cooldown), so the "already computed"
+            # case needs its own sentinel — otherwise a run-less/uncooled card
+            # re-parses its metadata after the caller already did.
+            cooldown_seed(
+                latest_run,
+                rl_cooldown=_rl_cooldown() if rl_cooldown is None else rl_cooldown,
+            ) if cooldown_input is _COOLDOWN_INPUT_UNSET else cooldown_input,
             now=now,
-            rl_cooldown=_rl_cooldown(),
         ),
         "owner_loss": owner_loss,
         "blocking_children": blocking_children,
@@ -441,18 +604,78 @@ def task_explain(conn, task, *, kanban_cfg: Optional[dict] = None,
 
 def board_explain(conn, tasks: Iterable[Any], *, kanban_cfg: Optional[dict] = None,
                   now: Optional[int] = None) -> dict[str, dict]:
-    """``{task_id: explain}`` for a whole board in three queries (see module doc)."""
+    """``{task_id: explain}`` for a whole board in three queries (see module doc).
+
+    One inverted ``dependents`` index serves the whole read (O(N+E) instead of
+    O(NxE)), and the finished payload is memoized for the graph's current event
+    window — a board tab re-reads faster than the board changes, so the second
+    read inside a window is a dict copy plus the two time-dependent fields.
+    """
     rows = list(tasks)
     ids = [_row_get(t, "id", None) for t in rows]
     ids = [i for i in ids if i]
     cfg = _kanban_cfg(kanban_cfg)
     now_ts = int(now if now is not None else time.time())
+    rl_cooldown = _rl_cooldown()
+
+    key = _memo_key(conn, ids, cfg, rl_cooldown)
+    cached = None
+    if key is not None:
+        with _EXPLAIN_MEMO_LOCK:
+            hit = _EXPLAIN_MEMO.get(key)
+            if hit is not None and hit[0] == tuple(ids):
+                _EXPLAIN_MEMO.move_to_end(key)
+                cached = hit[1]
+    if cached is not None:
+        return {
+            tid: _replay(payload, seed, now=now_ts)
+            for tid, (payload, seed) in cached.items()
+        }
+
     task_map = _load_tasks(conn, ids)
     runs = _load_runs(conn, ids)
     children = _load_children(conn, ids)
-    return {
-        tid: _explain_for(
-            tid, tasks=task_map, runs=runs, children=children, kanban_cfg=cfg, now=now_ts,
+    # One inversion for the whole board read (was one per task: O(N x E)).
+    dependents = _dependents_index(conn, children)
+    out: dict[str, dict] = {}
+    seeds: dict[str, Optional[tuple]] = {}
+    for tid in ids:
+        latest_run = (runs.get(tid) or [None])[0]
+        seed = cooldown_seed(latest_run, rl_cooldown=rl_cooldown)
+        seeds[tid] = seed
+        out[tid] = _explain_for(
+            tid, tasks=task_map, runs=runs, children=children, kanban_cfg=cfg,
+            now=now_ts, dependents=dependents, rl_cooldown=rl_cooldown,
+            cooldown_input=seed,
         )
-        for tid in ids
-    }
+    if key is not None:
+        entry = {tid: (out[tid], seeds[tid]) for tid in ids}
+        with _EXPLAIN_MEMO_LOCK:
+            _EXPLAIN_MEMO[key] = (tuple(ids), entry)
+            _EXPLAIN_MEMO.move_to_end(key)
+            while len(_EXPLAIN_MEMO) > _EXPLAIN_MEMO_MAX:
+                _EXPLAIN_MEMO.popitem(last=False)
+    return out
+
+
+def _replay(payload: dict, seed: Optional[tuple], *, now: int) -> dict:
+    """A memo hit: the stored payload with its time-dependent fields re-derived.
+
+    Three fields carry the read's clock — ``cooldown``, ``abandon.decided_at``
+    and ``computed_at`` — so they are the only ones recomputed. Everything else
+    is a pure function of the rows.
+
+    ``dict(payload)`` keeps the fill-time key order, so a replayed payload is
+    byte-identical to a freshly computed one. Nested values are shared with the
+    memo entry except ``abandon``, which is shallow-copied to restamp
+    ``decided_at`` (mutating the memo's copy would leak one read's clock into
+    the next). Treat an explain payload as read-only. ``rl_cooldown`` is part of
+    the memo key, so the stored cooldown seed stays valid for every hit.
+    """
+    out = dict(payload)
+    out["cooldown"] = cooldown_from_seed(seed, now=now)
+    abandon = out.get("abandon")
+    if isinstance(abandon, dict):
+        out["abandon"] = {**abandon, "decided_at": now}
+    out["computed_at"] = now
+    return out
