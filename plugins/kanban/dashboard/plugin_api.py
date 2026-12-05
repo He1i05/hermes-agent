@@ -11,22 +11,26 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import hashlib
 import importlib
 import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from fastapi import (
-    APIRouter, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
-from fastapi.responses import FileResponse
+    APIRouter, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect,
+    status as http_status)
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db
@@ -410,22 +414,202 @@ def get_board(
 _read_board = coalesced_read(get_board)
 
 
+# --- Serialized-payload cache for GET /board --------------------------------
+#
+# ``get_board`` costs seconds on a 1,600-card board, and returning a plain ``dict`` from an
+# ``async def`` route pushes FastAPI's ``jsonable_encoder`` + ``json.dumps`` of ~8 MB onto the
+# event loop — the half of the dashboard CPU burn that stalled every other request and the WS
+# tail. A hit here serves pre-encoded bytes for the board's current ``task_events`` watermark;
+# a miss computes and encodes on the threadpool and caches the bytes.
+#
+# Freshness: ``hermes_cli.kanban_db`` pairs every board mutation with ``_append_event``, so
+# ``MAX(task_events.id)`` — the cursor the ``/events`` WS tail already pushes to tabs — moves
+# whenever anything the board renders changes. The TTL is a safety net for an out-of-band write
+# (hand-edited DB, restored file) that emitted no event; it must stay long, because an idle
+# board emits no events to invalidate it and a short TTL would re-read a large board on a timer.
+_BOARD_CACHE_MAX_ENTRIES = 4
+_BOARD_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_BOARD_CACHE_TTL_SECONDS = 300.0
+
+
+@dataclass(frozen=True)
+class _BoardCacheEntry:
+    """One serialized board payload, valid while ``event_id`` is the board's watermark."""
+
+    event_id: int
+    etag: str          # opaque validator, quoted on the wire as ``W/<etag>``
+    body: bytes
+    stored_at: float   # ``time.monotonic()``
+
+
+# Insertion-ordered: the oldest entry is evicted first, so a tenant filter toggled once
+# cannot push the plain board view out. Both limits are checked on every store.
+_BOARD_CACHE: dict[tuple, _BoardCacheEntry] = {}
+_BOARD_CACHE_LOCK = threading.Lock()
+# Per-key recompute locks: ``(loop, lock)`` so a lock is never reused across event loops
+# (a TestClient or a respawned loop must not inherit a lock bound to a closed one).
+_BOARD_KEY_LOCKS: dict[tuple, tuple[Any, asyncio.Lock]] = {}
+
+# Observability: real recomputes/hits since process start. The load test and the regression
+# tests read these to prove a cache hit served the bytes without re-reading the board.
+_BOARD_COMPUTE_COUNT = 0
+_BOARD_HIT_COUNT = 0
+
+
+def _board_cache_key(
+    board: Optional[str], tenant: Optional[str], include_archived: bool,
+    workflow_template_id: Optional[str], current_step_key: Optional[str],
+) -> tuple:
+    """Cache identity: the board's DB file plus every filter that changes the payload."""
+    return (
+        str(kanban_db.kanban_db_path(board)),
+        tenant or "",
+        bool(include_archived),
+        workflow_template_id or "",
+        current_step_key or "",
+    )
+
+
+def _board_etag(key: tuple, event_id: int) -> str:
+    """Validator for one (filters, watermark) pair: changes whenever either does."""
+    digest = hashlib.sha256(
+        "\x1f".join(str(part) for part in key).encode("utf-8", "surrogateescape")
+    ).hexdigest()[:16]
+    return f'"{event_id}-{digest}"'
+
+
+def _if_none_match(request: Request) -> set[str]:
+    """Client validators, ``W/`` stripped so a weak tag still short-circuits."""
+    return {tag.strip().removeprefix("W/") for tag in request.headers.get("if-none-match", "").split(",")}
+
+
+def _board_watermark(board: Optional[str]) -> Optional[int]:
+    """``MAX(task_events.id)`` for the board; ``None`` when the DB cannot be read.
+
+    ``None`` is a cache miss, never a hit: a board that cannot be probed must fall through
+    to the ordinary read, which reports its own error (or init_db's success) exactly as before.
+    """
+    try:
+        with closing(kbc.connect(board=board)) as conn:
+            row = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events").fetchone()
+    except Exception as exc:
+        log.debug("board watermark probe failed for %r: %s", board, exc)
+        return None
+    return int(row[0]) if row is not None else None
+
+
+def _board_cache_lookup(key: tuple, board: Optional[str]) -> Optional[_BoardCacheEntry]:
+    """Return the cached payload when the board is unchanged, else ``None``.
+
+    One indexed aggregate on the board DB — this is the whole cost of a hit.
+    """
+    watermark = _board_watermark(board)
+    if watermark is None:
+        return None
+    entry = _BOARD_CACHE.get(key)
+    if entry is None or entry.event_id != watermark:
+        return None
+    if time.monotonic() - entry.stored_at > _BOARD_CACHE_TTL_SECONDS:
+        return None
+    return entry
+
+
+def _board_payload_store(key: tuple, payload: dict) -> _BoardCacheEntry:
+    """Encode *payload* to wire bytes (call on the threadpool) and cache them.
+
+    ``json.dumps`` takes the raw payload — measured at 0.34 s for the live 8.4 MB board, while
+    FastAPI's ``jsonable_encoder`` pass that used to run first costs 3.25 s for byte-identical
+    output (the payload is already primitives). The encoder is kept as a fallback so a future
+    non-JSON value (datetime, Enum, UUID) still serialises exactly as the old route did.
+    """
+    global _BOARD_COMPUTE_COUNT
+    event_id = int(payload.get("latest_event_id") or 0)
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        encoded = json.dumps(
+            jsonable_encoder(payload), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    body = encoded.encode("utf-8")
+    entry = _BoardCacheEntry(
+        event_id=event_id, etag=_board_etag(key, event_id), body=body, stored_at=time.monotonic())
+    with _BOARD_CACHE_LOCK:
+        _BOARD_COMPUTE_COUNT += 1
+        _BOARD_CACHE.pop(key, None)   # re-insert so this key becomes the newest entry
+        _BOARD_CACHE[key] = entry
+        total = sum(len(e.body) for e in _BOARD_CACHE.values())
+        while len(_BOARD_CACHE) > 1 and (
+            len(_BOARD_CACHE) > _BOARD_CACHE_MAX_ENTRIES or total > _BOARD_CACHE_MAX_BYTES
+        ):
+            oldest = next(iter(_BOARD_CACHE))   # insertion order == age
+            total -= len(_BOARD_CACHE.pop(oldest).body)
+    return entry
+
+
+def _board_key_lock(key: tuple) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    slot = _BOARD_KEY_LOCKS.get(key)
+    if slot is None or slot[0] is not loop:
+        slot = _BOARD_KEY_LOCKS[key] = (loop, asyncio.Lock())
+    return slot[1]
+
+
+async def _board_cached_payload(key: tuple, **params: Any) -> tuple[_BoardCacheEntry, bool]:
+    """Return ``(entry, was_hit)``; at most one recompute per (filters, watermark) burst.
+
+    Concurrent readers of an unchanged board share one payload: the first misses and
+    computes off-loop, the rest observe the stored entry after the per-key lock.
+    """
+    entry = await asyncio.to_thread(_board_cache_lookup, key, params["board"])
+    if entry is not None:
+        return entry, True
+    async with _board_key_lock(key):
+        # Re-check inside the lock: a burst that arrived while the first reader was
+        # computing must not each recompute the board.
+        entry = await asyncio.to_thread(_board_cache_lookup, key, params["board"])
+        if entry is not None:
+            return entry, True
+        payload = await _read_board(**params)
+        entry = await asyncio.to_thread(_board_payload_store, key, payload)
+        return entry, False
+
+
 @router.get("/board")
 async def get_board_endpoint(
+    request: Request,
     tenant: Optional[str] = Query(None, description="Filter to a single tenant"),
     include_archived: bool = Query(False),
     board: Optional[str] = _BOARD_Q,
     workflow_template_id: Optional[str] = Query(None, description="Restrict to tasks using this workflow template id"),
     current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key"),
 ):
-    # Resolve selection before keying so a board switch cannot join an older read.
-    return await _read_board(
-        tenant=tenant,
-        include_archived=include_archived,
-        board=board or kanban_db.get_current_board(),
-        workflow_template_id=workflow_template_id,
-        current_step_key=current_step_key,
+    """Full board grouped by status column; omitting ``board`` uses the active board
+    (``HERMES_KANBAN_BOARD`` env → on-disk ``current`` pointer → ``default``).
+
+    Served from the serialized payload cache as pre-encoded bytes (``304`` when the caller's
+    ``If-None-Match`` still matches), so neither a repeat read nor the JSON encoding runs on
+    the event loop.
+    """
+    global _BOARD_HIT_COUNT
+    # Resolve selection before keying so a board switch cannot join an older read, and so a
+    # malformed/unknown slug keeps answering 400/404 instead of failing inside the cache key.
+    resolved = _resolve_board(board) or kanban_db.get_current_board()
+    key = _board_cache_key(resolved, tenant, include_archived, workflow_template_id, current_step_key)
+    entry, hit = await _board_cached_payload(
+        key, tenant=tenant, include_archived=include_archived, board=resolved,
+        workflow_template_id=workflow_template_id, current_step_key=current_step_key,
     )
+    if hit:
+        _BOARD_HIT_COUNT += 1
+    headers = {
+        "ETag": f"W/{entry.etag}",
+        # The bytes change whenever the board does, so a browser must revalidate every time —
+        # and then pays a 304 instead of ~8 MB over a slow link.
+        "Cache-Control": "private, no-cache",
+        "X-Board-Cache": "hit" if hit else "miss",
+    }
+    if {entry.etag, "*"} & _if_none_match(request):
+        return Response(status_code=http_status.HTTP_304_NOT_MODIFIED, headers=headers)
+    return Response(content=entry.body, media_type="application/json", headers=headers)
 
 
 # --- GET /tasks/:id ---------------------------------------------------------
