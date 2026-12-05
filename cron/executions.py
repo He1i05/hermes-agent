@@ -6,8 +6,9 @@ match the claim-time fingerprint is not proof of death. A terminal attempt's ver
 (``status``, ``error``, ``outcome_class``) is write-once.
 
 One bounded amendment to that rule (``cron/retry_interrupted.py``): an attempt killed through no
-fault of the job (owner proved gone, or an interruption written by the failure paths) records a
-retry *intent* (``retry_pending``/``retry_at``) in the SAME fenced UPDATE that terminalizes it,
+fault of the job (owner proved gone, an interruption written by the failure paths, or a
+restart-safe worker that never adopted its claim, so nothing ran) records a retry *intent*
+(``retry_pending``/``retry_at``) in the SAME fenced UPDATE that terminalizes it,
 and a later planning pass converts the intent into a schedule amendment. The retry itself is a
 new row (``retry_of``/``attempt``). After that write the only field any caller may still change is
 the intent flag itself — a one-way ``retry_pending 1 -> 0`` when the intent is planned, voided, or
@@ -19,12 +20,13 @@ from __future__ import annotations
 import logging
 import math
 import os
+import random
 import sqlite3
 import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -86,11 +88,23 @@ FIRER_FINISHED_STATES = frozenset({"completed", "failed", "cancelled"})
 # occurrence was not run that tick) and a finished run's receipt was booked ``failed``. One
 # adoption grace, so gateway writes get the same budget as the worker's adoption retry.
 LEDGER_BUSY_TIMEOUT_MS = int(HANDOFF_ADOPTION_GRACE_SECONDS * 1000)
-# The adoption write opens with the LEDGER budget, never a smaller one: e60de0709f's 30 s budget is
-# the guarantee that a handoff transfer waits out an fsync storm, so a dedicated (shorter) adoption
-# timeout would take back exactly what that fix added. The retry deadline below stays the ceiling's
-# lock term; it bounds the number of attempts, not how long one attempt may wait.
-_ADOPTION_BUSY_TIMEOUT_MS = max(int(ADOPTION_LOCK_RETRY_BUDGET_SECONDS * 1000), LEDGER_BUSY_TIMEOUT_MS)
+# The adoption write's OWN connection budget, deliberately SHORTER than the retry budget below:
+# one attempt must be able to end INSIDE the deadline, or the loop never gets to retry the whole
+# compare-and-set. 2026-12-05 showed why the old value was wrong — it was the ledger's 30 s wait,
+# i.e. 2x the 15 s deadline, so a single busy-handler-absorbed storm expired the budget before the
+# first raise was even inspected: ``attempts=1, elapsed=30.36 s, "still locked after 15s"`` and one
+# occurrence (job 449e460297d3) was never adopted. Half the budget is the ceiling that keeps at
+# least two full attempts (and, at 5 s, three) inside it; 5 s is also ``open_db``'s default, so a
+# lone attempt still rides out a short fsync storm while leaving room for the retries behind it.
+ADOPTION_ATTEMPT_BUSY_TIMEOUT_MS = 5000
+# What a claim whose restart-safe worker NEVER adopted is owed: a re-pick signal stamped in the
+# same fenced UPDATE that terminalizes it (``finish_execution``), one handoff grace after the
+# failure so a saturated host has a moment to drain. Before this, that failure lane wrote
+# ``retry_pending=0`` and the retry planner — which only reads ``retry_pending=1`` — could never
+# see the row, so the occurrence was structurally unretryable (the 2026-12-05 10:45Z slot).
+# The instant is not a retry DECISION: the planner's own gates (per-job ``retry`` policy, R1-R3)
+# still accept or refuse the intent, logging why when they refuse.
+ADOPTION_REPICK_DELAY_SECONDS = 30.0
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
 
@@ -106,8 +120,9 @@ def _connect(busy_timeout_ms: Optional[int] = None) -> sqlite3.Connection:
 
     path = EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
     _ensure_cron_dir(path.parent)
-    # Every connection keeps the lane's ledger budget unless a caller narrows the wait explicitly
-    # (nothing does today: it exists so a test can prove a single connection's timeout).
+    # Every connection keeps the lane's ledger budget unless a caller narrows the wait explicitly:
+    # the adoption write narrows it to ``ADOPTION_ATTEMPT_BUSY_TIMEOUT_MS`` so one contended
+    # attempt cannot consume the whole retry budget (see ``_adoption_write``).
     timeout_ms = LEDGER_BUSY_TIMEOUT_MS if busy_timeout_ms is None else int(busy_timeout_ms)
     return open_db(path, db_label="cron/executions.db", busy_timeout_ms=timeout_ms,
                    synchronous_full=True, initialize=_initialize_schema)
@@ -227,6 +242,21 @@ def _transaction(
         yield conn
 
 
+def _is_adoption_contention(exc: sqlite3.OperationalError) -> bool:
+    """True for SQLITE_BUSY/SQLITE_LOCKED, decided by error code with a message fallback.
+
+    The old test was the substring ``"database is locked"``, which misses SQLITE_LOCKED — SQLite
+    renders it ``database table is locked`` — so the inner loop re-raised a code the outer
+    ``scheduler_adoption`` loop counts as contention. Both layers now agree on the error-code
+    test; the substring stays only as a fallback for an exception built without
+    ``sqlite_errorcode`` (older interpreters, synthesized test doubles).
+    """
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return True
+    return "locked" in str(exc).lower()
+
+
 def _adoption_write(
     sql: str, params: tuple, execution_id: str,
 ) -> Optional[dict[str, Any]]:
@@ -241,36 +271,55 @@ def _adoption_write(
     abort adoption outright, so two workers claiming within a second of each other left one
     execution unadopted and unacknowledged (2026-12-01).
 
-    Two locks defend it, and the second is not redundant:
+    The whole transaction is retried — ``BEGIN IMMEDIATE`` .. UPDATE .. COMMIT — and never
+    resumed: ``_transaction`` opens a NEW connection per attempt and closes it on any error
+    (rolling back through ``with conn:``), so a half-open transaction can never be reused.
 
-    * the connection opens with the ledger's 30 s ``busy_timeout`` — never a shorter one — so a
-      SINGLE attempt waits out an fsync storm instead of giving up at ``open_db``'s 5 s default;
+    Three things bound the wait, and all three are needed:
+
+    * every attempt's connection gets ``ADOPTION_ATTEMPT_BUSY_TIMEOUT_MS`` (5 s) — never the
+      ledger's 30 s — so a handler-absorbed storm consumes one *attempt*, not the budget;
     * ``BEGIN IMMEDIATE`` takes the write lock up front — a deferred read-to-write upgrade
       returns SQLITE_BUSY without consulting the busy handler at all;
-    * the outer retry re-attempts until the same budget expires, which covers the busy codes the
-      handler cannot absorb (a WAL snapshot/SHM contention path) without ever retrying a lost
-      compare-and-set: that is a verdict, not a lock.
+    * the deadline is tested BEFORE an attempt starts (not after it raises), so the attempt that
+      overruns is the last one; backoff doubles from 0.05 s to 1 s with jitter, so workers
+      spawned on one tick do not retry in lockstep. The budget is therefore at most
+      ``ADOPTION_LOCK_RETRY_BUDGET_SECONDS + one attempt``.
+
+    A lost compare-and-set is a verdict, never retried. What the exhausted budget does NOT do
+    here is give up on the occurrence: the row is still ``claimed`` with its handoff pending, so
+    the failure lane's ``finish_execution`` books it ``failed`` with a ``retry_pending`` intent
+    (``ADOPTION_REPICK_DELAY_SECONDS``) and the retry planner re-picks it. That is the hole this
+    write used to leave open — 2026-12-05 wrote ``retry_pending=0`` and lost the slot.
     """
     delay = _ADOPTION_LOCK_RETRY_BASE_SECONDS
     deadline = time.monotonic() + ADOPTION_LOCK_RETRY_BUDGET_SECONDS
-    busy_ms = _ADOPTION_BUSY_TIMEOUT_MS
+    attempts = 0
+    last_error: Optional[sqlite3.OperationalError] = None
     while True:
+        if last_error is not None and time.monotonic() >= deadline:
+            logger.error(
+                "Cron execution %s: adoption write still locked after %.0fs over %d attempt(s); "
+                "leaving the claim for the failure lane to re-pick",
+                execution_id, ADOPTION_LOCK_RETRY_BUDGET_SECONDS, attempts,
+            )
+            raise last_error
+        attempts += 1
         try:
-            with _transaction(immediate=True, busy_timeout_ms=busy_ms) as conn:
+            with _transaction(
+                immediate=True, busy_timeout_ms=ADOPTION_ATTEMPT_BUSY_TIMEOUT_MS,
+            ) as conn:
                 cur = conn.execute(sql, params)
                 if cur.rowcount != 1:
                     return None
                 record = _fetch(conn, execution_id)
         except sqlite3.OperationalError as exc:
-            if "database is locked" not in str(exc).lower():
+            if not _is_adoption_contention(exc):
                 raise
-            if time.monotonic() >= deadline:
-                logger.error(
-                    "Cron execution %s: adoption write still locked after %.0fs; giving up",
-                    execution_id, ADOPTION_LOCK_RETRY_BUDGET_SECONDS,
-                )
-                raise
-            time.sleep(delay)
+            last_error = exc
+            # Equal-ish jitter: the pause is in [delay/2, delay], never longer than the step, so a
+            # contended worker cannot outrun the deadline it was given.
+            time.sleep(delay * (0.5 + random.random() * 0.5))
             delay = min(delay * 2, _ADOPTION_LOCK_RETRY_MAX_SECONDS)
             continue
         _emit_execution_state(record)
@@ -765,6 +814,14 @@ def finish_execution(
     ``cron.retry_interrupted.retry_intent_for`` — written in the SAME UPDATE that terminalizes
     the row, so no terminal row is ever updated afterwards. The ledger writer stays job-free:
     it is handed a decided intent, never a policy.
+
+    The one intent this writer decides itself is the re-pick for a claim a restart-safe worker
+    NEVER adopted (``handoff_pending`` still set at the terminal write, so nothing ran): that
+    occurrence is owed a later attempt whatever the job's policy, and without the stamp it would
+    be structurally invisible to the retry planner, which reads only ``retry_pending=1``
+    (2026-12-05: ``retry_pending=0`` and the 10:45Z slot was lost for good). ``retry_at`` is one
+    ``ADOPTION_REPICK_DELAY_SECONDS`` out; the planner still applies every job-level gate
+    (``retry`` policy, R1-R3) and drops the intent loudly when it refuses.
     """
     now = _hermes_now().isoformat()
     status = "cancelled" if cancelled else ("completed" if success else "failed")
@@ -778,6 +835,19 @@ def finish_execution(
         retry_at = str(retry_intent[0])
     with _transaction() as conn:
         owner = (_PROCESS_ID, os.getpid())
+        if retry_at is None and not success and not cancelled:
+            pending = conn.execute(
+                "SELECT handoff_pending FROM executions WHERE id=? "
+                "AND status IN ('claimed','running') AND process_id=? AND pid=?",
+                (execution_id, *owner),
+            ).fetchone()
+            if pending is not None and pending[0]:
+                retry_at = (_hermes_now() + timedelta(
+                    seconds=ADOPTION_REPICK_DELAY_SECONDS)).isoformat()
+                logger.error(
+                    "Cron execution %s: claim was never adopted; booking a retry intent at %s "
+                    "instead of losing the occurrence", execution_id, retry_at,
+                )
         cur = conn.execute(
             """UPDATE executions
                SET status=?, finished_at=?, error=?, handoff_pending=0,

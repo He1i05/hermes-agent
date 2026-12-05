@@ -16,8 +16,10 @@ def test_worker_retries_real_busy_before_ack_and_runs_once(tmp_path, monkeypatch
     assert executions.mark_execution_handoff_pending(record["id"])
     real_connect = executions._connect
 
-    def immediate_connection():
-        conn = real_connect()
+    def immediate_connection(busy_timeout_ms=None):
+        # ``_transaction`` passes the attempt's busy timeout positionally; accept it, then force
+        # the wait to zero so the first attempt fails fast and the retry is what must recover.
+        conn = real_connect(busy_timeout_ms)
         conn.execute("PRAGMA busy_timeout=0")
         return conn
 
@@ -174,5 +176,9 @@ def test_exhausted_adoption_past_ack_window_reports_one_failure(tmp_path, monkey
     assert row["started_at"] is None, "the body must never have run"
     assert row["status"] == "failed", row
     assert "before ownership acknowledgement" in (row["error"] or ""), row
+    # The occurrence was owed a re-run: without the intent stamp the retry planner (which reads
+    # only ``retry_pending=1``) could never see this row and the slot was lost for good.
+    assert row["retry_pending"] == 1, row
+    assert row["retry_at"], row
     assert "database is locked" in (record.get("last_error") or ""), record
     assert record.get("fire_claim") is None
