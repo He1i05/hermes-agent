@@ -497,16 +497,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "retention_days": 7,
         "min_interval_hours": 24,
     },
-    # Bounded retention for per-profile caches and checkpoint stores, enforced by
-    # `python3 scripts/profile_retention.py --apply` (dry-run by default). Caches:
-    # evict entries older than max_age_days and, per profile, the oldest eligible
-    # entries until the profile fits max_profile_mb. Checkpoints: always keep the
-    # newest keep_last_projects projects and drop stale/over-ceiling ones. Nothing
-    # younger than the min-age floor is touched, and databases/symlinks/card-owned
-    # scratch are never candidates. See website/docs/user-guide/checkpoints-and-rollback.md.
+    # Bounded retention for per-profile caches, checkpoint stores and the unowned
+    # home-level directories, enforced by `python3 scripts/profile_retention.py --apply`
+    # (dry-run by default). Caches: evict entries older than max_age_days (probe
+    # HOMEs under cache/scratch: scratch_max_age_days) and, per profile, the oldest
+    # eligible entries until the profile fits max_profile_mb. Checkpoints: always
+    # keep the newest keep_last_projects projects and drop stale/over-ceiling ones.
+    # gc: install stores (live + the newest keep_installs) and unowned throwaway
+    # trees. Nothing younger than the min-age floor is touched; a database keeps its
+    # tree only while it is LIVE. See website/docs/user-guide/checkpoints-and-rollback.md.
     "retention": {
         "caches": {
             "max_age_days": 14,
+            "scratch_max_age_days": 3,
             "min_age_hours": 6,
             "max_profile_mb": 2048,
         },
@@ -515,6 +518,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_age_days": 7,
             "min_keep_hours": 12,
             "max_profile_mb": 500,
+        },
+        "gc": {
+            "keep_installs": 2,
+            "installs_min_age_hours": 6,
+            "throwaway_max_age_days": 3,
+            "throwaway_min_age_hours": 6,
+            "sweep_installs": True,
+            "sweep_throwaways": True,
         },
     },
     # Hard cap (chars) for one auto-loaded context file (SOUL.md, AGENTS.md, CLAUDE.md, .hermes.md,

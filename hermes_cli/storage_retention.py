@@ -12,20 +12,30 @@ Policy (all knobs live under the ``retention:`` config section, see
 
 * caches — evict top-level entries older than ``max_age_days`` (14) and, when a
   profile still exceeds ``max_profile_mb`` (2048), evict the oldest eligible
-  entries until it fits. Nothing younger than ``min_age_hours`` (6) is touched.
+  entries until it fits. ``cache/scratch`` probe homes age faster
+  (``scratch_max_age_days``, 3). Nothing younger than ``min_age_hours`` (6) is
+  touched.
 * checkpoints — always keep the newest ``keep_last_projects`` (5) projects,
   delete projects whose ``last_touch`` is older than ``max_age_days`` (7), and
   when the store exceeds ``max_profile_mb`` (500) drop the oldest remaining
   projects until it fits. Nothing younger than ``min_keep_hours`` (12) is
   dropped by the ceiling.
+* home GC — install stores under ``installs/`` and unowned throwaway trees
+  (``~/tmp-review-*``, ``~/tmp-clones``, ``generation-pool``,
+  ``work/recovery-fix``, registered-out ``hermes-agent/.worktrees``) are swept
+  too; they belong to no profile, so nothing else ever collect them.
 
 Hard exclusions, enforced in both the selection and the executor:
 
-* never a database: ``*.db``, ``*.sqlite``, ``*.sqlite3`` and their
-  ``-wal``/``-shm``/``-journal`` sidecars, nor anything named ``state.db*`` or
-  ``kanban.db*`` (the probe leftovers those names cover are live state);
+* a database is protected only while it is LIVE — at a canonical Hermes path
+  (``profiles/<name>/state.db*``, ``kanban.db*``), carrying a live database's
+  ``(dev, ino)``, or held open by a running process. A copy of a live database
+  inside a probe HOME or restore dir is NOT live: it ages out on the directory
+  mtime like any other cache content. (Before this rule every temp HOME was
+  immortal and the per-profile ceiling freed nothing.)
 * never a symlink, and never a path whose real location escapes the profile
   directory (``lstat`` only — ``os.walk(followlinks=False)`` when measuring);
+* never a directory that IS a profile HOME;
 * never a cache entry named after a kanban card that is not ``done`` or
   ``archived`` — a blocked/todo/running card may still need its scratch. The
   card id (``t_`` + 8 hex) is matched as a delimited token anywhere in the
@@ -50,6 +60,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import time
 from typing import Iterable, Mapping, Sequence
 
@@ -58,6 +69,14 @@ CHECKPOINTS_DIRNAME = "checkpoints"
 # ``cache/scratch`` is the directory probe HOMEs leak into; its children are the
 # units to age out, not the directory itself (its mtime tracks every write).
 CACHE_EXPANDED_DIRS = frozenset({"scratch"})
+INSTALLS_DIRNAME = "installs"
+HERMES_CHECKOUT_DIRNAME = "hermes-agent"
+# Top-of-home trees nothing owns: every probe/review/restore run leaves one
+# behind. Globs match basenames under the user's home; the bare paths are
+# relative to the Hermes home.
+THROWAWAY_HOME_GLOBS = ("tmp-review-*", "tmp-clones")
+THROWAWAY_HERMES_DIRS = ("generation-pool", "work/recovery-fix")
+WORKTREES_DIRNAME = ".worktrees"
 _DB_BASES = (".db", ".sqlite", ".sqlite3")
 _DB_SIDECARS = ("-wal", "-shm", "-journal")
 _DB_NAME_PREFIXES = ("state.db", "kanban.db")
@@ -78,6 +97,29 @@ class CachePolicy:
     max_age_days: float = 14.0
     min_age_hours: float = 6.0
     max_bytes: int = 2048 * 1024 * 1024
+    # ``cache/scratch`` holds probe HOMEs, not fetched pages: they are worthless
+    # the moment the probe ends, so they age out far sooner. 0 = follow
+    # ``max_age_days``.
+    scratch_max_age_days: float = 3.0
+
+
+@dataclass(frozen=True)
+class HomeGcPolicy:
+    """Knobs for the home-level sweeps (``retention.gc`` in ``config.yaml``).
+
+    ``keep_installs`` newest install stores plus every LIVE store are kept
+    unconditionally; the rest go once they are ``installs_min_age_hours`` old.
+    Throwaway trees go once they are ``throwaway_min_age_days`` old (and never
+    younger than ``throwaway_min_age_hours``), which keeps a review/clone dir a
+    concurrent worker is still writing to.
+    """
+
+    keep_installs: int = 2
+    installs_min_age_hours: float = 6.0
+    throwaway_min_age_days: float = 3.0
+    throwaway_min_age_hours: float = 6.0
+    sweep_installs: bool = True
+    sweep_throwaways: bool = True
 
 
 @dataclass(frozen=True)
@@ -95,6 +137,24 @@ class CacheEntry:
     path: Path
     size: int
     mtime: float
+    # True for a ``cache/scratch`` child: those age on ``scratch_max_age_days``.
+    scratch: bool = False
+
+
+@dataclass(frozen=True)
+class LiveDatabases:
+    """The identity of the databases that are actually live on this host.
+
+    ``identities`` are ``(st_dev, st_ino)`` pairs of every canonical live
+    database and of every database a running process has open or mapped, so a
+    hardlink/copy sharing the inode is still recognised. ``paths`` are the
+    realpaths of the canonical live files; ``profile_homes`` the realpaths of
+    the profile directories themselves (never a legitimate cache entry).
+    """
+
+    identities: frozenset[tuple[int, int]] = frozenset()
+    paths: frozenset[str] = frozenset()
+    profile_homes: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -132,6 +192,19 @@ class ProfileReport:
 
 
 @dataclass(frozen=True)
+class HomeGcReport:
+    """Outcome of the home-level sweeps (install stores, unowned throwaways)."""
+
+    dry_run: bool
+    installs_before: int = 0
+    installs_removed: int = 0
+    throwaways_removed: int = 0
+    removed_bytes: int = 0
+    live_installs: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class RunReport:
     dry_run: bool
     manifest: str
@@ -139,6 +212,11 @@ class RunReport:
     cache_policy: CachePolicy = CachePolicy()
     checkpoint_policy: CheckpointPolicy = CheckpointPolicy()
     errors: tuple[str, ...] = field(default_factory=tuple)
+    home_gc: HomeGcReport | None = None
+
+    @property
+    def home_removed(self) -> int:
+        return self.home_gc.removed_bytes if self.home_gc is not None else 0
 
     @property
     def cache_removed(self) -> int:
@@ -174,10 +252,127 @@ def is_database_name(name: str) -> bool:
 
 
 def tree_contains_database(path: Path) -> bool:
-    """True when any file in the tree is a database/sidecar name (names only, no follow)."""
+    """True when any file in the tree carries a database/sidecar name.
+
+    Only the fail-closed fallback uses this (no live-database inventory was
+    supplied). The production decision is :func:`tree_holds_live_database`: a
+    name alone is not evidence that a database is live.
+    """
     for current, _dirs, files in os.walk(path, followlinks=False):
         for name in files:
             if is_database_name(name):
+                return True
+    return False
+
+
+def _canonical_database_paths(hermes_home: Path, profile_dirs: Sequence[Path]) -> list[Path]:
+    """The paths a live database may occupy: each profile's state.db and the board's."""
+    bases = [hermes_home / "kanban.db"]
+    bases.extend(profile / "state.db" for profile in profile_dirs)
+    out: list[Path] = []
+    for base in bases:
+        out.append(base)
+        out.extend(base.with_name(base.name + sidecar) for sidecar in _DB_SIDECARS)
+    return out
+
+
+def _live_process_paths(proc_root: Path) -> Iterable[str]:
+    """Absolute paths a live process holds: cwd/root/exe, every fd, every mapping."""
+    for pid_dir in _children(proc_root):
+        if not pid_dir.name.isdigit():
+            continue
+        for direct in ("cwd", "exe", "root"):
+            try:
+                yield os.readlink(pid_dir / direct)
+            except OSError:
+                continue
+        try:
+            fds = list((pid_dir / "fd").iterdir())
+        except OSError:
+            fds = []
+        for fd in fds:
+            try:
+                yield os.readlink(fd)
+            except OSError:
+                continue
+        try:
+            maps = (pid_dir / "maps").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in maps.splitlines():
+            parts = line.split(None, 5)
+            if len(parts) == 6 and parts[5].startswith("/"):
+                yield parts[5]
+
+
+def open_database_identities(
+    *,
+    proc_root: Path = Path("/proc"),
+    within: Path | None = None,
+) -> frozenset[tuple[int, int]]:
+    """``(st_dev, st_ino)`` of every database a live process has open or mapped.
+
+    ``within`` restricts the sweep to paths under that root, so a run that
+    scans one Hermes home never touches another's files.
+    """
+    root_real = os.path.realpath(within) if within is not None else None
+    found: set[tuple[int, int]] = set()
+    for linked in _live_process_paths(proc_root):
+        if not is_database_name(Path(linked).name):
+            continue
+        if root_real is not None and _below_root(linked, root_real) is None:
+            continue
+        try:
+            st = os.stat(linked)
+        except OSError:
+            continue
+        found.add((st.st_dev, st.st_ino))
+    return frozenset(found)
+
+
+def live_database_inventory(
+    hermes_home: Path,
+    profile_dirs: Sequence[Path],
+    *,
+    proc_root: Path = Path("/proc"),
+) -> LiveDatabases:
+    """Identity of the live databases: canonical paths, their inodes, open holders.
+
+    A probe HOME's ``state.db`` copy matches none of these and therefore ages
+    out on its directory mtime like any other cache content.
+    """
+    paths: set[str] = set()
+    identities: set[tuple[int, int]] = set()
+    for db in _canonical_database_paths(hermes_home, profile_dirs):
+        paths.add(os.path.realpath(db))
+        try:
+            st = os.stat(db)
+        except OSError:
+            continue
+        identities.add((st.st_dev, st.st_ino))
+    if proc_root.is_dir():
+        identities |= open_database_identities(proc_root=proc_root, within=hermes_home)
+    return LiveDatabases(
+        identities=frozenset(identities),
+        paths=frozenset(paths),
+        profile_homes=frozenset(os.path.realpath(p) for p in profile_dirs),
+    )
+
+
+def tree_holds_live_database(path: Path, live: LiveDatabases) -> bool:
+    """True when a file in the tree IS a live database (identity or canonical path)."""
+    for current, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            candidate = os.path.join(current, name)
+            try:
+                st = os.lstat(candidate)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if (st.st_dev, st.st_ino) in live.identities:
+                return True
+            if live.paths and os.path.realpath(candidate) in live.paths:
                 return True
     return False
 
@@ -193,16 +388,33 @@ def card_id_from_name(name: str) -> str | None:
     return f"t_{match.group(1)}" if match else None
 
 
+def _is_live_database_file(st: os.stat_result, path: Path, live: LiveDatabases | None) -> bool:
+    """True when ``path`` is a database AND it is live (name-only fails closed)."""
+    if not is_database_name(path.name):
+        return False
+    if live is None:
+        return True  # no inventory supplied: every named database stays protected
+    if (st.st_dev, st.st_ino) in live.identities:
+        return True
+    return bool(live.paths) and os.path.realpath(path) in live.paths
+
+
 def protected_reason(
     path: Path,
     root: Path,
     *,
     live_card_ids: frozenset[str] | None,
+    live_databases: LiveDatabases | None = None,
 ) -> str | None:
     """Why ``path`` must never be removed, or None when it is eligible.
 
     ``live_card_ids=None`` means the board could not be read: every card-named
     entry is then protected (fail closed, never guess about a live run).
+
+    ``live_databases`` is the host's live-database inventory. A database NAME
+    is not a reason to keep a tree — only a live database is (canonical path,
+    matching inode, or an open holder). When the inventory is None the check
+    fails closed to the old name-only behaviour.
     """
     name = path.name
     try:
@@ -211,17 +423,23 @@ def protected_reason(
         return "unreadable"
     if stat.S_ISLNK(st.st_mode):
         return "symlink"
-    if is_database_name(name):
-        return "database"
-    if stat.S_ISDIR(st.st_mode) and tree_contains_database(path):
-        return "contains database"
     try:
         real = Path(os.path.realpath(path))
         real_root = Path(os.path.realpath(root))
-        if real != real_root and real_root not in real.parents:
-            return "escapes profile directory"
     except (OSError, ValueError):
         return "unresolvable path"
+    if real != real_root and real_root not in real.parents:
+        return "escapes profile directory"
+    if live_databases is not None and str(real) in live_databases.profile_homes:
+        return "profile home"
+    if _is_live_database_file(st, path, live_databases):
+        return "live database"
+    if stat.S_ISDIR(st.st_mode):
+        if live_databases is None:
+            if tree_contains_database(path):
+                return "contains database"
+        elif tree_holds_live_database(path, live_databases):
+            return "contains live database"
     card = card_id_from_name(name)
     if card is not None and (live_card_ids is None or card in live_card_ids):
         return "open kanban card"
@@ -258,6 +476,13 @@ def _age_hours(mtime: float, now: float) -> float:
     return (now - mtime) / 3600.0
 
 
+def _max_age_days(entry: CacheEntry, policy: CachePolicy) -> float:
+    """Age window for one entry: ``cache/scratch`` probes expire sooner."""
+    if entry.scratch and policy.scratch_max_age_days > 0:
+        return policy.scratch_max_age_days
+    return policy.max_age_days
+
+
 def cache_entries(cache_dir: Path) -> list[CacheEntry]:
     """Top-level cache entries, with ``scratch/`` expanded one level."""
     if not cache_dir.is_dir():
@@ -266,10 +491,16 @@ def cache_entries(cache_dir: Path) -> list[CacheEntry]:
     for child in _children(cache_dir):
         if child.name in CACHE_EXPANDED_DIRS and child.is_dir() and not child.is_symlink():
             for grandchild in _children(child):
-                out.append(_cache_entry(grandchild))
+                entry = _cache_entry(grandchild)
+                if entry is not None:
+                    out.append(CacheEntry(
+                        path=entry.path, size=entry.size, mtime=entry.mtime, scratch=True,
+                    ))
         else:
-            out.append(_cache_entry(child))
-    return [e for e in out if e is not None]
+            entry = _cache_entry(child)
+            if entry is not None:
+                out.append(entry)
+    return out
 
 
 def _children(directory: Path) -> list[Path]:
@@ -313,12 +544,14 @@ def select_cache_evictions(
     victims: list[Decision] = []
     chosen: set[str] = set()
 
-    if policy.max_age_days > 0:
-        for entry in eligible:
-            if _age_hours(entry.mtime, now) <= policy.max_age_days * 24:
-                continue
-            victims.append(_decision(entry, f"older than {policy.max_age_days:g} days"))
-            chosen.add(str(entry.path))
+    for entry in eligible:
+        max_age_days = _max_age_days(entry, policy)
+        if max_age_days <= 0:
+            continue
+        if _age_hours(entry.mtime, now) <= max_age_days * 24:
+            continue
+        victims.append(_decision(entry, f"older than {max_age_days:g} days"))
+        chosen.add(str(entry.path))
 
     remaining = total_before - sum(v.size for v in victims)
     if policy.max_bytes > 0:
@@ -421,13 +654,17 @@ def _plan_cache(
     live_card_ids: frozenset[str] | None,
     policy: CachePolicy,
     now: float,
+    live_databases: LiveDatabases | None = None,
 ) -> tuple[list[Decision], int]:
     cache_dir = profile_dir / CACHE_DIRNAME
     entries = cache_entries(cache_dir)
     protected = frozenset(
         str(entry.path)
         for entry in entries
-        if protected_reason(entry.path, profile_dir, live_card_ids=live_card_ids)
+        if protected_reason(
+            entry.path, profile_dir,
+            live_card_ids=live_card_ids, live_databases=live_databases,
+        )
     )
     victims, before, _after = select_cache_evictions(entries, policy, now=now, protected=protected)
     return victims, before
@@ -614,6 +851,7 @@ def _append_manifest(manifest: Path, lines: Iterable[str]) -> None:
 def policy_line(cache_policy: CachePolicy, checkpoint_policy: CheckpointPolicy) -> str:
     return (
         f"caches[max_age_days={cache_policy.max_age_days:g}, "
+        f"scratch_max_age_days={cache_policy.scratch_max_age_days:g}, "
         f"min_age_hours={cache_policy.min_age_hours:g}, "
         f"max_profile_mb={cache_policy.max_bytes // (1024 * 1024)}]; "
         f"checkpoints[keep_last_projects={checkpoint_policy.keep_last_projects}, "
@@ -632,27 +870,43 @@ def run_retention(
     manifest_path: Path,
     kanban_db: Path | None = None,
     now: float | None = None,
+    hermes_home: Path | None = None,
+    home_policy: HomeGcPolicy | None = None,
+    home: Path | None = None,
+    repo_root: Path | None = None,
+    proc_root: Path = Path("/proc"),
 ) -> RunReport:
     """Plan and (unless ``dry_run``) execute retention across every profile.
 
     Writes ``manifest_path`` with the planned removals BEFORE deleting anything,
     then appends one ``removed``/``failed``/``skipped`` line per path and a
     totals line. Safe to re-run: a second pass plans nothing new.
+
+    ``hermes_home`` (default: the profiles root's parent) anchors the LIVE
+    database inventory — only the canonical ``profiles/<name>/state.db`` and
+    ``kanban.db`` files, plus what a running process holds open, keep a
+    database copy alive; every probe HOME's copy ages out on its mtime.
+    ``home_policy`` additionally sweeps the unowned home-level directories
+    (install stores, throwaway trees) that no profile owns.
     """
     now = time.time() if now is None else now
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
+    hermes_home = hermes_home or profiles_root.parent
     live_card_ids = open_card_ids(kanban_db) if kanban_db is not None else None
     profiles = sorted(
         p for p in _children(profiles_root)
         if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
     )
+    live_databases = live_database_inventory(hermes_home, profiles, proc_root=proc_root)
 
     plan: list[tuple[str, str, Decision]] = []
     cache_before: dict[str, int] = {}
     checkpoint_before: dict[str, int] = {}
     stores: dict[str, Path] = {}
     for profile_dir in profiles:
-        cache_victims, cache_total = _plan_cache(profile_dir, live_card_ids, cache_policy, now)
+        cache_victims, cache_total = _plan_cache(
+            profile_dir, live_card_ids, cache_policy, now, live_databases,
+        )
         checkpoint_victims, checkpoint_total, store = _plan_checkpoints(
             profile_dir, checkpoint_policy, now
         )
@@ -693,6 +947,19 @@ def run_retention(
                 plan, profile, stores[profile], manifest_path, removed, failures
             )
 
+    home_report = None
+    if home_policy is not None:
+        home_report = run_home_gc(
+            hermes_home,
+            policy=home_policy,
+            dry_run=dry_run,
+            manifest_path=manifest_path,
+            home=home,
+            repo_root=repo_root,
+            now=now,
+            proc_root=proc_root,
+        )
+
     reports: list[ProfileReport] = []
     cache_removed = checkpoint_removed = removed_count = 0
     for profile_dir in profiles:
@@ -721,15 +988,20 @@ def run_retention(
 
     _append_manifest(manifest_path, [
         f"# totals: cache_removed={cache_removed} checkpoint_removed={checkpoint_removed} "
+        f"home_removed={home_report.removed_bytes if home_report else 0} "
         f"paths={len(plan)} executed={removed_count}"
     ])
+    errors = [line for lines in failures.values() for line in lines]
+    if home_report is not None:
+        errors.extend(home_report.errors)
     return RunReport(
         dry_run=dry_run,
         manifest=str(manifest_path),
         profiles=tuple(reports),
         cache_policy=cache_policy,
         checkpoint_policy=checkpoint_policy,
-        errors=tuple(line for lines in failures.values() for line in lines),
+        errors=tuple(errors),
+        home_gc=home_report,
     )
 
 
@@ -746,8 +1018,8 @@ def format_report(report: RunReport) -> str:
         )
         if report.cache_policy.max_bytes and profile.cache_after > report.cache_policy.max_bytes:
             lines.append(
-                "    over cache ceiling: every remaining entry is protected (database, symlink,"
-                " open card) or younger than min_age_hours"
+                "    over cache ceiling: every remaining entry is protected (live database,"
+                " symlink, open card) or younger than min_age_hours"
             )
         if report.checkpoint_policy.max_bytes and profile.checkpoint_after > report.checkpoint_policy.max_bytes:
             lines.append(
@@ -756,16 +1028,321 @@ def format_report(report: RunReport) -> str:
             )
         for error in profile.errors:
             lines.append(f"    ERROR: {error}")
+    home = report.home_gc
+    if home is not None:
+        verb = "would remove" if report.dry_run else "removed"
+        lines.append(
+            f"  home gc: installs {_mb(home.installs_before)} MB, {len(home.live_installs)} live store(s)"
+            f" {verb} {home.installs_removed}, throwaways {verb} {home.throwaways_removed}"
+            f" ({_mb(home.removed_bytes)} MB)"
+        )
+        for error in home.errors:
+            lines.append(f"    ERROR: {error}")
     lines.append(
         f"  total: cache {_mb(report.cache_removed)} MB + checkpoints "
-        f"{_mb(report.checkpoint_removed)} MB = "
-        f"{_mb(report.cache_removed + report.checkpoint_removed)} MB"
+        f"{_mb(report.checkpoint_removed)} MB + home gc {_mb(report.home_removed)} MB = "
+        f"{_mb(report.cache_removed + report.checkpoint_removed + report.home_removed)} MB"
     )
     return "\n".join(lines)
 
 
 def _mb(value: int) -> int:
     return round(value / (1024 * 1024))
+
+
+# ---------------------------------------------------------------------------
+# Home-level GC: install stores, unowned throwaways, registered worktrees
+# ---------------------------------------------------------------------------
+
+def _below_root(path: str, root_real: str) -> str | None:
+    """First path component of ``path`` when it lives under ``root_real``.
+
+    The string prefix is checked first so a ``/proc`` sweep never resolves (or
+    stats) a path outside the tree it is asking about.
+    """
+    if not path:
+        return None
+    path = path.removesuffix(" (deleted)")
+    if not path.startswith(root_real + os.sep):
+        return None
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
+    if real == root_real or not real.startswith(root_real + os.sep):
+        return None
+    return real[len(root_real) + 1 :].split(os.sep, 1)[0]
+
+
+def _symlinks_under(root: Path, max_depth: int = 3) -> Iterable[str]:
+    """Paths of symlinks within ``max_depth`` of ``root`` (never followed)."""
+    if not root.is_dir():
+        return
+    base_depth = len(root.parts)
+    for current, dirs, files in os.walk(root, followlinks=False):
+        here = Path(current)
+        if len(here.parts) - base_depth >= max_depth:
+            dirs[:] = []
+        for name in files + dirs:
+            candidate = here / name
+            if candidate.is_symlink():
+                yield str(candidate)
+
+
+def live_install_stores(
+    installs_root: Path,
+    hermes_home: Path,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> frozenset[str]:
+    """Store names a live process maps/holds, a symlink points into, or this process runs from."""
+    root_real = os.path.realpath(installs_root)
+    names: set[str] = set()
+    # This process's own installation (sys.prefix / sys.path): the strongest
+    # signal, and the only one left when /proc is unreadable.
+    for entry in (sys.prefix, sys.exec_prefix, sys.base_prefix, *sys.path):
+        name = _below_root(os.path.realpath(entry), root_real) if entry else None
+        if name:
+            names.add(name)
+    for linked in _live_process_paths(proc_root):
+        name = _below_root(linked, root_real)
+        if name:
+            names.add(name)
+    for link in _symlinks_under(hermes_home):
+        try:
+            target = os.readlink(link)
+        except OSError:
+            continue
+        name = _below_root(target, root_real)
+        if name:
+            names.add(name)
+    return frozenset(names)
+
+
+def registered_worktree_paths(repo_root: Path) -> frozenset[str] | None:
+    """Realpaths of the worktrees git has registered; None when git cannot answer."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=_GIT_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return frozenset(
+        os.path.realpath(line[len("worktree "):].strip())
+        for line in proc.stdout.splitlines()
+        if line.startswith("worktree ")
+    )
+
+
+def prune_git_worktrees(repo_root: Path) -> None:
+    """Drop git's administrative entries for worktree dirs that no longer exist."""
+    subprocess.run(
+        ["git", "-C", str(repo_root), "worktree", "prune"],
+        capture_output=True, text=True, timeout=_GIT_TIMEOUT, check=False,
+    )
+
+
+def select_install_evictions(
+    stores: Sequence[CacheEntry],
+    policy: HomeGcPolicy,
+    *,
+    now: float,
+    live: frozenset[str] = frozenset(),
+) -> list[Decision]:
+    """Superseded install stores: keep LIVE ones plus the ``keep_installs`` newest."""
+    ordered = sorted(stores, key=lambda e: (e.mtime, e.path.name), reverse=True)
+    keep = {entry.path.name for entry in ordered[: max(0, policy.keep_installs)]}
+    keep |= set(live)
+    victims: list[Decision] = []
+    for entry in ordered:
+        if entry.path.name in keep:
+            continue
+        if entry.size <= 0:
+            continue
+        if _age_hours(entry.mtime, now) < policy.installs_min_age_hours:
+            continue
+        victims.append(_decision(
+            entry,
+            f"superseded install store (keeping {len(keep)} live/newest stores)",
+        ))
+    return victims
+
+
+def select_throwaway_evictions(
+    entries: Sequence[CacheEntry],
+    policy: HomeGcPolicy,
+    *,
+    now: float,
+) -> list[Decision]:
+    """Unowned trees past ``throwaway_min_age_days``, never one still being written."""
+    victims: list[Decision] = []
+    for entry in entries:
+        age = _age_hours(entry.mtime, now)
+        if age < policy.throwaway_min_age_hours:
+            continue
+        if policy.throwaway_min_age_days > 0 and age <= policy.throwaway_min_age_days * 24:
+            continue
+        if entry.size <= 0:
+            continue
+        victims.append(_decision(entry, "unowned throwaway directory"))
+    return victims
+
+
+def _home_gc_entries(paths: Iterable[Path], root: Path) -> list[CacheEntry]:
+    """Top-level entries under ``root`` that are real directories, never symlinks."""
+    out: list[CacheEntry] = []
+    for path in paths:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        real = Path(os.path.realpath(path))
+        if real != Path(os.path.realpath(root)):
+            try:
+                real.relative_to(Path(os.path.realpath(root)))
+            except ValueError:
+                continue
+        out.append(CacheEntry(path=path, size=path_bytes(path), mtime=st.st_mtime))
+    return out
+
+
+def _throwaway_entries(home: Path, hermes_home: Path) -> list[CacheEntry]:
+    entries: list[CacheEntry] = []
+    for pattern in THROWAWAY_HOME_GLOBS:
+        entries.extend(_home_gc_entries(sorted(home.glob(pattern)), home))
+    for relative in THROWAWAY_HERMES_DIRS:
+        candidate = hermes_home / relative
+        entries.extend(_home_gc_entries([candidate], hermes_home))
+    return entries
+
+
+def _worktree_entries(repo_root: Path) -> tuple[list[CacheEntry], bool]:
+    """Unregistered dirs under ``<repo>/.worktrees``; second value is "safe to plan"."""
+    root = repo_root / WORKTREES_DIRNAME
+    if not root.is_dir():
+        return [], False
+    registered = registered_worktree_paths(repo_root)
+    if registered is None:
+        return [], False  # git cannot answer: never guess about a worktree
+    candidates = [
+        child for child in _children(root)
+        if os.path.realpath(child) not in registered and not child.name.startswith(".")
+    ]
+    return _home_gc_entries(candidates, root), True
+
+
+def run_home_gc(
+    hermes_home: Path,
+    *,
+    policy: HomeGcPolicy,
+    dry_run: bool,
+    manifest_path: Path | None = None,
+    home: Path | None = None,
+    repo_root: Path | None = None,
+    now: float | None = None,
+    proc_root: Path = Path("/proc"),
+) -> HomeGcReport:
+    """Sweep the directories no profile owns: install stores and throwaway trees.
+
+    Installs keep the live store plus the ``keep_installs`` newest; worktree
+    dirs are removed only when git does not register them (a registered, in-use
+    worktree is never touched, and ``git worktree prune`` runs first).
+    """
+    now = time.time() if now is None else now
+    home = home or hermes_home.parent
+    repo_root = repo_root or hermes_home / HERMES_CHECKOUT_DIRNAME
+    plan: list[tuple[str, Decision]] = []
+    live: frozenset[str] = frozenset()
+    installs_before = 0
+
+    if policy.sweep_installs:
+        installs_root = hermes_home / INSTALLS_DIRNAME
+        if installs_root.is_dir():
+            live = live_install_stores(installs_root, hermes_home, proc_root=proc_root)
+            stores = _home_gc_entries(_children(installs_root), installs_root)
+            installs_before = sum(entry.size for entry in stores)
+            plan.extend(
+                ("installs", decision)
+                for decision in select_install_evictions(stores, policy, now=now, live=live)
+            )
+
+    if policy.sweep_throwaways:
+        plan.extend(
+            ("throwaway", decision)
+            for decision in select_throwaway_evictions(
+                _throwaway_entries(home, hermes_home), policy, now=now,
+            )
+        )
+        worktrees, safe = _worktree_entries(repo_root)
+        if safe:
+            plan.extend(
+                ("worktree", decision)
+                for decision in select_throwaway_evictions(worktrees, policy, now=now)
+            )
+
+    if manifest_path is not None:
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
+        _append_manifest(manifest_path, [
+            f"# Hermes home GC — {stamp} — "
+            f"{'DRY RUN (nothing deleted)' if dry_run else 'APPLY'}",
+            f"# policy: {home_gc_policy_line(policy)}",
+            "# bytes\tkind\tprofile\treason\tpath",
+            *(f"{d.size}\t{kind}\thome\t{d.reason}\t{d.path}" for kind, d in plan),
+        ])
+
+    removed_bytes = 0
+    removed_installs = 0
+    removed_throwaways = 0
+    errors: list[str] = []
+    if not dry_run:
+        if policy.sweep_throwaways and (repo_root / WORKTREES_DIRNAME).is_dir():
+            prune_git_worktrees(repo_root)
+        for kind, decision in plan:
+            try:
+                _remove_cache_path(decision.path, decision.size, decision.mtime)
+            except OSError as exc:
+                errors.append(f"{decision.path}: {exc}")
+                if manifest_path is not None:
+                    _append_manifest(manifest_path, [
+                        f"failed\t{kind}\thome\t{exc}\t{decision.path}"
+                    ])
+                continue
+            removed_bytes += decision.size
+            if kind == "installs":
+                removed_installs += 1
+            else:
+                removed_throwaways += 1
+            if manifest_path is not None:
+                _append_manifest(manifest_path, [
+                    f"removed\t{kind}\thome\t{decision.size}\t{decision.path}"
+                ])
+        if policy.sweep_throwaways and (repo_root / WORKTREES_DIRNAME).is_dir():
+            prune_git_worktrees(repo_root)
+
+    return HomeGcReport(
+        dry_run=dry_run,
+        installs_before=installs_before,
+        installs_removed=removed_installs,
+        throwaways_removed=removed_throwaways,
+        removed_bytes=removed_bytes,
+        live_installs=tuple(sorted(live)),
+        errors=tuple(errors),
+    )
+
+
+def home_gc_policy_line(policy: HomeGcPolicy) -> str:
+    return (
+        f"gc[keep_installs={policy.keep_installs}, "
+        f"installs_min_age_hours={policy.installs_min_age_hours:g}, "
+        f"throwaway_max_age_days={policy.throwaway_min_age_days:g}, "
+        f"throwaway_min_age_hours={policy.throwaway_min_age_hours:g}]"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -786,6 +1363,14 @@ def _float(value: object, default: float) -> float:
         return default
 
 
+def _bool(value: object, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in {"", "0", "false", "no", "off"}
+    return default if value is None else bool(value)
+
+
 def policies_from_config(section: Mapping[str, object] | None) -> tuple[CachePolicy, CheckpointPolicy]:
     """Build both policies from the ``retention:`` config section (defaults on anything odd)."""
     section = section or {}
@@ -797,6 +1382,7 @@ def policies_from_config(section: Mapping[str, object] | None) -> tuple[CachePol
         max_age_days=_float(caches.get("max_age_days"), 14.0),
         min_age_hours=_float(caches.get("min_age_hours"), 6.0),
         max_bytes=_int(caches.get("max_profile_mb"), 2048) * 1024 * 1024,
+        scratch_max_age_days=_float(caches.get("scratch_max_age_days"), 3.0),
     )
     checkpoint_policy = CheckpointPolicy(
         keep_last_projects=_int(checkpoints.get("keep_last_projects"), 5),
@@ -805,6 +1391,21 @@ def policies_from_config(section: Mapping[str, object] | None) -> tuple[CachePol
         max_bytes=_int(checkpoints.get("max_profile_mb"), 500) * 1024 * 1024,
     )
     return cache_policy, checkpoint_policy
+
+
+def gc_policy_from_config(section: Mapping[str, object] | None) -> HomeGcPolicy:
+    """Build the home-level GC policy from ``retention.gc`` (defaults on anything odd)."""
+    section = section or {}
+    gc = section.get("gc") if isinstance(section, Mapping) else None
+    gc = gc if isinstance(gc, Mapping) else {}
+    return HomeGcPolicy(
+        keep_installs=_int(gc.get("keep_installs"), 2),
+        installs_min_age_hours=_float(gc.get("installs_min_age_hours"), 6.0),
+        throwaway_min_age_days=_float(gc.get("throwaway_max_age_days"), 3.0),
+        throwaway_min_age_hours=_float(gc.get("throwaway_min_age_hours"), 6.0),
+        sweep_installs=_bool(gc.get("sweep_installs"), True),
+        sweep_throwaways=_bool(gc.get("sweep_throwaways"), True),
+    )
 
 
 def remove_summary_paths(manifest: Path) -> list[str]:
@@ -825,8 +1426,12 @@ def remove_summary_paths(manifest: Path) -> list[str]:
 
 __all__ = [
     "CacheEntry", "CachePolicy", "CheckpointPolicy", "CheckpointProject", "Decision",
-    "ProfileReport", "RunReport",
-    "cache_entries", "card_id_from_name", "format_report", "is_database_name", "open_card_ids",
-    "path_bytes", "policies_from_config", "policy_line", "protected_reason",
-    "run_retention", "select_cache_evictions", "select_checkpoint_evictions",
+    "HomeGcPolicy", "HomeGcReport", "LiveDatabases", "ProfileReport", "RunReport",
+    "cache_entries", "card_id_from_name", "format_report", "gc_policy_from_config",
+    "home_gc_policy_line", "is_database_name", "live_database_inventory",
+    "live_install_stores", "open_card_ids", "open_database_identities", "path_bytes",
+    "policies_from_config", "policy_line", "protected_reason",
+    "registered_worktree_paths", "run_home_gc", "run_retention",
+    "select_cache_evictions", "select_checkpoint_evictions", "select_install_evictions",
+    "select_throwaway_evictions",
 ]

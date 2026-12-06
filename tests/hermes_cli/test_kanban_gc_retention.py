@@ -38,9 +38,10 @@ def _old_log_file() -> Path:
     os.utime(p, (0, 0))
     return p
 
-def _args(event_days=30, log_days=30):
+def _args(event_days=30, log_days=30, done_days=7):
     return argparse.Namespace(event_retention_days=event_days,
-                              log_retention_days=log_days)
+                              log_retention_days=log_days,
+                              done_retention_days=done_days)
 
 def test_gc_events_rejects_negative_window(board):
     with kbc.connect_closing() as conn:
@@ -174,6 +175,60 @@ def test_cmd_gc_keeps_a_scratch_dir_a_live_task_still_uses(board):
     with kbc.connect_closing() as conn:
         kbw._cleanup_workspace(conn, archived)
         assert _deferred_reasons(conn, archived) == ["shared"]
+
+
+def test_cmd_gc_sweeps_done_workspaces_past_the_threshold_only(board):
+    """Done cards age out ``--done-retention-days`` after completion; live statuses never."""
+    import time
+
+    now = int(time.time())
+    created = {}
+    with kbc.connect_closing() as conn:
+        for status, completed_at in (
+            ("done", now - 10 * 86400),
+            ("done", now - 1 * 86400),
+            ("in_progress", now - 10 * 86400),
+            ("review", now - 10 * 86400),
+            ("todo", None),
+        ):
+            tid = kb.create_task(conn, title=f"{status} workspace")
+            with kb.write_txn(conn):
+                conn.execute(
+                    "UPDATE tasks SET status=?, workspace_kind='scratch', completed_at=?,"
+                    " workspace_path=? WHERE id=?",
+                    (status, completed_at, str(kb.workspaces_root() / tid), tid),
+                )
+            ws = kb.workspaces_root() / tid
+            ws.mkdir(parents=True)
+            (ws / "note.txt").write_text("scratch", encoding="utf-8")
+            created[(status, completed_at)] = ws
+
+    assert kanban_ops._cmd_gc(_args(done_days=7)) == 0
+
+    assert not created[("done", now - 10 * 86400)].exists()
+    for key in (("done", now - 1 * 86400), ("in_progress", now - 10 * 86400),
+                ("review", now - 10 * 86400), ("todo", None)):
+        assert created[key].is_dir(), key
+
+
+def test_cmd_gc_done_retention_zero_disables_the_done_sweep(board):
+    import time
+
+    now = int(time.time())
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="old done")
+        ws = kb.workspaces_root() / tid
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='done', workspace_kind='scratch', completed_at=?,"
+                " workspace_path=? WHERE id=?",
+                (now - 90 * 86400, str(ws), tid),
+            )
+        ws.mkdir(parents=True)
+        (ws / "note.txt").write_text("scratch", encoding="utf-8")
+
+    assert kanban_ops._cmd_gc(_args(done_days=0)) == 0
+    assert ws.is_dir()
 
 
 def test_cleanup_workspace_keeps_scratch_when_other_boards_cannot_be_listed(board, monkeypatch):

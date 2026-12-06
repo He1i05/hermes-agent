@@ -20,9 +20,13 @@ Usage (from the repo root, or via the deployed checkout):
     python3 scripts/profile_retention.py --apply --quiet    # what cron runs
     python3 scripts/profile_retention.py --apply --cache-max-profile-mb 1024
 
-Hot paths are never scanned: only ``profiles/<name>/cache/`` and
-``profiles/<name>/checkpoints/``. ``state.db``/``*.db``/``*.sqlite*`` files,
-symlinks and scratch owned by an open kanban card are excluded in code.
+Hot paths are never scanned. ``profiles/<name>/cache/`` and
+``profiles/<name>/checkpoints/`` are the profile roots; the home-level ``gc``
+sweep adds ``installs/`` (live store + the newest N) and the unowned throwaway
+trees (``~/tmp-review-*``, ``~/tmp-clones``, ``generation-pool``,
+``work/recovery-fix``, registered-out ``hermes-agent/.worktrees``). A database
+keeps its directory alive only while it is LIVE (canonical path, live inode, or
+held open by a process); probe-HOME copies age out on their directory mtime.
 """
 
 from __future__ import annotations
@@ -38,7 +42,9 @@ if str(REPO_ROOT) not in sys.path:
 from hermes_cli.storage_retention import (  # sys.path bootstrap above
     CachePolicy,
     CheckpointPolicy,
+    HomeGcPolicy,
     format_report,
+    gc_policy_from_config,
     policies_from_config,
     run_retention,
 )
@@ -69,12 +75,19 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                         help="kanban database used to protect scratch owned by open cards")
     parser.add_argument("--quiet", action="store_true", help="only print when something was removed")
     parser.add_argument("--cache-max-age-days", type=float, default=None)
+    parser.add_argument("--cache-scratch-max-age-days", type=float, default=None)
     parser.add_argument("--cache-min-age-hours", type=float, default=None)
     parser.add_argument("--cache-max-profile-mb", type=int, default=None)
     parser.add_argument("--checkpoint-keep-last", type=int, default=None)
     parser.add_argument("--checkpoint-max-age-days", type=float, default=None)
     parser.add_argument("--checkpoint-min-keep-hours", type=float, default=None)
     parser.add_argument("--checkpoint-max-profile-mb", type=int, default=None)
+    parser.add_argument("--gc-keep-installs", type=int, default=None,
+                        help="install stores to keep besides the live one (default: 2)")
+    parser.add_argument("--gc-throwaway-max-age-days", type=float, default=None,
+                        help="unowned throwaway trees older than this are removed (default: 3)")
+    parser.add_argument("--no-home-gc", action="store_true",
+                        help="only sweep profile caches/checkpoints (skip installs and throwaways)")
     return parser.parse_args(argv)
 
 
@@ -100,6 +113,11 @@ def policies(args: argparse.Namespace) -> tuple[CachePolicy, CheckpointPolicy]:
         max_age_days=cache_policy.max_age_days if args.cache_max_age_days is None else args.cache_max_age_days,
         min_age_hours=cache_policy.min_age_hours if args.cache_min_age_hours is None else args.cache_min_age_hours,
         max_bytes=cache_policy.max_bytes if args.cache_max_profile_mb is None else args.cache_max_profile_mb * 1024 * 1024,
+        scratch_max_age_days=(
+            cache_policy.scratch_max_age_days
+            if args.cache_scratch_max_age_days is None
+            else args.cache_scratch_max_age_days
+        ),
     )
     checkpoint_policy = CheckpointPolicy(
         keep_last_projects=(
@@ -115,6 +133,25 @@ def policies(args: argparse.Namespace) -> tuple[CachePolicy, CheckpointPolicy]:
         ),
     )
     return cache_policy, checkpoint_policy
+
+
+def home_gc_policy(args: argparse.Namespace) -> HomeGcPolicy | None:
+    """Home-level sweep policy: ``retention.gc`` overridden by the flags, None when disabled."""
+    if args.no_home_gc:
+        return None
+    policy = gc_policy_from_config(_config_section())
+    return HomeGcPolicy(
+        keep_installs=policy.keep_installs if args.gc_keep_installs is None else args.gc_keep_installs,
+        installs_min_age_hours=policy.installs_min_age_hours,
+        throwaway_min_age_days=(
+            policy.throwaway_min_age_days
+            if args.gc_throwaway_max_age_days is None
+            else args.gc_throwaway_max_age_days
+        ),
+        throwaway_min_age_hours=policy.throwaway_min_age_hours,
+        sweep_installs=policy.sweep_installs,
+        sweep_throwaways=policy.sweep_throwaways,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -136,8 +173,11 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=not args.apply,
         manifest_path=manifest,
         kanban_db=kanban_db if kanban_db.is_file() else None,
+        hermes_home=home,
+        home_policy=home_gc_policy(args),
+        repo_root=home / "hermes-agent",
     )
-    if not args.quiet or report.cache_removed or report.checkpoint_removed:
+    if not args.quiet or report.cache_removed or report.checkpoint_removed or report.home_removed:
         print(format_report(report))
     return 1 if report.errors else 0
 

@@ -18,15 +18,22 @@ from hermes_cli.storage_retention import (
     CachePolicy,
     CheckpointPolicy,
     CheckpointProject,
+    HomeGcPolicy,
+    LiveDatabases,
     cache_entries,
     card_id_from_name,
+    gc_policy_from_config,
     is_database_name,
+    live_database_inventory,
+    live_install_stores,
     open_card_ids,
     policies_from_config,
     protected_reason,
+    run_home_gc,
     run_retention,
     select_cache_evictions,
     select_checkpoint_evictions,
+    select_install_evictions,
 )
 
 DAY = 86400.0
@@ -77,7 +84,10 @@ def test_protected_reason_covers_database_symlink_and_card(tmp_path):
     (profile / "link").symlink_to(outside)
     (profile / "t_deadbeef-share4").mkdir()
 
-    assert protected_reason(profile / "state.db", profile, live_card_ids=frozenset()) == "database"
+    # no inventory supplied -> a database name still fails closed
+    assert protected_reason(
+        profile / "state.db", profile, live_card_ids=frozenset()
+    ) == "live database"
     assert protected_reason(profile / "link", profile, live_card_ids=frozenset()) == "symlink"
     # board unreadable -> fail closed on every card-named entry
     assert protected_reason(
@@ -90,6 +100,59 @@ def test_protected_reason_covers_database_symlink_and_card(tmp_path):
     assert protected_reason(
         profile / "t_deadbeef-share4", profile, live_card_ids=frozenset()
     ) is None
+
+
+def test_protected_reason_keys_on_live_identity_not_the_database_name(tmp_path):
+    """A DB *copy* is eligible; only a live DB (inode/canonical path) protects a tree.
+
+    Regression for the immortal-scratch leak: every probe/restore temp HOME
+    carries a ``state.db`` copy, so a name-glob exclusion made multi-GB scratch
+    dirs permanently un-reapable and the per-profile ceiling freed nothing.
+    """
+    hermes_home = tmp_path / ".hermes"
+    profile = hermes_home / "profiles" / "builder"
+    live_db = profile / "state.db"
+    live_db.parent.mkdir(parents=True)
+    live_db.write_bytes(b"live")
+    live = live_database_inventory(hermes_home, [profile], proc_root=tmp_path / "no-proc")
+
+    copy_dir = profile / "cache" / "scratch" / "probe-home.abcd"
+    copy_dir.mkdir(parents=True)
+    (copy_dir / "state.db").write_bytes(b"copy")
+    linked_dir = profile / "cache" / "scratch" / "restore-linked"
+    linked_dir.mkdir(parents=True)
+    os.link(live_db, linked_dir / "state.db")
+
+    assert protected_reason(copy_dir, profile, live_card_ids=frozenset(), live_databases=live) is None
+    assert protected_reason(
+        linked_dir, profile, live_card_ids=frozenset(), live_databases=live
+    ) == "contains live database"
+    assert protected_reason(
+        live_db, profile, live_card_ids=frozenset(), live_databases=live
+    ) == "live database"
+    # the profile home itself is never a candidate
+    assert protected_reason(
+        profile, profile, live_card_ids=frozenset(), live_databases=live
+    ) == "profile home"
+
+
+def test_open_database_holder_protects_its_tree(tmp_path):
+    """A live process holding a DB copy open keeps that copy's tree alive."""
+    profile = tmp_path / "builder"
+    profile.mkdir()
+    probe = profile / "cache" / "scratch" / "in-use"
+    probe.mkdir(parents=True)
+    held = probe / "state.db"
+    held.write_bytes(b"x")
+    st = os.stat(held)
+    live = LiveDatabases(
+        identities=frozenset({(st.st_dev, st.st_ino)}),
+        profile_homes=frozenset({os.path.realpath(profile)}),
+    )
+
+    assert protected_reason(
+        probe, profile, live_card_ids=frozenset(), live_databases=live
+    ) == "contains live database"
 
 
 def test_cache_entries_expand_scratch_and_measure_without_following_symlinks(tmp_path):
@@ -286,26 +349,37 @@ def test_checkpoint_ceiling_keeps_recent_projects_even_over_cap():
 
 def _profile_tree(tmp_path: Path) -> Path:
     profile = tmp_path / "profiles" / "alpha"
-    junk = profile / "cache" / "scratch" / "probe-junk"
+    profile.mkdir(parents=True)
+    (profile / "state.db").write_bytes(b"live")
+    scratch = profile / "cache" / "scratch"
+    # a probe home carrying a COPY of live state.db: it is not live, so it ages out
+    old = scratch / "probe-old"
+    old.mkdir(parents=True)
+    (old / "state.db").write_bytes(b"copy")
+    (old / "big.bin").write_bytes(b"x" * 4096)
+    # young scratch content stays
+    junk = scratch / "probe-junk"
     junk.mkdir(parents=True)
     (junk / "big.bin").write_bytes(b"x" * 2048)
-    # a probe home carrying a copy of live state.db: the whole directory is excluded
-    home = profile / "cache" / "scratch" / "probe-home.abcd"
-    home.mkdir(parents=True)
-    (home / "state.db").write_bytes(b"live")
-    (home / "small.bin").write_bytes(b"s" * 10)
-    (profile / "cache" / "web").mkdir()
+    # a hardlink to the LIVE database is live: the tree must survive
+    linked = scratch / "probe-linked"
+    linked.mkdir(parents=True)
+    os.link(profile / "state.db", linked / "state.db")
+    (profile / "cache" / "web").mkdir(parents=True)
     (profile / "cache" / "web" / "page.html").write_bytes(b"p" * 100)
-    # deterministic age order: junk is the oldest eligible entry
+    os.utime(old, (NOW - 5 * DAY, NOW - 5 * DAY))
+    os.utime(linked, (NOW - 5 * DAY, NOW - 5 * DAY))
     os.utime(junk, (NOW - 2 * DAY, NOW - 2 * DAY))
     os.utime(profile / "cache" / "web", (NOW - DAY, NOW - DAY))
-    os.utime(home, (NOW - 3 * DAY, NOW - 3 * DAY))
     return profile
 
 
 def _policy() -> tuple[CachePolicy, CheckpointPolicy]:
     return (
-        CachePolicy(max_age_days=14, min_age_hours=0.0, max_bytes=1024),
+        # the byte ceiling is exercised by its own tests: here only the doors of
+        # the age rule (14d for cache, 3d for scratch) matter
+        CachePolicy(max_age_days=14, min_age_hours=0.0, max_bytes=0,
+                    scratch_max_age_days=3),
         CheckpointPolicy(keep_last_projects=5, max_age_days=7, min_keep_hours=0, max_bytes=0),
     )
 
@@ -326,13 +400,15 @@ def test_executor_dry_run_writes_manifest_and_deletes_nothing(tmp_path):
 
     assert report.dry_run is True
     assert (profile / "cache" / "web" / "page.html").exists()
-    assert (profile / "cache" / "scratch" / "probe-junk" / "big.bin").exists()
+    assert (profile / "cache" / "scratch" / "probe-old" / "state.db").exists()
     text = manifest.read_text(encoding="utf-8")
     assert "DRY RUN" in text
-    # the probe home holds a state.db copy -> the whole tree is excluded, never planned
-    assert "probe-home.abcd" not in text
-    assert "state.db" not in text
-    assert "probe-junk" in text
+    # the previously-immortal probe home is now a candidate: its state.db is a copy
+    assert "probe-old" in text
+    assert "older than 3 days" in text
+    # young scratch content and the live-database hardlink are not
+    assert "probe-junk" not in text
+    assert "probe-linked" not in text
     assert "removed\t" not in text
 
 
@@ -351,14 +427,33 @@ def test_executor_apply_deletes_evicts_and_is_idempotent(tmp_path):
     first = run_retention(tmp_path / "profiles", **kwargs)
 
     assert first.cache_removed > 0
-    assert not (profile / "cache" / "scratch" / "probe-junk" / "big.bin").exists()
-    assert (profile / "cache" / "scratch" / "probe-home.abcd" / "state.db").exists()
-    assert (profile / "cache" / "scratch" / "probe-home.abcd" / "small.bin").exists()
+    assert not (profile / "cache" / "scratch" / "probe-old").exists()
+    assert (profile / "cache" / "scratch" / "probe-junk" / "big.bin").exists()
+    # the tree holding a live database's inode survives
+    assert (profile / "cache" / "scratch" / "probe-linked" / "state.db").exists()
     assert "removed\tcache\talpha" in manifest.read_text(encoding="utf-8")
 
     second = run_retention(tmp_path / "profiles", **kwargs)
     assert second.cache_removed == 0
     assert second.removed_paths == 0
+
+
+def test_run_retention_never_plans_the_profile_home_or_its_live_state_db(tmp_path):
+    profile = _profile_tree(tmp_path)
+    cache_policy, checkpoint_policy = _policy()
+    manifest = tmp_path / "manifest.txt"
+
+    run_retention(
+        tmp_path / "profiles",
+        cache_policy=cache_policy,
+        checkpoint_policy=checkpoint_policy,
+        dry_run=False,
+        manifest_path=manifest,
+        now=NOW,
+    )
+
+    assert profile.is_dir()
+    assert (profile / "state.db").read_bytes() == b"live"
 
 
 def test_executor_keeps_live_card_scratch_in_every_name_shape(tmp_path):
@@ -399,14 +494,181 @@ def test_executor_keeps_live_card_scratch_in_every_name_shape(tmp_path):
 
 def test_policies_from_config_reads_knobs_and_falls_back():
     cache_policy, checkpoint_policy = policies_from_config({
-        "caches": {"max_age_days": 3, "min_age_hours": 1, "max_profile_mb": 10},
+        "caches": {"max_age_days": 3, "min_age_hours": 1, "max_profile_mb": 10,
+                   "scratch_max_age_days": 2},
         "checkpoints": {"keep_last_projects": 2, "max_age_days": 4,
                         "min_keep_hours": 2, "max_profile_mb": 20},
     })
-    assert cache_policy == CachePolicy(max_age_days=3.0, min_age_hours=1.0, max_bytes=10 * 1024 * 1024)
+    assert cache_policy == CachePolicy(
+        max_age_days=3.0, min_age_hours=1.0, max_bytes=10 * 1024 * 1024,
+        scratch_max_age_days=2.0,
+    )
     assert checkpoint_policy == CheckpointPolicy(
         keep_last_projects=2, max_age_days=4.0, min_keep_hours=2.0, max_bytes=20 * 1024 * 1024,
     )
     defaults = policies_from_config(None)
     assert defaults[0].max_age_days == 14
+    assert defaults[0].scratch_max_age_days == 3
+    assert defaults[0].max_bytes == 2048 * 1024 * 1024
     assert defaults[1].keep_last_projects == 5
+
+
+def test_gc_policy_from_config_reads_knobs_and_falls_back():
+    policy = gc_policy_from_config({
+        "gc": {"keep_installs": 1, "installs_min_age_hours": 2,
+               "throwaway_max_age_days": 5, "throwaway_min_age_hours": 1,
+               "sweep_installs": False, "sweep_throwaways": "false"},
+    })
+
+    assert policy == HomeGcPolicy(
+        keep_installs=1, installs_min_age_hours=2.0, throwaway_min_age_days=5.0,
+        throwaway_min_age_hours=1.0, sweep_installs=False, sweep_throwaways=False,
+    )
+    assert gc_policy_from_config(None) == HomeGcPolicy()
+
+
+# ---------------------------------------------------------------------------
+# Home-level GC: install stores, throwaways, registered worktrees
+# ---------------------------------------------------------------------------
+
+def _dir_entry(path: Path, age_days: float, size: int = 10) -> CacheEntry:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "blob.bin").write_bytes(b"x" * size)
+    os.utime(path, (NOW - age_days * DAY, NOW - age_days * DAY))
+    return CacheEntry(path=path, size=size, mtime=NOW - age_days * DAY)
+
+
+def test_install_selection_keeps_live_store_and_newest(tmp_path):
+    stores = [
+        _dir_entry(tmp_path / "live", age_days=40),
+        _dir_entry(tmp_path / "newest", age_days=1),
+        _dir_entry(tmp_path / "second", age_days=2),
+        _dir_entry(tmp_path / "third", age_days=3),
+        _dir_entry(tmp_path / "old", age_days=5),
+    ]
+    policy = HomeGcPolicy(keep_installs=2, installs_min_age_hours=6)
+
+    victims = select_install_evictions(
+        stores, policy, now=NOW, live=frozenset({"live"}),
+    )
+
+    assert {v.path.name for v in victims} == {"third", "old"}
+
+
+def test_install_selection_never_touches_a_young_store(tmp_path):
+    stores = [
+        _dir_entry(tmp_path / "a", age_days=1),
+        _dir_entry(tmp_path / "b", age_days=2),
+        _dir_entry(tmp_path / "just-written", age_days=0.01),  # 14 minutes
+    ]
+    victims = select_install_evictions(
+        stores, HomeGcPolicy(keep_installs=0, installs_min_age_hours=6), now=NOW,
+    )
+
+    # a store fetched minutes ago may still be mid-activation: never removed
+    assert [v.path.name for v in victims] == ["a", "b"]
+
+
+def test_live_install_store_covers_the_running_interpreter(tmp_path, monkeypatch):
+    """Explicit & advisory signals: this process's own prefix is live even without /proc."""
+    import sys
+
+    installs = tmp_path / "installs"
+    running = installs / "running-store" / "venv"
+    running.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(running))
+
+    assert live_install_stores(
+        installs, tmp_path, proc_root=tmp_path / "no-proc",
+    ) == frozenset({"running-store"})
+
+
+def test_run_home_gc_sweeps_installs_and_unowned_throwaways_only(tmp_path):
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    for name in ("s1", "s2", "s3", "s4"):
+        _dir_entry(hermes_home / "installs" / name, age_days=float(int(name[-1]) + 1))
+    _dir_entry(tmp_path / "tmp-review-old", age_days=10)
+    _dir_entry(tmp_path / "tmp-clones", age_days=1)
+    _dir_entry(hermes_home / "generation-pool", age_days=10)
+    _dir_entry(hermes_home / "work" / "recovery-fix", age_days=10)
+    _dir_entry(hermes_home / "kanban" / "workspaces" / "t_keepme00", age_days=30)
+
+    report = run_home_gc(
+        hermes_home,
+        policy=HomeGcPolicy(
+            keep_installs=2, installs_min_age_hours=0,
+            throwaway_min_age_days=3, throwaway_min_age_hours=0,
+        ),
+        dry_run=False,
+        manifest_path=tmp_path / "manifest.txt",
+        now=NOW,
+        proc_root=tmp_path / "no-proc",
+    )
+
+    remaining = {p.name for p in (hermes_home / "installs").iterdir()}
+    assert remaining == {"s1", "s2"}          # the two newest survive
+    assert report.installs_removed == 2
+    assert not (tmp_path / "tmp-review-old").exists()
+    assert (tmp_path / "tmp-clones").exists()  # younger than the window
+    assert not (hermes_home / "generation-pool").exists()
+    assert not (hermes_home / "work" / "recovery-fix").exists()
+    # a card workspace belongs to the kanban gc, never this sweep
+    assert (hermes_home / "kanban" / "workspaces" / "t_keepme00").exists()
+    assert report.throwaways_removed == 3
+    assert "home GC" in (tmp_path / "manifest.txt").read_text(encoding="utf-8")
+    assert report.errors == ()
+
+
+def _git_repo(root: Path) -> None:
+    import subprocess
+
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+    subprocess.run(["git", "init", "-q", str(root)], check=True, env=env)
+    (root / "a.txt").write_text("a", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "a.txt"], check=True, env=env)
+    subprocess.run(
+        ["git", "-C", str(root), "commit", "-qm", "init"], check=True, env=env,
+    )
+
+
+def test_run_home_gc_never_removes_a_registered_worktree(tmp_path):
+    import subprocess
+
+    repo = tmp_path / "hermes-agent"
+    repo.mkdir()
+    _git_repo(repo)
+    registered = repo / ".worktrees" / "registered"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-q", str(registered), "-b", "side"],
+        check=True, capture_output=True, text=True,
+    )
+    orphan = repo / ".worktrees" / "orphan"
+    orphan.mkdir(parents=True)
+    (orphan / "leftover.txt").write_text("x", encoding="utf-8")
+    for path in (registered, orphan):
+        os.utime(path, (NOW - 30 * DAY, NOW - 30 * DAY))
+
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    report = run_home_gc(
+        hermes_home,
+        policy=HomeGcPolicy(throwaway_min_age_days=3, throwaway_min_age_hours=0),
+        dry_run=False,
+        repo_root=repo,
+        now=NOW,
+        proc_root=tmp_path / "no-proc",
+    )
+
+    assert registered.is_dir()
+    assert not orphan.exists()
+    assert report.throwaways_removed == 1
+    listed = subprocess.run(
+        ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert str(registered) in listed

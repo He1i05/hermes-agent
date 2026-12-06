@@ -285,18 +285,30 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
 
 def _cmd_gc(args: argparse.Namespace) -> int:
-    """Remove archived tasks' scratch workspaces, old events, and old worker logs."""
+    """Remove terminal tasks' scratch workspaces, old events, and old worker logs.
+
+    ``archived`` cards lose their workspace unconditionally (as before).
+    ``done`` cards keep theirs until ``--done-retention-days`` have passed since
+    ``completed_at``, because a finished card's scratch is the evidence trail
+    for its review; ``todo``/``in_progress``/``review`` (and every other
+    non-terminal status) are never swept. 0 disables the done sweep.
+    """
     import shutil
     event_days = getattr(args, "event_retention_days", 30)
     log_days = getattr(args, "log_retention_days", 30)
-    if event_days < 0 or log_days < 0:
+    done_days = getattr(args, "done_retention_days", 7)
+    if event_days < 0 or log_days < 0 or done_days < 0:
         return _err("kanban gc: retention days must be >= 0 (0 disables that sweep)", 2)
     scratch_root = kb.workspaces_root()
     removed_ws = 0
     with kbc.connect_closing() as conn:
+        done_cutoff = int(time.time()) - done_days * 24 * 3600
         rows = conn.execute(
-            "SELECT id, workspace_kind, workspace_path, branch_name FROM tasks "
-            "WHERE status = 'archived'"
+            "SELECT id, workspace_kind, workspace_path, branch_name, status FROM tasks "
+            "WHERE status = 'archived' "
+            "   OR (status = 'done' AND ? > 0 AND coalesce(completed_at, 0) > 0"
+            "       AND completed_at <= ?)",
+            (done_days, done_cutoff),
         ).fetchall()
         for row in rows:
             if row["workspace_kind"] == "worktree":
