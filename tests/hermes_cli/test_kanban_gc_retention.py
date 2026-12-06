@@ -406,3 +406,36 @@ def test_cmd_gc_dry_run_reports_a_preserved_worktree_instead_of_a_removal(
     assert "0 workspace(s)" in out
     assert (wt / "work.txt").exists()
 
+
+def test_cmd_gc_reports_a_workspace_it_cannot_remove(board, capsys, monkeypatch):
+    """A root-owned leftover must not make the sweep look clean.
+
+    Dockerised actor runs write their scratch as root, so the profile user's
+    rmtree fails with EACCES. ``ignore_errors=True`` used to hide that: the run
+    printed "0 workspace(s) removed" and the directory stayed forever.
+    """
+    import shutil as shutil_mod
+    import time
+
+    now = int(time.time())
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="root owned")
+        ws = kb.workspaces_root() / tid
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='done', workspace_kind='scratch', completed_at=?,"
+                " workspace_path=? WHERE id=?",
+                (now - 30 * 86400, str(ws), tid),
+            )
+        ws.mkdir(parents=True)
+        (ws / "root.txt").write_text("root", encoding="utf-8")
+
+    def _denied(path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(shutil_mod, "rmtree", _denied)
+    assert kanban_ops._cmd_gc(_args()) == 0
+    captured = capsys.readouterr()
+    assert "could not remove" in captured.err and str(ws) in captured.err
+    assert "1 workspace(s) refused" in captured.out, captured.out
+
