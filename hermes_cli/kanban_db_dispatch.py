@@ -2550,7 +2550,7 @@ def _dispatch_lane_task(
     # (the cause is the host's tree, not the card) and blocked ``needs_input`` so
     # only a human clears it, after restoring the checkout. The escape hatch
     # covers a repair card: it logs which tree state it overrode.
-    deploy_reason = _kbdt.deploy_tree_precondition(claimed, str(workspace))
+    deploy_reason = _kbdt.deploy_tree_precondition(claimed, str(workspace), retries=2)
     deploy_bypass = (
         _kbdt.deploy_tree_bypass(claimed, str(workspace), reason=deploy_reason)
         if deploy_reason is not None else None
@@ -2571,6 +2571,17 @@ def _dispatch_lane_task(
             outcome="spawn_failed", failure_limit=failure_limit,
             release_claim=True, end_run=True, infrastructure=True,
         )
+        result.deploy_tree_refused.append((claimed.id, deploy_reason))
+        if _kbdt.deploy_tree_reason_is_transient(deploy_reason):
+            # The probe could not READ the tree — that is a host condition, not evidence the card
+            # may not spawn. Book it infrastructure (no retry budget spent) and leave the card
+            # retryable: `check_respawn_guard` re-spaces it. A sticky `needs_input` here parked a
+            # scratch-only card for 16 s of host load (t_73238712) and stayed until a human looked.
+            _kb._log.warning(
+                "kanban dispatcher: deploy-tree probe unreadable for %s; leaving it retryable",
+                claimed.id,
+            )
+            return False
         if lane == "review":
             # A reviewer run's retry phase is `review`, which block_task only
             # leaves alone; park it in `ready` so the sticky block lands here too.
@@ -2587,7 +2598,6 @@ def _dispatch_lane_task(
             ),
             kind="needs_input",
         )
-        result.deploy_tree_refused.append((claimed.id, deploy_reason))
         return False
     _kbw.set_workspace_path(conn, claimed.id, str(workspace))
     if claimed.workspace_kind == "worktree":

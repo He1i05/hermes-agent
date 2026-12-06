@@ -53,8 +53,14 @@ _ACTIVE_CHILDREN_SQL = (
 _WORKSPACE_ROW_SQL = "SELECT workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?"
 
 
-def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
+def _git(
+    repo_root: Path, *args: str, timeout: float, terminate_grace: Optional[float] = None
+) -> subprocess.CompletedProcess:
     """``git -C repo_root args``; never raises on a non-zero exit.
+
+    *terminate_grace* is for repo-mutating commands (``worktree add``): the child is then
+    SIGTERMed first and SIGKILLed only after the grace, so git removes its own lock and tmp
+    files instead of stranding them — the doctrine ``git_commit_graph.run_bounded_git`` states.
 
     :func:`noninteractive_repo_git_env` (GHSA-7x36-8jrh-v4pw): the dispatcher runs ``worktree add``
     unattended, which executes the repo's hooks, ``core.fsmonitor`` and smudge filters.
@@ -63,7 +69,14 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
     guarded = workspace_git(repo_root, worktree_add=args[:2] == ("worktree", "add"))
     if guarded is None:
         return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
-    return run_git(["-C", str(repo_root), *args], cwd=None, env=guarded[1], timeout=timeout, git=guarded[0])
+    return run_git(
+        ["-C", str(repo_root), *args],
+        cwd=None,
+        env=guarded[1],
+        timeout=timeout,
+        terminate_grace=terminate_grace,
+        git=guarded[0],
+    )
 
 
 def _has_active_children(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -790,7 +803,12 @@ def _sweep_partial_worktree_add(
     *delete_branch* is False whenever the branch could predate this call: cleanup must never
     delete a pre-existing branch that may carry work. *target* itself is only removed when it is
     this repo's own half-written checkout (see :func:`_removable_worktree_leftover`).
+
+    A killed add also strands its admin write lock (``<admin>/index.lock``): no git process will
+    ever commit it, ``worktree prune`` does not remove it, and the next ``git add`` in that tree
+    fails on it. The tree that owns it is being destroyed here, so it goes too.
     """
+    admin = _git_abs_path(target, "--git-dir")  # before cleanup: sweep may drop the admin entry
     _cleanup_failed_worktree_add(
         str(repo_root),
         target,
@@ -798,19 +816,169 @@ def _sweep_partial_worktree_add(
         delete_branch=delete_branch,
         remove_dir=_removable_worktree_leftover(repo_root, target),
     )
+    if admin is not None:
+        with contextlib.suppress(OSError):
+            (admin / "index.lock").unlink()
 
 
-def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
-    """Materialize ``target`` as a linked git worktree under ``repo_root``."""
-    target = target.expanduser()
-    repo_common = _git_common_dir(repo_root)
-    if target.exists() and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common):
-        if not _worktree_add_locked_initializing(target):
+# ``git worktree add`` materializes a full checkout: hermes-agent tracks ~28.4k files, so one add
+# is minutes of disk on a Pi under load. SIGTERM-first (see ``_git``) lets a timed-out add remove
+# its own lock; the grace is the time git then gets before the SIGKILL.
+_WORKTREE_ADD_KILL_GRACE = 15.0
+
+# One ``worktree add`` at a time per REPOSITORY, across processes. The dispatcher's own lane loop
+# is sequential, but the systemd gateway, every per-profile dispatcher and the transient worker
+# gateways all target the same clone; unbothered they start several multi-hundred-MB checkouts in
+# the same second, each starving the others into the timeout that poisons trees.
+_WORKTREE_ADD_SLOT = "kanban-worktree-add.lock"
+_WORKTREE_ADD_SLOT_WAIT = 300.0
+_WORKTREE_ADD_SLOT_POLL_MIN = 0.25
+_WORKTREE_ADD_SLOT_POLL_MAX = 2.0
+
+# Reasons a tree may be rebuilt rather than merely refused. A missing/empty index on this repo's
+# own checkout is the poisoned-add signature; anything else (an unreadable HEAD, a git failure) is
+# reported without destroying a tree that may be someone's work.
+_REBUILDABLE_WORKTREE_REASONS = frozenset({"index-missing", "index-empty", "locked-initializing"})
+
+
+def _stamp_slot_owner(fd: int) -> None:
+    """Record this pid in the slot file; best-effort, diagnostics only."""
+    with contextlib.suppress(OSError):
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode())
+
+
+@contextlib.contextmanager
+def _worktree_add_slot(repo_root: Path):
+    """Hold the repository's worktree-add slot for the body of the ``with``.
+
+    The slot file lives in the git COMMON dir (never the deploy checkout's index) and is never
+    unlinked — a waiter on a deleted inode would claim a slot nobody else can see. The kernel
+    drops a dead holder's lock, so a SIGKILLed add frees the slot immediately; a holder that is
+    alive but wedged costs at most ``_WORKTREE_ADD_SLOT_WAIT`` then raises (the existing
+    ``spawn_failed`` path), with no partial tree because nothing was started.
+
+    Fails open when the slot file cannot be opened at all (a read-only or exotic repo):
+    serializing is an ordering aid, not a source of truth, and refusing every worktree there
+    would turn a degraded host into a wedged board.
+    """
+    from hermes_cli.git_commit_graph import _locked_slot
+
+    common = _git_common_dir(repo_root)
+    if common is None:
+        yield
+        return
+    slot = common / _WORKTREE_ADD_SLOT
+    deadline = time.monotonic() + _WORKTREE_ADD_SLOT_WAIT
+    delay = _WORKTREE_ADD_SLOT_POLL_MIN
+    while True:
+        stack = contextlib.ExitStack()
+        try:
+            fd = stack.enter_context(_locked_slot(slot, wait=False))
+        except OSError as exc:
+            stack.close()
+            _kb._log.warning(
+                "kanban: cannot open worktree-add slot %s (%s); creating worktree unserialized",
+                slot, exc,
+            )
+            yield
             return
-        # A prior add was killed mid-checkout: the admin entry still reads ``initializing`` over
-        # a partial tree whose half-written index reports every tracked file deleted. Sweep and
-        # rebuild instead of handing that to a worker. The branch survives, so any work it
-        # already carried (a pre-existing branch) is kept and simply checked out again below.
+        if fd is not None:
+            try:
+                _stamp_slot_owner(fd)
+                yield
+            finally:
+                stack.close()
+            return
+        stack.close()
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"kanban worktree-add slot busy for {int(_WORKTREE_ADD_SLOT_WAIT)}s: {slot}"
+            )
+        time.sleep(delay)
+        delay = min(delay * 2, _WORKTREE_ADD_SLOT_POLL_MAX)
+
+
+def _worktree_checkout_ready(
+    target: Path, *, repo_root: Optional[Path] = None, freshly_created: bool = False
+) -> Optional[str]:
+    """``None`` when *target* is safe to hand to a worker, else a named reason.
+
+    The admin ``locked`` file alone is not a sufficient signal. A tree can be unlocked and still
+    index-less (a sweep that failed to remove, an add killed after it wrote the lock), and without
+    an index every tracked file of HEAD reads as a STAGED DELETION (``28450 D`` on hermes-agent) —
+    one ``git add -A && git commit`` from deleting the whole tree. Measured: rejecting a poisoned
+    tree costs ~10 ms, accepting a healthy one ~0.1 s, against a multi-minute add.
+
+    *freshly_created* adds the two checks only a just-added tree can pass: its index covers
+    exactly HEAD's tracked files and the working tree matches it.
+    """
+    admin = _git_abs_path(target, "--git-dir")
+    if admin is None:
+        return "no-admin-dir"
+    if _worktree_add_locked_initializing(target):
+        return "locked-initializing"
+    try:
+        if (admin / "index").stat().st_size <= 0:
+            return "index-missing"
+    except OSError:
+        return "index-missing"
+    try:
+        head = _git(target, "rev-parse", "--verify", "HEAD", timeout=30)
+        if head.returncode != 0 or not (head.stdout or "").strip():
+            return "head-unreadable"
+        listed = _git(target, "ls-files", timeout=120)
+        if listed.returncode != 0:
+            return "index-unreadable"
+        tracked = sum(1 for line in (listed.stdout or "").splitlines() if line.strip())
+        if tracked == 0:
+            return "index-empty"
+        if not freshly_created:
+            return None
+        if repo_root is not None:
+            expected = _git(repo_root, "ls-tree", "-r", "HEAD", "--name-only", timeout=120)
+            if expected.returncode == 0:
+                want = sum(1 for line in (expected.stdout or "").splitlines() if line.strip())
+                if want != tracked:
+                    return f"index-incomplete tracked={tracked} expected={want}"
+        diff = _git(target, "diff-index", "--quiet", "HEAD", "--", timeout=120)
+        if diff.returncode != 0:
+            return "checkout-dirty"
+    except (OSError, subprocess.SubprocessError):
+        # A probe that could not run answers nothing: fail closed rather than hand out the tree.
+        return "probe-failed"
+    return None
+
+
+def _worktree_reusable(repo_root: Path, target: Path) -> bool:
+    """True when *target* already holds a checkout of *repo_root* that is ready for a worker."""
+    if not target.exists():
+        return False
+    repo_common = _git_common_dir(repo_root)
+    if repo_common is None or _path_key(_git_common_dir(target)) != _path_key(repo_common):
+        return False
+    return _worktree_checkout_ready(target) is None
+
+
+def _main_repo_root(path: Path) -> Optional[Path]:
+    """The repository a linked worktree belongs to (``<common>/..``), or ``None``."""
+    common = _git_common_dir(path)
+    if common is None or common.name != ".git":
+        return None
+    return common.parent
+
+
+def _materialize_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
+    """One ``git worktree add`` at *target*, sweeping its leftovers on any failure.
+
+    Must be called while holding :func:`_worktree_add_slot`: it removes a leftover tree of this
+    repository at *target* before adding, which is only safe when no other add is in flight.
+    """
+    if _removable_worktree_leftover(repo_root, target) and target.exists():
+        # An interrupted prior add (or a later failure) left this repo's own half-written
+        # checkout behind: unlock, remove, prune before trying again at the same path. The branch
+        # may predate the add, so it is kept and simply checked out again below.
         _sweep_partial_worktree_add(repo_root, target, branch_name, delete_branch=False)
     target.parent.mkdir(parents=True, exist_ok=True)
     existed = _git_branch_exists(repo_root, branch_name)
@@ -819,11 +987,19 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
     # takes the ``-b`` path — it fails loudly instead of reusing a branch it cannot see.
     created_branch = existed is False
     if existed:
-        args = ["worktree", "add", str(target), branch_name]
+        argv = ["worktree", "add", str(target), branch_name]
     else:
-        args = ["worktree", "add", "-b", branch_name, str(target), "HEAD"]
+        argv = ["worktree", "add", "-b", branch_name, str(target), "HEAD"]
+    # One add is one checkout, and git's default here is SEQUENTIAL (``checkout.workers`` unset):
+    # 46 s measured on an idle Pi 4, minutes under load. Two workers halve the wall clock without
+    # multiplying across the board — adds are serialized per repo above, so this is the only
+    # checkout running. Older git ignores unknown ``-c`` keys.
+    argv = ["-c", "checkout.workers=2", "-c", "checkout.thresholdForParallelism=100", *argv]
     try:
-        result = _git(repo_root, *args, timeout=_WORKTREE_ADD_TIMEOUT)
+        result = _git(
+            repo_root, *argv, timeout=_WORKTREE_ADD_TIMEOUT,
+            terminate_grace=_WORKTREE_ADD_KILL_GRACE,
+        )
     except Exception:
         # Timed out / git unusable: the checkout is already half-written, so sweep it before the
         # dispatcher records ``spawn_failed`` — otherwise the retry inherits the poisoned tree.
@@ -837,6 +1013,40 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
         )
 
 
+def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
+    """Materialize ``target`` as a linked git worktree under ``repo_root``.
+
+    Creation is serialized per repository and its RESULT is validated: an add that exits 0 but
+    leaves a tree without a usable index (an OS-level truncation, a killed sibling write) is
+    swept and rebuilt once, and if it is still unready the caller gets an exception — never a
+    checkout that reads as a 28 450-file deletion.
+    """
+    target = target.expanduser()
+    if _worktree_reusable(repo_root, target):
+        return
+    with _worktree_add_slot(repo_root):
+        # Another process may have finished this very add while we waited for the slot.
+        if _worktree_reusable(repo_root, target):
+            return
+        failure: Optional[str] = None
+        for _attempt in range(2):
+            _materialize_worktree(repo_root, target, branch_name)
+            failure = _worktree_checkout_ready(
+                target, repo_root=repo_root, freshly_created=True
+            )
+            if failure is None:
+                return
+            _kb._log.warning(
+                "kanban: worktree %s is not checkout-ready after `git worktree add` (%s); rebuilding",
+                target, failure,
+            )
+            _sweep_partial_worktree_add(repo_root, target, branch_name, delete_branch=False)
+    raise RuntimeError(
+        f"git worktree add left an unready checkout at {target} on branch {branch_name}: {failure}"
+    )
+
+
+
 def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple[Path, str]:
     """Materialize the canonical ``<repo>/.worktrees/<task-id>`` worktree."""
     target = repo_root / ".worktrees" / task_id
@@ -844,7 +1054,7 @@ def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple
     return target, branch_name
 
 
-def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> tuple[Path, str]:
+def _resolve_worktree_workspace_ungated(task: Task, *, board: Optional[str] = None) -> tuple[Path, str]:
     """Resolve + materialize a linked git worktree for ``task``. With no
     ``task.workspace_path`` the anchor is the board's ``default_workdir`` so
     every worktree lands under a board-owned repo (``<repo>/.worktrees/<id>``)
@@ -927,6 +1137,36 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         )
     _ensure_git_worktree(repo_root, requested, branch_name)
     return requested, branch_name
+
+
+def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> tuple[Path, str]:
+    """Resolve + materialize a worktree, and refuse to hand out an unready one.
+
+    The single choke point for the five hand-off returns in
+    :func:`_resolve_worktree_workspace_ungated` (anchored add, caller-named reuse, fallback add,
+    legacy reuse). A checkout without a usable index reports every tracked file of HEAD as a
+    staged deletion — a worker must never receive one, however it came to exist. A poisoned tree
+    of this repo is swept and rebuilt once (its branch may carry work, so it is kept); anything
+    else fails closed to the dispatcher's ``spawn_failed`` path.
+    """
+    path, branch = _resolve_worktree_workspace_ungated(task, board=board)
+    reason = _worktree_checkout_ready(path)
+    if reason is None:
+        return path, branch
+    if reason in _REBUILDABLE_WORKTREE_REASONS:
+        anchor = _main_repo_root(path)
+        if anchor is not None:
+            _kb._log.warning(
+                "kanban: worktree %s for task %s is not checkout-ready (%s); rebuilding",
+                path, task.id, reason,
+            )
+            _ensure_git_worktree(anchor, path, branch)
+            reason = _worktree_checkout_ready(path)
+            if reason is None:
+                return path, branch
+    raise RuntimeError(
+        f"task {task.id} worktree {path} is not checkout-ready ({reason})"
+    )
 
 
 def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:

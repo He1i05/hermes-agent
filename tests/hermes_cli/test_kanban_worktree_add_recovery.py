@@ -10,6 +10,7 @@ such a tree away from a worker.
 from __future__ import annotations
 
 import subprocess
+import threading
 import types
 from pathlib import Path
 
@@ -93,9 +94,19 @@ def _simulate_killed_add(
     )
     (admin / "COMMIT_EDITMSG").write_text("init\n", encoding="utf-8")
     _poison_worktree(admin, target)
+    # A killed add also strands the admin entry's own write lock (0 bytes, never committed).
+    (admin / "index.lock").write_bytes(b"")
     if create_branch:
         _git("-C", str(repo), "branch", branch, "HEAD")
     return admin
+
+
+def _add_argv(args: tuple[str, ...]) -> tuple[str, ...]:
+    """The ``worktree add …`` tail of a recorded add argv (git ``-c`` flags may precede it)."""
+    for index in range(len(args) - 1):
+        if args[index:index + 2] == ("worktree", "add"):
+            return args[index + 2:]
+    return ()
 
 
 @pytest.fixture
@@ -105,22 +116,23 @@ def add_failure(monkeypatch: pytest.MonkeyPatch):
     mode = {"value": "timeout", "calls": []}
 
     def fake_git(
-        repo_root: Path, *args: str, timeout: int
+        repo_root: Path, *args: str, timeout: int, **kwargs
     ) -> subprocess.CompletedProcess:
         mode["calls"].append(args)
-        if args[:2] == ("worktree", "add"):
-            if args[2] == "-b":
-                branch, target = args[3], Path(args[4])
+        add = _add_argv(args)
+        if add:
+            if add[0] == "-b":
+                branch, target = add[1], Path(add[2])
             else:
-                target, branch = Path(args[2]), args[3]
+                target, branch = Path(add[0]), add[1]
             if mode["value"] != "nonzero_no_leftovers":
-                _simulate_killed_add(repo_root, target, branch, create_branch="-b" in args)
+                _simulate_killed_add(repo_root, target, branch, create_branch="-b" in add)
             if mode["value"] == "timeout":
                 raise subprocess.TimeoutExpired(cmd=["git", *args], timeout=timeout)
             return subprocess.CompletedProcess(
                 ["git", *args], 128, "", f"fatal: '{target}' already exists"
             )
-        return real_git(repo_root, *args, timeout=timeout)
+        return real_git(repo_root, *args, timeout=timeout, **kwargs)
 
     monkeypatch.setattr(kbw, "_git", fake_git)
     return mode
@@ -140,6 +152,9 @@ def test_add_timeout_sweeps_leftovers_and_reraises(repo: Path, add_failure) -> N
     assert not target.exists()
     assert not admin.exists()
     assert not _branch_exists(repo, "wt/t_timeout1")
+    # The kill also stranded the admin entry's write lock; the sweep must clear it too, or the
+    # next `git add` in that tree fails on it and `worktree prune` never removes it.
+    assert not list((repo / ".git" / "worktrees").glob("*/index.lock"))
     # The dispatcher still sees the failure (spawn_failed), and the repo itself is intact.
     assert (repo / "README.md").read_text(encoding="utf-8") == "hello\n"
 
@@ -167,7 +182,7 @@ def test_add_failure_keeps_a_preexisting_branch(repo: Path, add_failure) -> None
     assert _branch_exists(repo, "wt/t_keepbranch")  # pre-existing branch survives
     # And the retry now reuses that branch instead of forcing it again.
     assert any(
-        args[:2] == ("worktree", "add") and "-b" not in args
+        not _add_argv(args)[:1] == ("-b",) and _add_argv(args)
         for args in add_failure["calls"]
     ), add_failure["calls"]
 
@@ -182,17 +197,18 @@ def test_inconclusive_branch_probe_never_deletes_the_branch(repo: Path, monkeypa
     tip = _git("-C", str(repo), "rev-parse", "wt/t_unknown").strip()
     real_git = kbw._git
 
-    def fake_git(repo_root: Path, *args: str, timeout: int):
+    def fake_git(repo_root: Path, *args: str, timeout: int, **kwargs):
         if args[:2] == ("rev-parse", "--verify"):
             raise subprocess.TimeoutExpired(cmd=["git", *args], timeout=timeout)
-        if args[:2] == ("worktree", "add"):
-            target = Path(args[4]) if args[2] == "-b" else Path(args[2])
+        add = _add_argv(args)
+        if add:
+            target = Path(add[2]) if add[0] == "-b" else Path(add[0])
             # The branch already exists, so the add creates no ref of its own before failing.
             _simulate_killed_add(repo_root, target, "wt/t_unknown", create_branch=False)
             return subprocess.CompletedProcess(
                 ["git", *args], 128, "", "fatal: a branch named 'wt/t_unknown' already exists"
             )
-        return real_git(repo_root, *args, timeout=timeout)
+        return real_git(repo_root, *args, timeout=timeout, **kwargs)
 
     monkeypatch.setattr(kbw, "_git", fake_git)
     target = repo / ".worktrees" / "t_unknown"
@@ -272,14 +288,14 @@ def test_reuse_accepts_healthy_and_legitimately_locked_worktrees(
     calls: list[tuple[str, ...]] = []
     real_git = kbw._git
 
-    def recording_git(repo_root: Path, *args: str, timeout: int):
+    def recording_git(repo_root: Path, *args: str, timeout: int, **kwargs):
         calls.append(args)
-        return real_git(repo_root, *args, timeout=timeout)
+        return real_git(repo_root, *args, timeout=timeout, **kwargs)
 
     monkeypatch.setattr(kbw, "_git", recording_git)
     kbw._ensure_git_worktree(repo, target, "wt/t_healthy1")
 
-    assert not [args for args in calls if args[:2] == ("worktree", "add")]
+    assert not [args for args in calls if _add_argv(args)]
     assert (repo / ".git" / "worktrees" / "t_healthy1" / "locked").read_text(
         encoding="utf-8"
     ).strip() == ("in use by a session")
@@ -304,3 +320,131 @@ def test_resolve_named_path_rebuilds_a_tree_locked_initializing(repo: Path) -> N
 def test_add_timeout_is_long_enough_for_a_real_checkout() -> None:
     """Regression pin: the ~28.4k-file hermes-agent checkout needs minutes, not 60s."""
     assert kbw._WORKTREE_ADD_TIMEOUT >= 240
+
+
+# ---------------------------------------------------------------------------
+# Serialized creation: one add at a time per repository, across processes
+# ---------------------------------------------------------------------------
+
+
+def test_concurrent_adds_do_not_overlap(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two concurrent adds on one repo must never run at the same time (per-repo slot).
+
+    The dispatcher's lane loop is sequential but the systemd gateway, per-profile dispatchers and
+    transient worker gateways all point at the same clone; unserialized they start several
+    multi-hundred-MB checkouts in the same second and starve each other into the timeout that
+    poisons trees.
+    """
+    real_git = kbw._git
+    state = {"inside": 0, "peak": 0}
+    lock = threading.Lock()
+    peer_arrived = threading.Event()
+
+    def gated_git(repo_root: Path, *args: str, timeout: int, **kwargs):
+        if not _add_argv(args):
+            return real_git(repo_root, *args, timeout=timeout, **kwargs)
+        with lock:
+            state["inside"] += 1
+            state["peak"] = max(state["peak"], state["inside"])
+            if state["inside"] > 1:
+                peer_arrived.set()
+        try:
+            # Hold the critical section long enough for an unserialized peer to overlap. A
+            # serialized peer cannot reach here until this call returns, so the wait times out.
+            peer_arrived.wait(timeout=1.0)
+            return real_git(repo_root, *args, timeout=timeout, **kwargs)
+        finally:
+            with lock:
+                state["inside"] -= 1
+
+    monkeypatch.setattr(kbw, "_git", gated_git)
+    targets = [repo / ".worktrees" / f"t_conc{i}" for i in range(2)]
+    threads = [
+        threading.Thread(
+            target=kbw._ensure_git_worktree, args=(repo, target, f"wt/{target.name}")
+        )
+        for target in targets
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=180)
+
+    assert [thread.is_alive() for thread in threads] == [False, False]
+    assert state["peak"] == 1, "worktree adds overlapped on one repository"
+    for target in targets:
+        assert _git("-C", str(target), "status", "--porcelain").strip() == ""
+    assert len(list((repo / ".git" / "worktrees").glob("*/locked"))) == 0
+
+
+# ---------------------------------------------------------------------------
+# Index gate: an index-less checkout is never handed to a worker
+# ---------------------------------------------------------------------------
+
+
+def test_reuse_rebuilds_a_tree_whose_index_vanished(repo: Path) -> None:
+    """The `locked` file is not the only poison: an unlocked, index-less tree must be rebuilt.
+
+    A tree with no index reports every tracked file of HEAD as a staged deletion (28450 ``D`` on
+    hermes-agent) — one ``git add -A`` from deleting the tree. Nothing about it looks broken to
+    the old guard once ``locked`` is gone.
+    """
+    target = repo / ".worktrees" / "t_noidx1"
+    kbw._ensure_git_worktree(repo, target, "wt/t_noidx1")
+    admin = repo / ".git" / "worktrees" / "t_noidx1"
+    (admin / "index").unlink()
+    assert _git("-C", str(target), "ls-files").strip() == ""
+    assert "D  README.md" in _git("-C", str(target), "status", "--porcelain")
+
+    kbw._ensure_git_worktree(repo, target, "wt/t_noidx1")
+
+    assert (admin / "index").stat().st_size > 0
+    assert _git("-C", str(target), "ls-files").strip() != ""
+    assert _git("-C", str(target), "status", "--porcelain").strip() == ""
+    assert _branch_exists(repo, "wt/t_noidx1")
+
+
+def test_resolve_rebuilds_an_index_less_reused_worktree(repo: Path) -> None:
+    """The resolve choke point validates every hand-off return, including a caller-named reuse."""
+    named = repo / ".worktrees" / "t_noidx2"
+    kbw._ensure_git_worktree(repo, named, "wt/t_noidx2")
+    (repo / ".git" / "worktrees" / "t_noidx2" / "index").unlink()
+    task = types.SimpleNamespace(
+        id="t_noidx2", branch_name="wt/t_noidx2", workspace_path=str(named)
+    )
+
+    path, branch = kbw._resolve_worktree_workspace(task)
+
+    assert (path, branch) == (named, "wt/t_noidx2")
+    assert _git("-C", str(named), "ls-files").strip() != ""
+    assert _git("-C", str(named), "status", "--porcelain").strip() == ""
+
+
+def test_resolve_fails_closed_when_the_tree_cannot_be_rebuilt(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unready tree with no safe rebuild path must raise, not reach a worker."""
+    named = repo / ".worktrees" / "t_closed"
+    kbw._ensure_git_worktree(repo, named, "wt/t_closed")
+    monkeypatch.setattr(kbw, "_worktree_checkout_ready", lambda *a, **k: "head-unreadable")
+    task = types.SimpleNamespace(
+        id="t_closed", branch_name="wt/t_closed", workspace_path=str(named)
+    )
+
+    with pytest.raises(RuntimeError, match="not checkout-ready \\(head-unreadable\\)"):
+        kbw._resolve_worktree_workspace(task)
+
+
+def test_sweep_releases_the_leftover_admin_write_lock(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`git worktree prune` never removes the admin entry's own index.lock — the sweep must."""
+    target = repo / ".worktrees" / "t_lockleft"
+    admin = _simulate_killed_add(repo, target, "wt/t_lockleft", create_branch=False)
+    assert (admin / "index.lock").exists()
+    # Isolate the new unlink from the tree removal so the admin entry survives to be inspected.
+    monkeypatch.setattr(kbw, "_cleanup_failed_worktree_add", lambda *a, **k: None)
+
+    kbw._sweep_partial_worktree_add(repo, target, "wt/t_lockleft", delete_branch=False)
+
+    assert not (admin / "index.lock").exists()
