@@ -362,3 +362,47 @@ def test_slash_kanban_gc_dry_run_stays_dry(board):
     with kbc.connect_closing() as conn:
         assert _event_rows(conn, tid) == events_before
 
+
+def test_worktree_preserve_reason_is_conservative_outside_a_linked_worktree(tmp_path):
+    """A plain directory is never reported removable: the sweep does not guess."""
+    from hermes_cli import kanban_db_workspace as kbw
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert kbw.worktree_preserve_reason(str(plain)) == "not a linked worktree of a normal repo"
+    assert kbw.worktree_preserve_reason(str(tmp_path / "missing")) == "not a directory"
+
+
+def test_cmd_gc_dry_run_reports_a_preserved_worktree_instead_of_a_removal(
+        board, capsys, monkeypatch):
+    """The plan mirrors the real worktree predicate: a tree the sweep keeps says so.
+
+    ``_cleanup_worktree_workspace`` preserves dirty/unpushed worktrees, so a dry
+    run that printed "would clean" for one would promise a removal that the real
+    pass (e.g. the nightly reaper's) never performs.
+    """
+    import time
+
+    from hermes_cli import kanban_db_workspace as kbw
+
+    now = int(time.time())
+    wt = board / "wt-tree"
+    wt.mkdir()
+    (wt / "work.txt").write_text("unpushed", encoding="utf-8")
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="done worktree")
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='done', workspace_kind='worktree', completed_at=?,"
+                " workspace_path=?, branch_name=? WHERE id=?",
+                (now - 30 * 86400, str(wt), f"wt/{tid}", tid),
+            )
+    monkeypatch.setattr(kbw, "worktree_preserve_reason", lambda path: "unpushed commits")
+
+    assert kanban_ops._cmd_gc(_args(dry_run=True)) == 0
+    out = capsys.readouterr().out
+    assert "would keep worktree" in out and str(wt) in out, out
+    assert "would clean worktree" not in out
+    assert "0 workspace(s)" in out
+    assert (wt / "work.txt").exists()
+

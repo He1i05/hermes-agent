@@ -427,6 +427,40 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
         return None  # best-effort — never block completion
 
 
+def worktree_preserve_reason(path: str) -> Optional[str]:
+    """Why ``_cleanup_worktree_workspace`` would PRESERVE *path* (``None`` = removable).
+
+    Single source of truth for the worktree safety predicates, so a dry-run plan
+    cannot claim it would remove a tree the real sweep keeps: clean AND every
+    commit reachable from a remote-tracking ref, inside a linked worktree of a
+    normal repo. Every doubt fails safe toward a reason (preserve).
+    """
+    try:
+        from hermes_cli.worktree_ops import (
+            _worktree_has_unpushed_commits,
+            _worktree_is_dirty,
+        )
+    except Exception:
+        return "CLI safety predicates unavailable"
+    try:
+        wp = Path(path).expanduser()
+        if not wp.is_dir():
+            return "not a directory"
+        common = _git_common_dir(wp)
+        if common is None or common.name != ".git":
+            return "not a linked worktree of a normal repo"
+        repo_root = common.parent
+        if _path_key(wp.resolve(strict=False)) == _path_key(repo_root.resolve(strict=False)):
+            return "the main checkout"
+        if _worktree_is_dirty(str(wp), str(repo_root)):
+            return "dirty tree"
+        if _worktree_has_unpushed_commits(str(wp)):
+            return "unpushed commits"
+    except Exception:
+        return "safety predicates failed"
+    return None
+
+
 def _cleanup_worktree_workspace(
     task_id: str, path: str, branch_name: Optional[str] = None
 ) -> Optional[str]:
@@ -440,25 +474,17 @@ def _cleanup_worktree_workspace(
     preserved), which is what ``abandon_task`` reports as ``reaped_workspace``.
     """
     try:
-        from hermes_cli.worktree_ops import _worktree_has_unpushed_commits, _worktree_is_dirty
-    except Exception:
-        return None  # CLI safety predicates unavailable — preserve
-    try:
         wp = Path(path).expanduser()
         if not wp.is_dir():
             return
-        common = _git_common_dir(wp)
-        if common is None or common.name != ".git":
-            return  # not a linked worktree of a normal repo — never guess
-        repo_root = common.parent
-        if _path_key(wp.resolve(strict=False)) == _path_key(repo_root.resolve(strict=False)):
-            return  # never remove the main checkout
-        if _worktree_is_dirty(str(wp), str(repo_root)) or _worktree_has_unpushed_commits(str(wp)):
+        reason = worktree_preserve_reason(str(wp))
+        if reason is not None:
             _kb._log.info(
-                "Preserving worktree for task %s: dirty or unpushed work at %s",
-                task_id, wp,
+                "Preserving worktree for task %s: %s at %s",
+                task_id, reason, wp,
             )
             return
+        repo_root = _git_common_dir(wp).parent
         # Windows cannot delete a directory while this process has its current
         # directory inside it. Completed workers normally run from their own
         # linked worktree, so move this process back to the main checkout
