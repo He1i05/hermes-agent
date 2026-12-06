@@ -326,3 +326,127 @@ def test_review_lane_card_is_refused_and_blocked_too(
     with kbc.connect() as conn:
         task = kb.get_task(conn, tid)
         assert (task.status, task.block_kind) == ("blocked", "needs_input")
+
+
+# ---------------------------------------------------------------------------
+# Scratch-only cards: a prohibition is not a write intent, and no probe runs
+# ---------------------------------------------------------------------------
+
+# The BOUNDARIES line of the card that false-blocked (t_73238712). It names the checkout only to
+# forbid touching it, which the substring scope test read as "this card writes there".
+_PROHIBITION = (
+    "These files live outside the git repo (dedupe plan + probes). Do not check out, commit in, "
+    "stash in or reset the deploy checkout /home/juozas/.hermes/hermes-agent."
+)
+
+
+def test_prohibition_prose_does_not_scope_a_scratch_card(
+    deploy_repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Naming the tree to forbid touching it must not put a scratch card in scope.
+
+    Asserted through ``_git_probe`` raising: an out-of-scope card must not spawn a single git
+    process, so a checkout that is slow, locked or off-lane cannot park it.
+    """
+    body = _PROHIBITION.replace("/home/juozas/.hermes/hermes-agent", str(deploy_repo))
+    assert dt.names_deploy_root(body, deploy_repo) is True  # it does name the path …
+    assert dt.names_deploy_root_for_write(body, deploy_repo) is False
+    task = _Task(body=body, workspace_kind="scratch")
+    assert dt.card_touches_deploy_tree(task, "/tmp/elsewhere", deploy_repo) is False
+
+    def _no_git(*_a, **_k):
+        raise AssertionError("an out-of-scope card must not run git")
+
+    monkeypatch.setattr(dt, "_git_probe", _no_git)
+    monkeypatch.setattr(dt, "_git", _no_git)
+    assert dt.deploy_tree_precondition(task, "/tmp/elsewhere") is None
+
+
+def test_scratch_card_that_writes_into_the_tree_stays_in_scope(deploy_repo: Path) -> None:
+    """The write-intent rule must not become a free pass: a scratch card that edits it is caught."""
+    _off_lane(deploy_repo)
+    task = _Task(
+        body=f"Edit `{deploy_repo}/hermes_cli/config.py` and commit the fix in `{deploy_repo}`.",
+        workspace_kind="scratch",
+    )
+    assert dt.card_touches_deploy_tree(task, "/tmp/elsewhere", deploy_repo) is True
+    reason = dt.deploy_tree_precondition(task, "/tmp/elsewhere")
+    assert reason is not None and reason.startswith("deploy-tree-off-lane")
+
+
+def test_probe_never_writes_the_index(deploy_repo: Path) -> None:
+    """The probe must not take the checkout's index lock: a killed probe would strand it."""
+    # Re-writing a tracked file with identical bytes moves its mtime past the index, so the entry
+    # is "racily clean" and a plain `git status` re-hashes it, updates the index entry — and takes
+    # `.git/index.lock` to do it. Nothing about that is visible in porcelain.
+    (deploy_repo / "README.md").write_text("base\n", encoding="utf-8")
+    index_before = (deploy_repo / ".git" / "index").stat().st_mtime_ns
+
+    task = _Task(body=f"commit into `{deploy_repo}`")
+    assert dt.deploy_tree_precondition(task, "/tmp/elsewhere") is None  # clean tree, probe ran
+
+    assert not (deploy_repo / ".git" / "index.lock").exists()
+    assert (deploy_repo / ".git" / "index").stat().st_mtime_ns == index_before
+
+
+# ---------------------------------------------------------------------------
+# Unreadable is transient: book infrastructure, leave the card retryable
+# ---------------------------------------------------------------------------
+
+
+def _status_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_git_probe`` that answers normally except for ``status``, which always fails."""
+    real_probe = dt._git_probe
+
+    def probe(root: Path, *args: str, **kwargs):
+        if args[:1] == ("status",):
+            return None, "timeout timeout_s=60 elapsed_ms=60000"
+        return real_probe(root, *args, **kwargs)
+
+    monkeypatch.setattr(dt, "_git_probe", probe)
+
+
+def test_unreadable_is_transient_and_leaves_the_card_ready(
+    deploy_repo: Path, kanban_home, all_assignees_spawnable, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A probe that could not READ the tree must not park the card for a human.
+
+    ``t_73238712`` was blocked ``needs_input`` for 16 s of host load on a clean checkout. The run
+    is still booked ``spawn_failed``/``infrastructure`` (no retry budget), but the card stays
+    ``ready`` for the respawn guard to re-space.
+    """
+    _status_unreadable(monkeypatch)
+    spawns, fake_spawn = _spawn_recorder()
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="repo card", assignee="alice", body=f"commit into `{deploy_repo}`",
+        )
+        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
+
+    assert spawns == []
+    assert [row[0] for row in res.deploy_tree_refused] == [tid]
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready", "a transient probe failure must not park the card"
+        assert task.block_kind is None
+        assert task.consecutive_failures == 0
+        assert not [e for e in kb.list_events(conn, tid) if e.kind == "blocked"]
+        runs = conn.execute(
+            "SELECT outcome, error, metadata FROM task_runs WHERE task_id = ? ORDER BY id", (tid,)
+        ).fetchall()
+        spawn_runs = [r for r in runs if r["outcome"] == "spawn_failed"]
+        assert len(spawn_runs) == 1
+        assert '"infrastructure": true' in (spawn_runs[0]["metadata"] or "")
+
+
+def test_unreadable_reason_names_the_cause(deploy_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The next incident must be diagnosable without a forensic pass: say WHY and how long."""
+    _status_unreadable(monkeypatch)
+    task = _Task(body=f"commit into `{deploy_repo}`")
+    reason = dt.deploy_tree_precondition(task, "/tmp/elsewhere")
+    assert reason is not None
+    assert reason.startswith(f"deploy-tree-unreadable root={deploy_repo.resolve()}")
+    assert "cause=timeout" in reason and "elapsed_ms=" in reason
+    assert dt.deploy_tree_reason_is_transient(reason) is True
+    assert dt.deploy_tree_reason_is_transient("deploy-tree-dirty files=2") is False
+    assert dt.deploy_tree_reason_is_transient(None) is False
