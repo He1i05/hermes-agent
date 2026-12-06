@@ -284,6 +284,18 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     return _poll_loop(args.interval, tick)
 
 
+def _tree_mb(path: Path) -> float:
+    """Best-effort on-disk size of a directory tree in MiB (dry-run reporting only)."""
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                continue
+    return total / (1024 * 1024)
+
+
 def _cmd_gc(args: argparse.Namespace) -> int:
     """Remove terminal tasks' scratch workspaces, old events, and old worker logs.
 
@@ -292,15 +304,24 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     ``completed_at``, because a finished card's scratch is the evidence trail
     for its review; ``todo``/``in_progress``/``review`` (and every other
     non-terminal status) are never swept. 0 disables the done sweep.
+
+    ``--dry-run`` applies the exact same predicates and prints the plan — one
+    line per candidate workspace plus the event/log counts — while deleting
+    nothing: no rmtree, no worktree cleanup, no DELETE, no unlink. Callers that
+    schedule this verb (the nightly disk reaper) use it to stay dry.
     """
     import shutil
     event_days = getattr(args, "event_retention_days", 30)
     log_days = getattr(args, "log_retention_days", 30)
     done_days = getattr(args, "done_retention_days", 7)
+    dry_run = bool(getattr(args, "dry_run", False))
     if event_days < 0 or log_days < 0 or done_days < 0:
         return _err("kanban gc: retention days must be >= 0 (0 disables that sweep)", 2)
     scratch_root = kb.workspaces_root()
     removed_ws = 0
+    # Several rows can point at the same workspace path (a card and its retry
+    # sharing scratch); a dry run must not report the same dir twice.
+    planned: set[str] = set()
     with kbc.connect_closing() as conn:
         done_cutoff = int(time.time()) - done_days * 24 * 3600
         rows = conn.execute(
@@ -318,6 +339,13 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                 if wt_path and Path(wt_path).is_dir():
                     if kbw._defer_shared_worktree_cleanup(conn, row["id"], wt_path):
                         continue
+                    if dry_run:
+                        if wt_path in planned:
+                            continue
+                        planned.add(wt_path)
+                        print(f"would clean worktree {wt_path}  [{row['status']}]")
+                        removed_ws += 1
+                        continue
                     kbw._cleanup_worktree_workspace(row["id"], wt_path, row["branch_name"])
                     if not Path(wt_path).is_dir():
                         removed_ws += 1
@@ -333,6 +361,13 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                 continue
             if kbw._defer_shared_workspace_cleanup(conn, row["id"], path):
                 continue
+            if dry_run:
+                if str(path) in planned:
+                    continue
+                planned.add(str(path))
+                print(f"would remove {_tree_mb(path):>8.1f} MB  {path}  [{row['status']}]")
+                removed_ws += 1
+                continue
             shutil.rmtree(path, ignore_errors=True)
             if not path.exists():
                 removed_ws += 1
@@ -340,10 +375,16 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     removed_events = 0
     if event_days:
         with kbc.connect_closing() as conn:
-            removed_events = kb.gc_events(conn, older_than_seconds=event_days * 24 * 3600)
-    removed_logs = kb.gc_worker_logs(older_than_seconds=log_days * 24 * 3600) if log_days else 0
-    print(f"GC complete: {removed_ws} workspace(s), "
-          f"{removed_events} event row(s), {removed_logs} log file(s) removed")
+            removed_events = kb.gc_events(
+                conn, older_than_seconds=event_days * 24 * 3600, dry_run=dry_run)
+    removed_logs = (kb.gc_worker_logs(
+        older_than_seconds=log_days * 24 * 3600, dry_run=dry_run) if log_days else 0)
+    if dry_run:
+        print(f"GC dry run: {removed_ws} workspace(s), "
+              f"{removed_events} event row(s), {removed_logs} log file(s) would be removed")
+    else:
+        print(f"GC complete: {removed_ws} workspace(s), "
+              f"{removed_events} event row(s), {removed_logs} log file(s) removed")
     return 0
 
 
