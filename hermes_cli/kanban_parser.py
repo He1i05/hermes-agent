@@ -458,6 +458,8 @@ _SPECS = [
         _arg("--done-retention-days", type=_nonnegative_int, default=7,
              help="Remove done cards' workspaces N days after completion (default: 7; 0 disables). "
                   "Archived workspaces are always collected; todo/in_progress/review are never touched."),
+        _arg("--dry-run", action="store_true",
+             help="Print the sweep plan (candidate workspaces, event rows, log files) and delete nothing"),
     ], help="Garbage-collect terminal-task workspaces, old events, and old logs"),
     _cmd("repair", [_json_flag(help="Emit the repair report as JSON")],
          help="Check kanban.db integrity and auto-repair index-only corruption",

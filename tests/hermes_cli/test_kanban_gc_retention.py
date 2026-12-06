@@ -38,10 +38,11 @@ def _old_log_file() -> Path:
     os.utime(p, (0, 0))
     return p
 
-def _args(event_days=30, log_days=30, done_days=7):
+def _args(event_days=30, log_days=30, done_days=7, dry_run=False):
     return argparse.Namespace(event_retention_days=event_days,
                               log_retention_days=log_days,
-                              done_retention_days=done_days)
+                              done_retention_days=done_days,
+                              dry_run=dry_run)
 
 def test_gc_events_rejects_negative_window(board):
     with kbc.connect_closing() as conn:
@@ -276,3 +277,88 @@ def test_cleanup_workspace_keeps_scratch_when_other_boards_cannot_be_listed(boar
         kbw._cleanup_workspace(conn, archived)
         assert _deferred_reasons(conn, archived) == ["shared", "shared", "unknown"]
     assert (shared / "note.txt").read_text(encoding="utf-8") == "still needed"
+
+
+def test_gc_events_dry_run_counts_without_deleting(board):
+    with kbc.connect_closing() as conn:
+        tid = _done_task_with_old_event(conn)
+        before = _event_rows(conn, tid)
+        assert kb.gc_events(conn, older_than_seconds=0, dry_run=True) >= before
+    with kbc.connect_closing() as conn:
+        assert _event_rows(conn, tid) == before
+        assert kb.gc_events(conn, older_than_seconds=0) >= before
+    with kbc.connect_closing() as conn:
+        assert _event_rows(conn, tid) == 0
+
+
+def test_gc_worker_logs_dry_run_counts_without_unlinking(board):
+    log = _old_log_file()
+    assert kb.gc_worker_logs(older_than_seconds=0, dry_run=True) == 1
+    assert log.exists()
+    assert kb.gc_worker_logs(older_than_seconds=0) == 1
+    assert not log.exists()
+
+
+def test_cmd_gc_dry_run_reports_the_plan_and_deletes_nothing(board, capsys):
+    """``--dry-run`` runs the sweep's exact predicates, prints the plan, deletes nothing.
+
+    A scheduled caller (the nightly disk reaper) passes ``--dry-run`` through; if
+    any write leaked here a dry run of the reaper would start reaping the board.
+    """
+    import time
+
+    now = int(time.time())
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="old done")
+        ws = kb.workspaces_root() / tid
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='done', workspace_kind='scratch', completed_at=?,"
+                " workspace_path=? WHERE id=?",
+                (now - 30 * 86400, str(ws), tid),
+            )
+        ws.mkdir(parents=True)
+        (ws / "note.txt").write_text("scratch", encoding="utf-8")
+        # A second done row pointing at the same dir: the plan must list it once.
+        twin = kb.create_task(conn, title="old done twin")
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='done', workspace_kind='scratch', completed_at=?,"
+                " workspace_path=? WHERE id=?",
+                (now - 30 * 86400, str(ws), twin),
+            )
+        event_tid = _done_task_with_old_event(conn)
+        events_before = _event_rows(conn, event_tid)
+    log = _old_log_file()
+
+    assert kanban_ops._cmd_gc(_args(dry_run=True)) == 0
+    out = capsys.readouterr().out
+    assert "GC dry run:" in out
+    assert "would remove" in out and str(ws) in out
+    assert out.count(str(ws)) == 1, out
+    # Nothing was deleted or unlinked.
+    assert (ws / "note.txt").exists()
+    assert log.exists()
+    with kbc.connect_closing() as conn:
+        assert _event_rows(conn, event_tid) == events_before
+
+    # The same plan applied for real still does the work.
+    assert kanban_ops._cmd_gc(_args()) == 0
+    assert not ws.exists()
+    assert not log.exists()
+
+
+def test_slash_kanban_gc_dry_run_stays_dry(board):
+    """``/kanban gc --dry-run`` reaches ``_cmd_gc`` with the flag, not a usage error."""
+    from hermes_cli import kanban
+
+    with kbc.connect_closing() as conn:
+        tid = _done_task_with_old_event(conn)
+        events_before = _event_rows(conn, tid)
+    log = _old_log_file()
+    out = kanban.run_slash("gc --dry-run")
+    assert "GC dry run" in out
+    assert log.exists()
+    with kbc.connect_closing() as conn:
+        assert _event_rows(conn, tid) == events_before
+

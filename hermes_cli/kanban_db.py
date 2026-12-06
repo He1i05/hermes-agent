@@ -4459,31 +4459,54 @@ def _retention_seconds(older_than_seconds: int) -> int:
     return older_than_seconds
 
 
-def gc_events(conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3600) -> int:
+_GC_EVENTS_WHERE = (
+    "created_at < ? AND kind != 'decomposed' AND task_id IN "
+    "(SELECT id FROM tasks WHERE status IN ('done', 'archived'))"
+)
+
+
+def gc_events(conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3600,
+              dry_run: bool = False) -> int:
     """Prune old done/archived events, retaining decomposition identity until task deletion.
 
     ``older_than_seconds=0`` means everything older than now; the CLI maps
     ``--event-retention-days 0`` to "disabled" before calling this.
+    ``dry_run=True`` runs the identical predicate as a COUNT and writes nothing.
     """
     cutoff = int(time.time()) - _retention_seconds(older_than_seconds)
+    if dry_run:
+        return int(conn.execute(
+            f"SELECT count(*) FROM task_events WHERE {_GC_EVENTS_WHERE}", (cutoff,)
+        ).fetchone()[0])
     with write_txn(conn):
         cur = conn.execute(
-            "DELETE FROM task_events WHERE created_at < ? AND kind != 'decomposed' AND task_id IN "
-            "(SELECT id FROM tasks WHERE status IN ('done', 'archived'))", (cutoff,),
+            f"DELETE FROM task_events WHERE {_GC_EVENTS_WHERE}", (cutoff,),
         )
     return int(cur.rowcount or 0)
 
 
-def gc_worker_logs(*, older_than_seconds: int = 30 * 24 * 3600, board: Optional[str] = None) -> int:
+def gc_worker_logs(*, older_than_seconds: int = 30 * 24 * 3600, board: Optional[str] = None,
+                   dry_run: bool = False) -> int:
     """Delete worker log files older than the cutoff on one board; returns the count.
 
     ``older_than_seconds=0`` means everything older than now; the CLI maps
     ``--log-retention-days 0`` to "disabled" before calling this.
+    ``dry_run=True`` counts the files the sweep would unlink and deletes nothing.
     """
     older_than_seconds = _retention_seconds(older_than_seconds)
     log_dir = worker_logs_dir(board=board)
     if not log_dir.exists():
         return 0
+    if dry_run:
+        cutoff = time.time() - older_than_seconds
+        planned = 0
+        for path in log_dir.glob("*"):
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    planned += 1
+            except OSError:  # unreadable entry: the real sweep would skip it too
+                continue
+        return planned
     return unlink_files_older_than(log_dir, "*", older_than_seconds)
 
 
