@@ -319,6 +319,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
         return _err("kanban gc: retention days must be >= 0 (0 disables that sweep)", 2)
     scratch_root = kb.workspaces_root()
     removed_ws = 0
+    failed_ws = 0
     # Several rows can point at the same workspace path (a card and its retry
     # sharing scratch); a dry run must not report the same dir twice.
     planned: set[str] = set()
@@ -374,7 +375,16 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                 print(f"would remove {_tree_mb(path):>8.1f} MB  {path}  [{row['status']}]")
                 removed_ws += 1
                 continue
-            shutil.rmtree(path, ignore_errors=True)
+            try:
+                shutil.rmtree(path)
+            except OSError as exc:
+                # Root-owned leftovers (dockerised actor runs write as root) cannot
+                # be removed by the profile user. Say so instead of reporting a
+                # clean GC that silently left the workspace in place.
+                failed_ws += 1
+                print(f"kanban gc: could not remove {path}: {exc.strerror or exc}",
+                      file=sys.stderr, flush=True)
+                continue
             if not path.exists():
                 removed_ws += 1
 
@@ -389,8 +399,9 @@ def _cmd_gc(args: argparse.Namespace) -> int:
         print(f"GC dry run: {removed_ws} workspace(s), "
               f"{removed_events} event row(s), {removed_logs} log file(s) would be removed")
     else:
+        refused = f", {failed_ws} workspace(s) refused (see stderr)" if failed_ws else ""
         print(f"GC complete: {removed_ws} workspace(s), "
-              f"{removed_events} event row(s), {removed_logs} log file(s) removed")
+              f"{removed_events} event row(s), {removed_logs} log file(s) removed{refused}")
     return 0
 
 
