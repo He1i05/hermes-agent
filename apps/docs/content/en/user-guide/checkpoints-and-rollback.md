@@ -342,6 +342,7 @@ python3 scripts/profile_retention.py --apply --quiet  # cron form
 retention:
   caches:
     max_age_days: 14          # evict top-level cache entries older than this
+    scratch_max_age_days: 3   # cache/scratch probe homes age faster than the rest
     min_age_hours: 6          # never touch anything newer, even over the ceiling
     max_profile_mb: 2048      # per-profile ceiling; oldest eligible entries go first
   checkpoints:
@@ -349,17 +350,34 @@ retention:
     max_age_days: 7           # drop projects untouched longer than this (beyond the newest N)
     min_keep_hours: 12        # the ceiling never drops a project touched this recently
     max_profile_mb: 500       # per-profile store cap; oldest remaining projects go first
+  gc:                         # home-level sweeps (nothing here belongs to a profile)
+    keep_installs: 2          # install stores kept besides the live one
+    installs_min_age_hours: 6 # a freshly fetched store is never removed
+    throwaway_max_age_days: 3 # ~/tmp-review-*, ~/tmp-clones, generation-pool, work/recovery-fix
+    throwaway_min_age_hours: 6
+    sweep_installs: true      # false = leave installs/ entirely alone
+    sweep_throwaways: true    # false = leave the throwaway trees alone
 ```
 
-The pass only scans `profiles/<name>/cache/` and `profiles/<name>/checkpoints/`.
-It never follows a symlink out of a profile, and it never removes SQLite
-databases or their sidecars (`state.db*`, `kanban.db*`, `*.db`, `*.sqlite*`) —
-a directory tree holding one of those is excluded whole. `cache/scratch`
-entries named after a kanban card — the `t_<id>` token anywhere in the name,
-so `t_<id>-…`, `t_<id>_…` and prefixed names like `hermes-verify-t_<id>-…` all
-count — are kept while that card is not `done`/`archived`, so a blocked or
-queued card keeps its probe files. Re-running is idempotent: a second pass plans
-nothing new.
+The pass only scans `profiles/<name>/cache/` and `profiles/<name>/checkpoints/`,
+plus the home-level `gc` roots. It never follows a symlink out of a profile.
+A database is protected only while it is **live**: at a canonical path
+(`profiles/<name>/state.db*`, `kanban.db*`), sharing a live database's inode, or
+held open by a running process. A probe HOME's copy of `state.db` is *not* live
+and ages out on its directory mtime like any other cache content — that is what
+keeps multi-gigabyte probe/restore directories from becoming immortal.
+`cache/scratch` entries named after a kanban card — the `t_<id>` token anywhere
+in the name, so `t_<id>-…`, `t_<id>_…` and prefixed names like
+`hermes-verify-t_<id>-…` all count — are kept while that card is not
+`done`/`archived`, so a blocked or queued card keeps its probe files. Re-running
+is idempotent: a second pass plans nothing new.
+
+The `gc` sweep keeps the live install store (verified through `/proc` mappings
+and symlinks) plus the `keep_installs` newest; `hermes-agent/.worktrees` entries
+go only when git does not register them, after `git worktree prune`. Kanban card
+workspaces are **not** touched here — `hermes kanban gc --done-retention-days N`
+owns those (`archived` immediately, `done` N days after completion, never
+`todo`/`in_progress`/`review`).
 
 When the newest checkpoint projects alone exceed `max_profile_mb`, the store
 stays above the cap and that is reported: one rollback snapshot per live project
