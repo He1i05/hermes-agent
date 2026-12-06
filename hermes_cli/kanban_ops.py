@@ -343,6 +343,12 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                         if wt_path in planned:
                             continue
                         planned.add(wt_path)
+                        blocked = kbw.worktree_preserve_reason(wt_path)
+                        if blocked:
+                            # The real pass would keep it (dirty/unpushed tree):
+                            # the plan must not promise a removal that won't happen.
+                            print(f"would keep worktree {wt_path}  [{row['status']}] ({blocked})")
+                            continue
                         print(f"would clean worktree {wt_path}  [{row['status']}]")
                         removed_ws += 1
                         continue
