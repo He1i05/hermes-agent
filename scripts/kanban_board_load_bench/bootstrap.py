@@ -29,7 +29,18 @@ def pin_worktree_source() -> Path:
 
 
 def pin_scratch_kanban_home(home: str) -> None:
-    """Point every kanban path resolver at the scratch copy, never the live board."""
+    """Point every kanban path resolver at the scratch copy, never the live board.
+
+    The harness has no reasonable non-temp default: ``home`` is required by every
+    caller and is refused when it resolves to the production board. A "temp" home
+    under ``~/.hermes`` used to collapse back to the live root, which is how probe
+    cards landed on the operator's board on 2026-12-06 — so the refusal keys on the
+    path, not on the caller's belief that it passed a scratch dir.
+    """
+    from hermes_cli.kanban_test_isolation import refuse_live_board
+
+    scratch = Path(home).expanduser()
+    refuse_live_board(scratch / "kanban.db", op="kanban_board_load_bench")
     os.environ["HERMES_HOME"] = home
     os.environ["HERMES_KANBAN_HOME"] = home
     for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK",

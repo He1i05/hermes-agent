@@ -133,14 +133,24 @@ def _apply_pardir(spelled: str) -> str:
 
 
 def _hermes_root_of(native_home: Path, env_path: Path | None) -> Path:
-    """The root that holds *env_path*: the native home, a custom root, or *env_path* itself."""
+    """The root that holds *env_path*: the native home, a custom root, or *env_path* itself.
+
+    Only the documented layout collapses a nested home back to the native root —
+    ``HERMES_HOME`` itself, or ``<native>/profiles/<name>``. Any other home under the
+    native root (``<native>/profiles/<name>/cache/scratch/x``, a worker scratch dir, a
+    pytest ``tmp_path`` when TMPDIR lives inside ``~/.hermes``) is its OWN root.
+    Collapsing those made "point HERMES_HOME at a temp dir" a no-op on this host, so
+    hermetic kanban/state probes silently resolved the LIVE database (2026-12-06).
+    """
     if env_path is None:
         return native_home
     try:
-        env_path.resolve().relative_to(native_home.resolve())  # under ~/.hermes (normal or profile mode)
+        parts = env_path.resolve().relative_to(native_home.resolve()).parts
     except ValueError:  # Docker/custom root: <root>/profiles/<name> -> <root>, else HERMES_HOME itself
         return profile_layout_root(env_path)
-    return native_home
+    if not parts or (len(parts) == 2 and parts[0] == "profiles"):
+        return native_home
+    return env_path
 
 
 def profile_layout_root(env_path: Path) -> Path:
