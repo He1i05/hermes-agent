@@ -25,6 +25,11 @@ hh = Path(os.environ["HERMES_HOME"])
 hh.mkdir(exist_ok=True)
 (hh / "config.yaml").write_text("toolsets: [kanban]\n")
 db = home / "assigned.db"
+# The probe writes cards, so assert the target is not the operator's board before the
+# first write: this is the shape (plain script, temp HOME under the Hermes root) that
+# leaked fixtures on 2026-12-06.
+from hermes_cli.kanban_test_isolation import refuse_live_board
+refuse_live_board(db, op="kanban_scope_probe")
 conn = connect(db)
 own, foreign = [kb.create_task(conn, title=x) for x in ("owner", "foreign")]
 for t in (own, foreign):

@@ -292,6 +292,21 @@ DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 60 * 60
 # under memory.high, SIGKILL pending): releasing now would spawn a duplicate.
 RECLAIM_DEFER_GRACE_SECONDS = 120
 
+# ``heartbeat_claim`` always writes ``now + ttl``, so a ``claim_expires`` further
+# ahead than this horizon cannot be produced by a live claim: it is fixture /
+# manual-SQL / restore damage, and waiting for it pins the card against
+# ``max_in_progress_per_profile`` for as long as the stamp says. On 2026-12-06 two
+# such rows (``claim_expires`` = 2027-01-15) held both ``@builder`` slots for 2.5 h.
+# The effective horizon is never below ``2 * ttl`` so a deliberately long TTL still
+# works (see :func:`_resolve_claim_horizon_seconds`).
+MAX_PLAUSIBLE_CLAIM_AHEAD_SECONDS = 24 * 60 * 60
+
+# ``claim_task`` leaves ``worker_pid`` NULL until the spawn binds it (seconds). A
+# claim still unbound after this grace means the dispatcher died between claim and
+# spawn binding — nothing else reclaims it before the TTL, and nothing at all when
+# the stamp is implausible.
+UNBOUND_CLAIM_GRACE_SECONDS = 5 * 60
+
 
 def _resolve_claim_ttl_seconds(ttl_seconds: Optional[int] = None) -> int:
     """Explicit ``ttl_seconds`` > ``HERMES_KANBAN_CLAIM_TTL_SECONDS`` > default."""
@@ -299,6 +314,22 @@ def _resolve_claim_ttl_seconds(ttl_seconds: Optional[int] = None) -> int:
         return max(1, int(ttl_seconds))
 
     return _env_int("HERMES_KANBAN_CLAIM_TTL_SECONDS", DEFAULT_CLAIM_TTL_SECONDS, minimum=1)
+
+
+def _resolve_claim_horizon_seconds() -> int:
+    """How far ahead a ``claim_expires`` stays plausible; never below ``2 * ttl``."""
+    configured = _env_int(
+        "HERMES_KANBAN_MAX_PLAUSIBLE_CLAIM_AHEAD_SECONDS",
+        MAX_PLAUSIBLE_CLAIM_AHEAD_SECONDS, minimum=60,
+    )
+    return max(configured, 2 * _resolve_claim_ttl_seconds())
+
+
+def _resolve_unbound_claim_grace_seconds() -> int:
+    """Grace between ``claim_task`` and the spawn binding ``worker_pid``."""
+    return _env_int(
+        "HERMES_KANBAN_UNBOUND_CLAIM_GRACE_SECONDS", UNBOUND_CLAIM_GRACE_SECONDS, minimum=0,
+    )
 
 
 # ``detect_crashed_workers`` skips ``_pid_alive`` this long after start: the
@@ -597,8 +628,18 @@ def _board_path(
 
 def kanban_db_path(board: Optional[str] = None) -> Path:
     """``kanban.db`` path: ``HERMES_KANBAN_DB`` pins it (injected into workers);
-    ``default`` -> ``<root>/kanban.db`` (back-compat), else the board dir."""
-    return _board_path("HERMES_KANBAN_DB", board, ("kanban.db",), "kanban.db")
+    ``default`` -> ``<root>/kanban.db`` (back-compat), else the board dir.
+
+    Every writer bottoms out here, so this is also the test-isolation choke point:
+    under pytest the resolver refuses a production board instead of returning it
+    (:func:`hermes_cli.kanban_test_isolation.assert_isolated_db_path`). The pins are
+    inherited by design, so an unscrubbed test process would otherwise resolve the
+    operator's board no matter what ``HERMES_HOME`` says (#69283, 2026-12-06 incident).
+    """
+    path = _board_path("HERMES_KANBAN_DB", board, ("kanban.db",), "kanban.db")
+    from hermes_cli.kanban_test_isolation import assert_isolated_db_path
+
+    return assert_isolated_db_path(path, op="kanban_db_path", board=board)
 
 
 def workspaces_root(board: Optional[str] = None) -> Path:
@@ -1869,6 +1910,9 @@ def _end_run(
     run_id = _current_run_id(conn, task_id)
     if run_id is None:
         return None
+    # ``task_id = ?`` is the invariant ``task_runs.task_id == tasks.id``: a crossed
+    # ``current_run_id`` (fixture/manual SQL/restore) must never close — or write an
+    # outcome into — ANOTHER task's run history (2026-12-06 incident).
     conn.execute(
         """
         UPDATE task_runs
@@ -1880,9 +1924,10 @@ def _end_run(
                ended_at      = ?,
                claim_expires = NULL
          WHERE id = ?
+           AND task_id = ?
            AND ended_at IS NULL
         """,
-        (status or outcome, outcome, summary, error, _json_or_null(metadata), now, run_id),
+        (status or outcome, outcome, summary, error, _json_or_null(metadata), now, run_id, task_id),
     )
     conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,))
     return run_id
@@ -2310,17 +2355,66 @@ def heartbeat_claim(
 
 
 def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> Optional[int]:
-    """Mirror a task claim extension onto its active run row; returns that run id."""
+    """Mirror a task claim extension onto its active run row; returns that run id.
+
+    Only a run whose ``task_id`` matches is extended (and returns an id) — a crossed
+    ``current_run_id`` must not push a foreign run's expiry forward.
+    """
     run_id = _current_run_id(conn, task_id)
     if run_id is not None:
-        conn.execute("UPDATE task_runs SET claim_expires = ? WHERE id = ?", (expires, run_id))
+        cur = conn.execute(
+            "UPDATE task_runs SET claim_expires = ? WHERE id = ? AND task_id = ?",
+            (expires, run_id, task_id),
+        )
+        if cur.rowcount != 1:
+            _log.warning(
+                "kanban: current_run_id %s does not belong to task %s; not extending that run",
+                run_id, task_id,
+            )
+            return None
     return run_id
+
+
+def _claim_reclaim_reason(
+    row: sqlite3.Row, *, now: int, horizon: int, unbound_grace: int,
+) -> Optional[str]:
+    """Why this ``running`` claim must be reclaimed now (None = leave it alone).
+
+    ``ttl_expired``        the ordinary path: ``claim_expires < now``.
+    ``run_mismatch``       ``current_run_id`` names a run that does not exist or
+                           belongs to ANOTHER task (the LEFT JOIN found no run whose
+                           ``task_id`` matches) — every later ``_end_run``/extension
+                           would act on a foreign run's history.
+    ``implausible_expiry`` stamped further ahead than ``heartbeat_claim`` can ever
+                           write (> ``now + horizon``): fixture/manual-SQL/restore
+                           damage, immortal against the TTL sweep.
+    ``unbound_claim``      ``claim_lock`` set but ``worker_pid`` still NULL past the
+                           spawn grace: the dispatcher died between claim and spawn
+                           binding, and nothing else reclaims that shape.
+
+    ``claim_expires`` is read through ``_to_epoch`` because an outside writer may
+    store it as TEXT — SQLite orders TEXT above INTEGER, so the filter lives here.
+    """
+    expires = _to_epoch(row["claim_expires"])
+    if expires is None:
+        return None
+    if expires < now:
+        return "ttl_expired"
+    if row["current_run_id"] is not None and _row_get(row, "matched_run_id") is None:
+        return "run_mismatch"
+    if expires > horizon:
+        return "implausible_expiry"
+    if row["worker_pid"] is None:
+        claimed_at = _to_epoch(_row_get(row, "run_started_at"))
+        if claimed_at is None or claimed_at < now - unbound_grace:
+            return "unbound_claim"
+    return None
 
 
 def release_stale_claims(
     conn: sqlite3.Connection, *, signal_fn=None, failure_limit: Optional[int] = None,
 ) -> int:
-    """Reclaim ``running`` tasks whose claim expired; returns the count reclaimed.
+    """Reclaim ``running`` tasks whose claim can no longer be trusted; returns the count.
 
     Every reclaim that actually releases a claim is a non-success attempt and
     is booked through ``_record_task_failure`` (#111306): a claim that expired
@@ -2345,19 +2439,35 @@ def release_stale_claims(
     so any genuinely active worker keeps its heartbeat fresh as a side effect of normal API traffic.
     ``enforce_max_runtime`` and ``detect_crashed_workers`` remain the upper bounds for genuinely wedged or
     dead workers.
+
+    Besides the TTL, three damaged-claim shapes are reclaimed (see
+    :func:`_claim_reclaim_reason`): an implausible far-future ``claim_expires``, a
+    claim that never bound a ``worker_pid``, and a ``current_run_id`` that does not
+    belong to this task. On 2026-12-06 exactly that combination (``claim_expires``
+    2027-01-15, ``worker_pid`` NULL, ``current_run_id`` pointing at another card's
+    run) made two fixture rows immortal and starved ``@builder`` for 2.5 h.
     """
     now = int(time.time())
     reclaimed = 0
     host_prefix = _host_prefix()
-    stale = conn.execute(
-        "SELECT id, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
-        "       assignee "
-        "FROM tasks "
-        "WHERE status = 'running' AND claim_expires IS NOT NULL "
-        "  AND claim_expires < ?", (now,),
+    horizon = now + _resolve_claim_horizon_seconds()
+    unbound_grace = _resolve_unbound_claim_grace_seconds()
+    # One scan of the running set, filtered in Python (see _claim_reclaim_reason).
+    # The LEFT JOIN carries run identity so ``task_runs.task_id != tasks.id`` is
+    # visible here — no other sweep enforces that invariant.
+    rows = conn.execute(
+        "SELECT t.id, t.claim_lock, t.worker_pid, t.worker_started_at, t.claim_expires, "
+        "       t.last_heartbeat_at, t.assignee, t.current_run_id, "
+        "       r.id AS matched_run_id, r.started_at AS run_started_at "
+        "FROM tasks t "
+        "LEFT JOIN task_runs r ON r.id = t.current_run_id AND r.task_id = t.id "
+        "WHERE t.status = 'running' AND t.claim_expires IS NOT NULL"
     ).fetchall()
     from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
-    for row in stale:
+    for row in rows:
+        reason = _claim_reclaim_reason(row, now=now, horizon=horizon, unbound_grace=unbound_grace)
+        if reason is None:
+            continue
         if owner_reclaim_blocked(conn, row["id"]):
             continue
         host_local = (row["claim_lock"] or "").startswith(host_prefix)
@@ -2366,8 +2476,17 @@ def release_stale_claims(
         # observable progress — reclaim even if the PID is alive (logic loop).
         heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = _row_get(row, "worker_started_at")
-        if (host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
-                and not heartbeat_stale):
+        worker_alive = bool(row["worker_pid"]) and _worker_alive(row["worker_pid"], started_at)
+        if worker_alive and host_local and not heartbeat_stale:
+            if reason == "run_mismatch":
+                # Reclaiming a live worker would spawn a duplicate beside it and still
+                # not repair the pointer; surface it and retry next tick.
+                _log.warning(
+                    "kanban reclaim: task %s is running with a foreign current_run_id (%s) "
+                    "but worker pid %s is alive on this host — deferring",
+                    row["id"], row["current_run_id"], row["worker_pid"],
+                )
+                continue
             _extend_live_stale_claim(conn, row, now)
             continue
 
@@ -2387,32 +2506,50 @@ def release_stale_claims(
             if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
                 continue
             retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
+            # CAS pins the exact ``claim_expires`` that was selected (not ``< now``): a
+            # heartbeat that landed since the scan changes it and wins, while an
+            # implausible far-future or unbound stamp matches here too.
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
                 "WHERE id = ? AND status = 'running' AND claim_lock IS ? "
-                "AND claim_expires IS NOT NULL AND claim_expires < ? "
+                "AND claim_expires IS ? "
                 # A worker that registered its own pid since the SELECT keeps its claim.
                 "AND worker_pid IS ?",
-                (retry_status, row["id"], row["claim_lock"], now, row["worker_pid"]),
+                (retry_status, row["id"], row["claim_lock"], row["claim_expires"], row["worker_pid"]),
             )
             if cur.rowcount != 1:
                 continue
-            run_id = _record_reclaim(
-                conn, row["id"], termination,
-                error=error,
-                payload={
-                    "stale_lock": row["claim_lock"],
-                    "worker_pid": _opt_int(row["worker_pid"]),
-                    "claim_expires": _to_epoch(row["claim_expires"]),
-                    "last_heartbeat_at": hb,
-                    "now": now,
-                    "host_local": host_local,
-                    "heartbeat_stale": bool(heartbeat_stale),
-                    "retry_status": retry_status,
-                },
-            )
+            payload = {
+                "reason": reason,
+                "stale_lock": row["claim_lock"],
+                "worker_pid": _opt_int(row["worker_pid"]),
+                "claim_expires": _to_epoch(row["claim_expires"]),
+                "last_heartbeat_at": hb,
+                "now": now,
+                "host_local": host_local,
+                "heartbeat_stale": bool(heartbeat_stale),
+                "retry_status": retry_status,
+            }
+            if reason == "run_mismatch":
+                # Never hand a foreign run to ``_end_run``: drop the pointer and record
+                # the damage on THIS task only (run_id=None: the event belongs to no run).
+                payload["foreign_run_id"] = _opt_int(row["current_run_id"])
+                payload["matched_run_id"] = _opt_int(_row_get(row, "matched_run_id"))
+                conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (row["id"],))
+                _append_event(conn, row["id"], "reclaimed", payload, run_id=None)
+                run_id = None
+            else:
+                run_id = _record_reclaim(conn, row["id"], termination, error=error, payload=payload)
             reclaimed += 1
+        if reason != "ttl_expired":
+            # TTL reclaims are steady-state; the damaged shapes are incidents worth a line.
+            _log.info(
+                "kanban reclaim: task %s reclaimed early (%s): claim_expires=%r "
+                "worker_pid=%r current_run_id=%r",
+                row["id"], reason, _to_epoch(row["claim_expires"]),
+                _opt_int(row["worker_pid"]), _opt_int(row["current_run_id"]),
+            )
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
         # the run ended without a verdict, so it counts toward the breaker and a
         # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
@@ -2446,17 +2583,17 @@ def _record_reclaim(
 
 
 def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: int) -> None:
-    """TTL-expired claim whose host-local worker is alive: extend instead of
-    reclaiming (``claim_extended`` event). CAS on the same expired lock so a
-    concurrent reclaimer wins cleanly."""
+    """Claim needing attention whose host-local worker is alive: extend instead of
+    reclaiming (``claim_extended`` event). CAS on the observed ``claim_expires`` so a
+    concurrent reclaimer wins cleanly — and so an implausible far-future stamp is
+    rewritten to a normal ``now + ttl`` rather than left immortal."""
     new_expires = now + _resolve_claim_ttl_seconds()
     with write_txn(conn):
         cur = conn.execute(
             "UPDATE tasks SET claim_expires = ? "
             "WHERE id = ? AND status = 'running' "
             "  AND claim_lock IS ? "
-            "  AND claim_expires IS NOT NULL "
-            "  AND claim_expires < ?", (new_expires, row["id"], row["claim_lock"], now),
+            "  AND claim_expires IS ?", (new_expires, row["id"], row["claim_lock"], row["claim_expires"]),
         )
         if cur.rowcount != 1:
             return

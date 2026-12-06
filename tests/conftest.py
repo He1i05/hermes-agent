@@ -790,6 +790,61 @@ def _kanban_write_guard(_hermetic_environment, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _kanban_test_isolation(_hermetic_environment, request, monkeypatch):
+    """Arm the in-library kanban isolation guard and prove this test is hermetic.
+
+    ``_kanban_write_guard`` above only patches ``connect``, and only when the kanban
+    modules are already imported — it cannot reach a subprocess, and neither leak
+    cohort of 2026-12-06 ever reached it. ``hermes_cli.kanban_test_isolation`` refuses
+    at the resolver/connect choke points instead, keyed on the RESOLVED path against
+    the root the OS account really owns, so an inherited ``HERMES_KANBAN_DB`` pin
+    cannot outrun it. Here we hand the guard the pre-sandbox production roots and
+    assert — lexically first, so proving isolation never stat()s the operator's
+    board (``tests/home_io_guard``) — that this test's resolved DB is not one.
+    """
+    kb = sys.modules.get("hermes_cli.kanban_db")
+    if kb is None or getattr(kb, "kanban_db_path", None) is None:
+        yield
+        return
+    from hermes_cli import kanban_test_isolation as kti
+
+    if request.node.get_closest_marker("live_system_guard_bypass") is not None:
+        monkeypatch.setattr(kti, "_BYPASS", True)
+        yield
+        return
+
+    production_roots = [Path(_REAL_KANBAN_ROOT)]
+    if _PRE_SANDBOX_KANBAN_OVERRIDE:
+        production_roots.append(Path(_PRE_SANDBOX_KANBAN_OVERRIDE).expanduser())
+    if _PRE_SANDBOX_HERMES_HOME and not _hermes_home_points_at_production(
+        _PRE_SANDBOX_HERMES_HOME
+    ):
+        production_roots.append(Path(_PRE_SANDBOX_HERMES_HOME).expanduser())
+    monkeypatch.setattr(kti, "_EXTRA_DENY_ROOTS", tuple(production_roots))
+    monkeypatch.setattr(kti, "_BYPASS", False)
+
+    # kanban_db_path() itself raises when the guard fires; that failure is the point.
+    path = Path(kb.kanban_db_path()).expanduser()
+    live = [root for root in production_roots if kti.is_production_board_path(path, root)]
+    if not live:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        live = [root for root in production_roots if kti.is_production_board_path(resolved, root)]
+    if live:
+        raise AssertionError(
+            "kanban test isolation: this test resolved the production kanban DB at "
+            f"{path} (production root {live[0]}); "
+            f"HERMES_HOME={os.environ.get('HERMES_HOME')!r}, "
+            f"HERMES_KANBAN_DB={os.environ.get('HERMES_KANBAN_DB')!r}. "
+            "Point HERMES_KANBAN_HOME (and clear HERMES_KANBAN_DB) at a temp dir OUTSIDE "
+            "the Hermes root, or mark the test @pytest.mark.live_system_guard_bypass."
+        )
+    yield
+
+
+@pytest.fixture(autouse=True)
 def scratch_prune_spawns(monkeypatch):
     """No test starts a real detached scratch prune (one would outlive the test, and get any
     Popen mock the test installed): ``spawn_prune`` only records the scratch dir it was given.
