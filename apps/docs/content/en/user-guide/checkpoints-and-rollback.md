@@ -345,6 +345,11 @@ retention:
     scratch_max_age_days: 3   # cache/scratch probe homes age faster than the rest
     min_age_hours: 6          # never touch anything newer, even over the ceiling
     max_profile_mb: 2048      # per-profile ceiling; oldest eligible entries go first
+    clock: content            # scratch ages on its newest file write; "dir" = legacy directory clock
+    scratch_cap_mb: 1024      # per-profile cache/scratch cap, independent of the age windows; 0 = off
+    content_walk_max_depth: 16          # content-age walk depth cap per entry
+    content_walk_max_nodes: 400000      # node cap per sweep, shared by every entry
+    content_walk_budget_seconds: 60.0   # wall-clock budget for the whole sweep's walks
   checkpoints:
     keep_last_projects: 5     # always keep the N most recently used workdirs
     max_age_days: 7           # drop projects untouched longer than this (beyond the newest N)
@@ -366,6 +371,22 @@ A database is protected only while it is **live**: at a canonical path
 held open by a running process. A probe HOME's copy of `state.db` is *not* live
 and ages out on its directory mtime like any other cache content — that is what
 keeps multi-gigabyte probe/restore directories from becoming immortal.
+
+A scratch entry's own directory mtime only moves when a *direct* child is
+created, deleted or renamed, so a probe HOME whose files were last written
+months ago still looked fresh after one child was rewritten. `clock: content`
+therefore ages `cache/scratch` entries on the **newest** regular-file mtime in
+the tree (one archived file never condemns a live tree), while every other cache
+entry keeps the directory clock; `CacheEntry.mtime` still means the entry
+directory itself, because the pre-delete re-check compares exactly that. An entry
+whose walk is truncated by `content_walk_max_depth` / `content_walk_max_nodes` /
+`content_walk_budget_seconds` falls back to the directory clock, so a degraded
+sweep is exactly as aggressive as before, never more — the manifest then carries
+a `# degraded: …` line and the report a `degraded:` line (not an error, exit
+code stays 0). `scratch_cap_mb` bounds one profile's `cache/scratch`
+independently of the age windows: least-recently-written entries go first until
+the surviving sum fits, protected entries count toward the sum but are never
+deleted, and the loop stops as soon as the projected survivors fit.
 `cache/scratch` entries named after a kanban card — the `t_<id>` token anywhere
 in the name, so `t_<id>-…`, `t_<id>_…` and prefixed names like
 `hermes-verify-t_<id>-…` all count — are kept while that card is not

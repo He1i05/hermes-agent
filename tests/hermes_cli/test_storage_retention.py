@@ -22,6 +22,7 @@ from hermes_cli.storage_retention import (
     LiveDatabases,
     cache_entries,
     card_id_from_name,
+    format_report,
     gc_policy_from_config,
     is_database_name,
     live_database_inventory,
@@ -371,6 +372,13 @@ def _profile_tree(tmp_path: Path) -> Path:
     os.utime(linked, (NOW - 5 * DAY, NOW - 5 * DAY))
     os.utime(junk, (NOW - 2 * DAY, NOW - 2 * DAY))
     os.utime(profile / "cache" / "web", (NOW - DAY, NOW - DAY))
+    # The eviction clock reads the CONTENT mtimes of a scratch entry, so the
+    # files have to carry the same age the directory does: written above at
+    # wall-clock time they would look decades old against NOW.
+    for entry, age_days in ((old, 5), (junk, 2)):
+        stamp = (NOW - age_days * DAY, NOW - age_days * DAY)
+        for child in entry.iterdir():
+            os.utime(child, stamp)
     return profile
 
 
@@ -672,3 +680,413 @@ def test_run_home_gc_never_removes_a_registered_worktree(tmp_path):
         check=True, capture_output=True, text=True,
     ).stdout
     assert str(registered) in listed
+
+
+# ---------------------------------------------------------------------------
+# Content-age clock (t_4fd02f97) and per-scratch-root byte cap
+#
+# A scratch entry's directory mtime only moves when a DIRECT child is created,
+# deleted or renamed, so a probe HOME whose content dates from months ago looked
+# fresh after one child was rewritten. The eviction clock now reads the newest
+# regular-file mtime in the subtree (`clock: content`), and each profile's
+# `cache/scratch` is additionally capped by `scratch_cap_mb`. Fixtures below are
+# always stamped from NOW, never from `time.time()`.
+# ---------------------------------------------------------------------------
+
+
+def _stamp(path: Path, age_seconds: float) -> None:
+    os.utime(path, (NOW - age_seconds, NOW - age_seconds))
+
+
+def _probe_home(cache: Path, name: str, *, files: int = 4, bytes_each: int = 1024,
+                content_age: float, dir_age: float) -> Path:
+    entry = cache / "scratch" / name
+    entry.mkdir(parents=True)
+    for index in range(files):
+        (entry / f"content-{index:03d}.bin").write_bytes(b"x" * bytes_each)
+    for child in entry.iterdir():
+        _stamp(child, content_age)
+    _stamp(entry, dir_age)  # last: the directory clock must be the "fresh" one
+    return entry
+
+
+def test_red_fresh_directory_with_stale_content_is_evicted(tmp_path):
+    """RED on the directory clock: an 18 h old directory hid 100-day old content.
+
+    Uses only the pre-existing API (``cache_entries(cache)``, a default
+    ``CachePolicy``) so this test fails on the legacy revision with a plain
+    assertion (``[] == ["probe-fresh-dir-old-content"]``), not an import error.
+    """
+    cache = tmp_path / "cache"
+    _probe_home(
+        cache, "probe-fresh-dir-old-content",
+        content_age=100 * DAY, dir_age=18 * 3600,
+    )
+
+    entries = cache_entries(cache)
+    victims, before, after = select_cache_evictions(entries, CachePolicy(), now=NOW)
+
+    assert [v.path.name for v in victims] == ["probe-fresh-dir-old-content"]
+    assert (before, after) == (entries[0].size, 0)
+
+
+def test_clock_reads_the_newest_content_write_not_the_directory(tmp_path):
+    cache = tmp_path / "cache"
+    entry = _probe_home(
+        cache, "probe-fresh-dir-old-content",
+        content_age=100 * DAY, dir_age=18 * 3600,
+    )
+    # one archived file must not make a live tree look dead: newest, not oldest
+    archived = entry / "archived.bin"
+    archived.write_bytes(b"z" * 16)
+    _stamp(archived, 300 * DAY)
+    _stamp(entry, 18 * 3600)  # creating the child above moved the directory mtime
+
+    entries = cache_entries(cache)
+    assert len(entries) == 1
+    scanned = entries[0]
+    assert scanned.scratch is True
+    assert scanned.scan_complete is True
+    assert scanned.newest_mtime == pytest.approx(NOW - 100 * DAY)
+    assert scanned.oldest_mtime == pytest.approx(NOW - 300 * DAY)
+    assert scanned.mtime == pytest.approx(NOW - 18 * 3600)  # the TOCTOU guard clock
+    assert scanned.size == 4 * 1024 + 16
+
+    victims, before, after = select_cache_evictions(entries, CachePolicy(), now=NOW)
+    assert [v.path.name for v in victims] == ["probe-fresh-dir-old-content"]
+    assert (before, after) == (scanned.size, 0)
+
+
+def test_clock_dir_reproduces_the_legacy_behaviour(tmp_path):
+    cache = tmp_path / "cache"
+    _probe_home(cache, "probe-fresh-dir-old-content", content_age=100 * DAY, dir_age=18 * 3600)
+
+    entries = cache_entries(cache)
+    victims, before, after = select_cache_evictions(
+        entries, CachePolicy(clock="dir"), now=NOW
+    )
+
+    assert victims == []
+    assert after == before
+
+
+def test_red_per_root_cap_sheds_oldest_content_first(tmp_path):
+    """RED: the two clocks pick different victims under the same byte cap.
+
+    The cap is 80 B against 120 B of scratch; every entry is INSIDE the 3-day
+    age window, so only the cap can fire. Content order evicts ``b1`` (dir 30 h)
+    while the directory clock would evict ``b2`` (dir 70 h) — asserting the
+    victim's identity is what keeps a directory-mtime implementation red.
+    """
+    cache = tmp_path / "cache"
+    layout = (
+        ("b1-dir-fresh-content-oldest", 30 * 3600, 2.9 * DAY),
+        ("b2-oldest-dir", 70 * 3600, 2.0 * DAY),
+        ("b3-middle", 50 * 3600, 2.5 * DAY),
+    )
+    for name, dir_age, content_age in layout:
+        _probe_home(cache, name, files=1, bytes_each=40,
+                    content_age=content_age, dir_age=dir_age)
+
+    policy = CachePolicy(
+        max_age_days=14, scratch_max_age_days=3, min_age_hours=6,
+        max_bytes=2048 * 1024 * 1024, scratch_cap_bytes=80,
+    )
+    entries = cache_entries(cache)
+    victims, before, after = select_cache_evictions(entries, policy, now=NOW)
+
+    assert [v.path.name for v in victims] == ["b1-dir-fresh-content-oldest"]
+    assert (before, after) == (120, 80)
+    assert "scratch root over 80 B" in victims[0].reason
+
+    legacy, _legacy_before, _legacy_after = select_cache_evictions(
+        entries, CachePolicy(
+            max_age_days=14, scratch_max_age_days=3, min_age_hours=6,
+            max_bytes=2048 * 1024 * 1024, scratch_cap_bytes=80, clock="dir",
+        ),
+        now=NOW,
+    )
+    assert [v.path.name for v in legacy] == ["b2-oldest-dir"]
+
+
+def test_cap_counts_protected_entries_but_never_deletes_them(tmp_path):
+    """An impossible cap must still skip the live-database tree (spec §3.2)."""
+    profile = tmp_path / "profiles" / "alpha"
+    profile.mkdir(parents=True)
+    (profile / "state.db").write_bytes(b"live")
+    cache = profile / "cache"
+    entry = _probe_home(
+        cache, "probe-home-with-state-db", files=3, bytes_each=16,
+        content_age=30 * DAY, dir_age=200 * 3600,
+    )
+    db = entry / "state.db"
+    db.write_bytes(b"copy")
+    db_st = os.lstat(db)
+    live = LiveDatabases(
+        identities=frozenset({(db_st.st_dev, db_st.st_ino)}),
+        paths=frozenset({os.path.realpath(db)}),
+        profile_homes=frozenset({os.path.realpath(profile)}),
+    )
+    assert protected_reason(
+        entry, profile, live_card_ids=frozenset(), live_databases=live,
+    ) == "contains live database"
+
+    entries = cache_entries(cache)
+    assert [e.path.name for e in entries] == ["probe-home-with-state-db"]
+    victims, before, after = select_cache_evictions(
+        entries, CachePolicy(scratch_cap_bytes=1),  # a cap that cannot be met
+        now=NOW, protected=frozenset({str(entry)}),
+    )
+    assert victims == []
+    assert after == before
+
+
+def test_min_age_floor_beats_the_content_clock(tmp_path):
+    """A directory created/refreshed an hour ago is hands-off, however old its content."""
+    cache = tmp_path / "cache"
+    _probe_home(cache, "young", files=1, bytes_each=4, content_age=90 * DAY, dir_age=3600)
+
+    entries = cache_entries(cache)
+    assert entries[0].newest_mtime == pytest.approx(NOW - 90 * DAY)
+
+    for policy in (CachePolicy(), CachePolicy(scratch_cap_bytes=1)):
+        victims, before, after = select_cache_evictions(entries, policy, now=NOW)
+        assert victims == []
+        assert after == before
+
+
+def test_protected_root_over_the_cap_terminates_without_deleting():
+    """A root that is over cap because every entry is protected must not loop."""
+    entries = [
+        CacheEntry(
+            path=Path(f"/c/p{index}-live"), size=10 * 1024 * 1024,
+            mtime=NOW - 5 * DAY, scratch=True, newest_mtime=NOW - 30 * DAY,
+        )
+        for index in range(4)
+    ]
+    protected = frozenset(str(entry.path) for entry in entries)
+    policy = CachePolicy(max_age_days=0, min_age_hours=0, max_bytes=1, scratch_cap_bytes=1)
+
+    victims, before, after = select_cache_evictions(
+        entries, policy, now=NOW, protected=protected
+    )
+    assert victims == []
+    assert after == before
+    # idempotent: the second sweep plans nothing either (a `while` rewrite hangs here)
+    assert select_cache_evictions(entries, policy, now=NOW, protected=protected)[0] == []
+
+
+def test_age_rule_and_cap_never_evict_the_same_entry_twice():
+    entries = [
+        CacheEntry(path=Path("/c/a"), size=100, mtime=NOW - 40 * DAY,
+                   scratch=True, newest_mtime=NOW - 30 * DAY),
+        CacheEntry(path=Path("/c/b"), size=100, mtime=NOW - 40 * DAY,
+                   scratch=True, newest_mtime=NOW - 30 * DAY),
+    ]
+    policy = CachePolicy(scratch_max_age_days=3, max_bytes=0, scratch_cap_bytes=100)
+
+    victims, before, after = select_cache_evictions(entries, policy, now=NOW)
+
+    assert [v.path.name for v in victims] == ["a", "b"]  # no duplicate
+    assert before - after == sum(v.size for v in victims) == 200
+
+
+def test_empty_scratch_entry_ages_on_the_directory_mtime_and_never_the_cap(tmp_path):
+    cache = tmp_path / "cache"
+    entry = cache / "scratch" / "empty-entry"
+    entry.mkdir(parents=True)
+    _stamp(entry, 30 * DAY)
+
+    entries = cache_entries(cache)
+    scanned = entries[0]
+    assert scanned.size == 0
+    assert scanned.newest_mtime is None  # no regular file: directory-mtime fallback
+    assert scanned.scan_complete is True
+
+    victims, before, after = select_cache_evictions(entries, CachePolicy(), now=NOW)
+    assert [v.path.name for v in victims] == ["empty-entry"]
+    assert (before, after) == (0, 0)
+
+    capped, _before, _after = select_cache_evictions(
+        entries,
+        CachePolicy(max_age_days=0, scratch_max_age_days=0, scratch_cap_bytes=1),
+        now=NOW,
+    )
+    assert capped == []  # frees nothing: never consumes a cap slot
+
+
+def test_truncated_walk_falls_back_to_the_directory_clock(tmp_path):
+    cache = tmp_path / "cache"
+    entry = _probe_home(
+        cache, "huge", files=5, bytes_each=1024 * 1024,
+        content_age=100 * DAY, dir_age=3600,
+    )
+
+    policy = CachePolicy(content_walk_max_nodes=1)  # forces truncation
+    entries = cache_entries(cache, policy)
+    scanned = entries[0]
+
+    assert scanned.scan_complete is False
+    assert scanned.newest_mtime is None
+    assert scanned.size <= 5 * 1024 * 1024  # a lower bound, never an overstatement
+
+    victims, before, after = select_cache_evictions(entries, policy, now=NOW)
+    assert victims == []  # 1 h old directory: inside the 6 h floor, and not older than 3 d
+    assert after == before
+    assert entry.is_dir()
+
+
+def test_scan_node_cap_is_bounded(tmp_path):
+    from hermes_cli.storage_retention import _WalkBudget, _scan_entry
+
+    entry = tmp_path / "huge"
+    entry.mkdir()
+    for index in range(5):
+        (entry / f"f{index}.bin").write_bytes(b"x" * 16)
+
+    policy = CachePolicy(content_walk_max_nodes=1)
+    scan = _scan_entry(entry, policy, _WalkBudget(policy))
+
+    assert scan.complete is False
+    assert scan.nodes <= policy.content_walk_max_nodes + 1
+
+
+def test_scan_depth_cap_prunes_instead_of_descending(tmp_path):
+    from hermes_cli.storage_retention import _WalkBudget, _scan_entry
+
+    deep = tmp_path / "root" / "a" / "b" / "c"
+    deep.mkdir(parents=True)
+    (deep / "only.bin").write_bytes(b"x" * 100)
+
+    policy = CachePolicy(content_walk_max_depth=2)
+    scan = _scan_entry(tmp_path / "root", policy, _WalkBudget(policy))
+
+    assert scan.size == 0  # dirs[:] = [] at the cap: "c" was never entered
+    assert scan.newest_mtime is None
+
+
+def test_exhausted_walk_budget_degrades_to_the_directory_clock(tmp_path):
+    cache = tmp_path / "cache"
+    _probe_home(cache, "probe", files=1, bytes_each=8, content_age=100 * DAY, dir_age=18 * 3600)
+
+    policy = CachePolicy(content_walk_budget_seconds=0.0)
+    entries = cache_entries(cache, policy)
+    scanned = entries[0]
+    assert scanned.scan_complete is False
+    assert scanned.newest_mtime is None
+
+    victims, before, after = select_cache_evictions(entries, policy, now=NOW)
+    assert victims == []  # degraded never means more aggressive than the legacy clock
+    assert after == before
+
+
+def test_policies_from_config_parses_the_content_clock_and_the_cap():
+    cache_policy, _checkpoint = policies_from_config({"caches": {
+        "clock": "CONTENT",           # anything but "dir" means the content clock
+        "scratch_cap_mb": 512,
+        "content_walk_max_depth": 8,
+        "content_walk_max_nodes": 1_000,
+        "content_walk_budget_seconds": 5,
+    }})
+    assert cache_policy.clock == "content"
+    assert cache_policy.scratch_cap_bytes == 512 * 1024 * 1024
+    assert cache_policy.content_walk_max_depth == 8
+    assert cache_policy.content_walk_max_nodes == 1_000
+    assert cache_policy.content_walk_budget_seconds == 5.0
+
+    assert policies_from_config({"caches": {"clock": "dir"}})[0].clock == "dir"
+    assert policies_from_config({"caches": {"clock": 7}})[0].clock == "content"
+    defaults, _checkpoint = policies_from_config(None)
+    assert defaults.clock == "content"
+    assert defaults.scratch_cap_bytes == 1024 * 1024 * 1024
+    assert (defaults.content_walk_max_depth, defaults.content_walk_max_nodes,
+            defaults.content_walk_budget_seconds) == (16, 400_000, 60.0)
+
+
+def test_cap_never_deletes_a_fresh_entry_the_age_rule_left_alone(tmp_path):
+    """The cap sums SURVIVING scratch bytes only (review round 1, blocking 1).
+
+    Three 100 B entries, cap 150 B, every directory 7 h old so the floor does
+    not interfere. ``a``/``b`` are age-stale, so the age rule takes them; ``c``
+    is fresh. The cap must then see only ``c`` (100 B <= 150 B) and stop. A loop
+    that counted already-chosen victims in the sum keeps deleting and takes
+    ``c`` too, leaving 0 B of survivors against a 150 B cap.
+    """
+    cache = tmp_path / "cache"
+    for name, content_age in (("a-stale", 5 * DAY), ("b-stale", 4 * DAY),
+                              ("c-fresh", 0.5 * DAY)):
+        _probe_home(cache, name, files=1, bytes_each=100,
+                    content_age=content_age, dir_age=7 * 3600)
+
+    policy = CachePolicy(
+        max_age_days=14, scratch_max_age_days=3, min_age_hours=6,
+        max_bytes=0, scratch_cap_bytes=150,
+    )
+    entries = cache_entries(cache)
+    victims, before, after = select_cache_evictions(entries, policy, now=NOW)
+
+    assert [v.path.name for v in victims] == ["a-stale", "b-stale"]
+    assert (before, after) == (300, 100)
+
+
+def test_manifest_records_a_degraded_sweep(tmp_path):
+    """A truncated walk is reported (manifest + report), never raised, never an error."""
+    profile = tmp_path / "profiles" / "alpha"
+    profile.mkdir(parents=True)
+    (profile / "state.db").write_bytes(b"live")
+    stale = _probe_home(
+        profile / "cache", "probe", files=2, bytes_each=16,
+        content_age=100 * DAY, dir_age=18 * 3600,
+    )
+
+    manifest = tmp_path / "manifest.txt"
+    report = run_retention(
+        tmp_path / "profiles",
+        cache_policy=CachePolicy(content_walk_max_nodes=1),
+        checkpoint_policy=CheckpointPolicy(max_age_days=0, max_bytes=0),
+        dry_run=True,
+        manifest_path=manifest,
+        now=NOW,
+    )
+
+    text = manifest.read_text(encoding="utf-8")
+    assert "# degraded: alpha: 1 entries fell back to the directory-mtime clock" in text
+    assert report.degraded == ("alpha: 1 entries",)
+    assert report.profiles[0].degraded_entries == 1
+    assert report.errors == ()  # degraded is not an error: the cron exit code stays 0
+    assert "degraded: 1 entries fell back" in format_report(report)
+    assert stale.is_dir()  # dir clock: 18 h old, inside the 3-day window
+
+
+def test_executor_apply_evicts_a_fresh_directory_with_stale_content(tmp_path):
+    """End to end: the new clock evicts, and the directory-mtime TOCTOU guard still passes."""
+    profile = tmp_path / "profiles" / "alpha"
+    profile.mkdir(parents=True)
+    (profile / "state.db").write_bytes(b"live")
+    cache = profile / "cache"
+    stale = _probe_home(
+        cache, "probe-stale-content",
+        content_age=100 * DAY, dir_age=18 * 3600,
+    )
+    # a COPY of the live database is not live: it ages out with the tree
+    (stale / "state.db").write_bytes(b"copy")
+    _stamp(stale / "state.db", 100 * DAY)
+
+    manifest = tmp_path / "manifest.txt"
+    report = run_retention(
+        tmp_path / "profiles",
+        cache_policy=CachePolicy(),
+        checkpoint_policy=CheckpointPolicy(max_age_days=0, max_bytes=0),
+        dry_run=False,
+        manifest_path=manifest,
+        now=NOW,
+    )
+
+    assert not stale.exists()
+    assert report.errors == ()
+    assert (profile / "state.db").read_bytes() == b"live"
+    text = manifest.read_text(encoding="utf-8")
+    assert "probe-stale-content" in text
+    assert "older than 3 days" in text
+    assert "scratch_cap_mb=1024" in text and "clock=content" in text
+

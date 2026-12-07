@@ -501,7 +501,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # home-level directories, enforced by `python3 scripts/profile_retention.py --apply`
     # (dry-run by default). Caches: evict entries older than max_age_days (probe
     # HOMEs under cache/scratch: scratch_max_age_days) and, per profile, the oldest
-    # eligible entries until the profile fits max_profile_mb. Checkpoints: always
+    # eligible entries until the profile fits max_profile_mb. cache/scratch also
+    # ages on its CONTENT (clock: content = newest file write under the entry;
+    # "dir" = the legacy entry-directory clock) and is capped separately per
+    # profile by scratch_cap_mb (0 disables). The content walk is bounded by
+    # content_walk_* (depth per entry, nodes and seconds per sweep); an entry whose
+    # walk is truncated falls back to the directory clock. Checkpoints: always
     # keep the newest keep_last_projects projects and drop stale/over-ceiling ones.
     # gc: install stores (live + the newest keep_installs) and unowned throwaway
     # trees. Nothing younger than the min-age floor is touched; a database keeps its
@@ -512,6 +517,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "scratch_max_age_days": 3,
             "min_age_hours": 6,
             "max_profile_mb": 2048,
+            "clock": "content",
+            "scratch_cap_mb": 1024,
+            "content_walk_max_depth": 16,
+            "content_walk_max_nodes": 400000,
+            "content_walk_budget_seconds": 60.0,
         },
         "checkpoints": {
             "keep_last_projects": 5,
