@@ -86,6 +86,24 @@ def _proc_argv(pid: int) -> list[str]:
     return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
 
 
+def _home_within_root(home: str, root: Path) -> bool:
+    """Whether a *foreign* process's ``HERMES_HOME`` lies inside this board's root.
+
+    Lexical first, and for a foreign path lexical only: resolving another install's home stats a
+    tree that is not ours (`tests/home_io_guard` refuses the real home outright, and a stale
+    gateway whose profile dir was deleted has no path to resolve), so teardown must answer "no"
+    from the string alone. The board root itself is compared both as given and resolved, which
+    covers a symlinked scratch root without touching the foreign home.
+    """
+    if not home:
+        return False
+    candidate = os.path.normpath(os.path.abspath(os.path.expanduser(home)))
+    for base in (os.path.normpath(os.path.abspath(os.fspath(root))), os.path.realpath(os.fspath(root))):
+        if candidate == base or candidate.startswith(base + os.sep):
+            return True
+    return False
+
+
 def gateway_pids_under(root: Path) -> list[int]:
     """``gateway run`` processes whose ``HERMES_HOME`` is inside ``root``.
 
@@ -94,7 +112,6 @@ def gateway_pids_under(root: Path) -> list[int]:
     """
     if not sys.platform.startswith("linux"):
         return []
-    root_path = Path(root).resolve()
     found: list[int] = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
@@ -104,14 +121,8 @@ def gateway_pids_under(root: Path) -> list[int]:
             continue
         if "gateway run" not in " ".join(_proc_argv(pid)):
             continue
-        home = _proc_environ(pid).get("HERMES_HOME")
-        if not home:
-            continue
-        try:
-            if Path(home).resolve().is_relative_to(root_path):
-                found.append(pid)
-        except OSError:
-            continue
+        if _home_within_root(_proc_environ(pid).get("HERMES_HOME", ""), root):
+            found.append(pid)
     return found
 
 
@@ -303,11 +314,10 @@ class Board:
 
     def _kill_workers_and_scopes(self) -> None:
         self.kill_workers()
-        own_root = self.root.resolve()
         for unit in owned_worker_scope_units(self._own_task_ids()):
             members = scope_member_pids(unit)
             homes = [_proc_environ(pid).get("HERMES_HOME", "") for pid in members]
-            if members and not any(h and Path(h).is_relative_to(own_root) for h in homes):
+            if members and not any(_home_within_root(h, self.root) for h in homes):
                 continue  # a unit of the same name that is not this board's: never stop it
             _GUARD_OWNED_UNITS.add(unit)  # the live-system guard refuses hermes-* units otherwise
             _systemctl_user("stop", unit)
