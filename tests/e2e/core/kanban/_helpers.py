@@ -54,6 +54,128 @@ def pid_alive(pid: Optional[int]) -> bool:
         return False
 
 
+# Systemd markers that would make a child believe it runs inside a unit. The suite itself often
+# does (a kanban worker's own scope), so they are inherited and must be dropped for every child:
+# ``gateway.systemd_scope.restart_safe_gateway_child_argv`` takes its scope-wrapping branch on
+# ``INVOCATION_ID`` alone, and a transient ``hermes-worker-kanban-<task>-run-<n>.scope`` outlives
+# the test on the LIVE user bus (the sweep only SIGKILLs recorded client pids). Scope wrapping has
+# its own contract tests; the harness needs an unsupervized child, which is what a terminal or CI
+# launcher produces anyway.
+SUPERVISOR_MARKER_ENV = ("INVOCATION_ID", "JOURNAL_STREAM")
+
+
+def _proc_environ(pid: int) -> dict[str, str]:
+    """A live process's environment exactly as the OS reports it (empty when unreadable)."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
+    except OSError:
+        return {}
+    env: dict[str, str] = {}
+    for item in raw.split(b"\0"):
+        key, sep, value = item.partition(b"=")
+        if sep and key:
+            env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return env
+
+
+def _proc_argv(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except OSError:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def gateway_pids_under(root: Path) -> list[int]:
+    """``gateway run`` processes whose ``HERMES_HOME`` is inside ``root``.
+
+    The home is the key, never the argv alone: the live install's daemon carries the real
+    ``HERMES_HOME`` and can therefore never match a scratch board's root.
+    """
+    if not sys.platform.startswith("linux"):
+        return []
+    root_path = Path(root).resolve()
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        if "gateway run" not in " ".join(_proc_argv(pid)):
+            continue
+        home = _proc_environ(pid).get("HERMES_HOME")
+        if not home:
+            continue
+        try:
+            if Path(home).resolve().is_relative_to(root_path):
+                found.append(pid)
+        except OSError:
+            continue
+    return found
+
+
+def _systemctl_user(*args: str) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True,
+                              timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return subprocess.CompletedProcess(args, returncode=1, stdout="", stderr="")
+
+
+def owned_worker_scope_units(task_ids: Any) -> list[str]:
+    """Loaded transient worker scopes that only THIS board's task ids can have created."""
+    if not sys.platform.startswith("linux") or not task_ids:
+        return []
+    listed = _systemctl_user("list-units", "hermes-worker-kanban-*.scope", "--all", "--no-legend",
+                             "--plain").stdout
+    units = []
+    for line in listed.splitlines():
+        name = (line.split() or [""])[0]
+        if name.endswith(".scope") and any(f"kanban-{tid}-run-" in name for tid in task_ids):
+            units.append(name)
+    return units
+
+
+def scope_member_pids(unit: str) -> list[int]:
+    """PIDs still inside a loaded scope's cgroup (empty when the unit or cgroup is gone)."""
+    cgroup = _systemctl_user("show", "-p", "ControlGroup", "--value", unit).stdout.strip()
+    if not cgroup:
+        return []
+    try:
+        raw = (Path("/sys/fs/cgroup") / cgroup.lstrip("/") / "cgroup.procs").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [int(pid) for pid in raw.split() if pid.isdigit()]
+
+
+# Unit names this harness is about to stop. ``tests/_fixtures/live_system_guard.py`` refuses a
+# mutating ``systemctl`` verb against any ``hermes-*`` unit unless the test node lists it as owned;
+# the conftest here hands the guard this very set.
+_GUARD_OWNED_UNITS: set[str] = set()
+
+# Every board built in this process, so a fixture finalizer can close it even when the test body
+# never reached its ``finally`` (assertion failure, ``pytest.exit``, an aborted session).
+_BOARDS: list[Board] = []
+
+
+def guard_owned_units() -> set[str]:
+    """The set the live-system guard must consult for units this harness owns and may stop."""
+    return _GUARD_OWNED_UNITS
+
+
+def close_all_boards() -> None:
+    """Close every board built in this process, attempting all of them before raising the first error."""
+    failures: list[Exception] = []
+    for board in _BOARDS:
+        try:
+            board.close()
+        except Exception as exc:  # one board's teardown must not skip the others'
+            failures.append(exc)
+    if failures:
+        raise failures[0]
+
+
 @dataclass
 class Board:
     """One isolated Kanban install driven only through real child processes."""
@@ -63,6 +185,8 @@ class Board:
     extra_config: str = ""
     env_extra: dict[str, str] = field(default_factory=dict)
     spawned_pids: set[int] = field(default_factory=set)
+    task_ids: set[str] = field(default_factory=set)
+    _closed: bool = False
 
     def __post_init__(self) -> None:
         self.home = self.root / "home"
@@ -78,6 +202,13 @@ class Board:
             "  api_max_retries: 1\n"
             "updates:\n"
             "  check: false\n"
+            # A daemon a worker cold-starts must not outlive the test that caused it, even when
+            # teardown never runs (a SIGTERM mid-test): a bounded idle window reaps it. It must stay
+            # well clear of the client's cold-start+attach grace, though: this suite's boards disable
+            # the embedded dispatcher, so the gateway's only claim on life during startup is the idle
+            # window itself. Boards that configure `gateway:` themselves keep theirs.
+            + ("" if "gateway:" in self.extra_config
+               else "gateway:\n  unmanaged_idle_exit_seconds: 120\n")
             # Workers run inside the profile's owner daemon; its embedded dispatcher would race
             # the explicit ticks these tests count. A test that wants it brings its own block.
             + ("" if "kanban:" in self.extra_config else "kanban:\n  dispatch_in_gateway: false\n")
@@ -91,11 +222,14 @@ class Board:
             "#!/bin/sh\n"
             f"PYTHONPATH={REPO} exec {PY} -m hermes_cli.main \"$@\"\n", encoding="utf-8")
         self.hermes_bin.chmod(0o755)
+        _BOARDS.append(self)
 
     # env / processes -------------------------------------------------------
     def env(self) -> dict[str, str]:
         env = hermes_child_env(lambda k: not k.startswith("HERMES_") and not k.endswith(("_API_KEY", "_TOKEN")))
         env.pop("PYTEST_CURRENT_TEST", None)
+        for marker in SUPERVISOR_MARKER_ENV:
+            env.pop(marker, None)
         env.update({
             "HOME": str(self.home), "HERMES_HOME": str(self.hermes_home),
             "HERMES_BIN": str(self.hermes_bin), "PYTHONPATH": str(REPO),
@@ -124,11 +258,14 @@ class Board:
         return json.loads(out[out.index("{"):] if "{" in out else out)
 
     def create(self, title: str, *extra: str) -> str:
-        return self.cli_json("create", title, "--assignee", "default", *extra)["id"]
+        tid = self.cli_json("create", title, "--assignee", "default", *extra)["id"]
+        self.task_ids.add(tid)
+        return tid
 
     def dispatch(self, *extra: str) -> dict:
         res = self.cli_json("dispatch", *extra)
         for tid in [s["task_id"] for s in res.get("spawned", [])]:
+            self.task_ids.add(tid)
             pid = self.task(tid)["worker_pid"]
             if pid:
                 self.spawned_pids.add(int(pid))
@@ -140,6 +277,55 @@ class Board:
                 os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — Linux-gated (module skips off Linux)
             except (ProcessLookupError, PermissionError):
                 pass
+
+    def close(self) -> None:
+        """Unconditional teardown, safe on a failed (or half-run) test.
+
+        Three layers, each keyed on THIS board so it can never reach production: the client pids the
+        harness recorded, any transient worker scope its own task ids created, and any cold-started
+        ``gateway run`` whose ``HERMES_HOME`` lives under this board's root. ``kill_workers`` alone
+        leaves the worker's detached gateway (and, under systemd, its scope) behind — the leak that
+        held a scratch gateway up for 22h.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._kill_workers_and_scopes()
+        self._kill_own_gateways()
+
+    def _own_task_ids(self) -> set[str]:
+        ids = set(self.task_ids)
+        try:
+            ids.update(row["id"] for row in self._q("SELECT id FROM tasks"))
+        except sqlite3.Error:
+            pass
+        return ids
+
+    def _kill_workers_and_scopes(self) -> None:
+        self.kill_workers()
+        own_root = self.root.resolve()
+        for unit in owned_worker_scope_units(self._own_task_ids()):
+            members = scope_member_pids(unit)
+            homes = [_proc_environ(pid).get("HERMES_HOME", "") for pid in members]
+            if members and not any(h and Path(h).is_relative_to(own_root) for h in homes):
+                continue  # a unit of the same name that is not this board's: never stop it
+            _GUARD_OWNED_UNITS.add(unit)  # the live-system guard refuses hermes-* units otherwise
+            _systemctl_user("stop", unit)
+
+    def _kill_own_gateways(self) -> None:
+        for pid in gateway_pids_under(self.root):
+            try:
+                os.kill(pid, signal.SIGTERM)  # windows-footgun: ok — Linux-gated (module skips off Linux)
+            except (ProcessLookupError, PermissionError):
+                continue
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and pid_alive(pid):
+                time.sleep(0.05)
+            if pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — Linux-gated
+                except (ProcessLookupError, PermissionError):
+                    pass
 
     # state readback --------------------------------------------------------
     @property
@@ -178,7 +364,10 @@ class Board:
         hits = list(self.hermes_home.rglob(f"{tid}.log"))
         return hits[0].read_text(encoding="utf-8", errors="replace") if hits else ""
 
-    def wait_worker_exit(self, tid: str, pid: int, timeout: float = 90.0) -> None:
+    def wait_worker_exit(self, tid: str, pid: int, timeout: float = 180.0) -> None:
+        # The bound exists to fail fast on a genuinely hung worker, not to time a busy host: a
+        # worker's first act is waiting for a cold-started gateway on a scratch home (seen >90s on a
+        # loaded CI box/SD card before its first turn), and a runner that is not quiet is normal.
         wait_until(lambda: not pid_alive(pid), timeout,
                    f"worker {pid} of {tid} to exit; log tail:\n{self.worker_log(tid)[-2000:]}")
 
