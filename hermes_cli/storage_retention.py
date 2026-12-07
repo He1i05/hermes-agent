@@ -579,6 +579,13 @@ def _scan_entry(path: Path, policy: CachePolicy, budget: _WalkBudget) -> _Scan:
         return _Scan(st.st_size, st.st_mtime, st.st_mtime, 1, True)
 
     max_depth = max(0, policy.content_walk_max_depth)
+    if budget.nodes_left < 0:
+        # A previous entry already overshot the shared node budget. Refusing to
+        # start keeps the sweep bound at ``max_nodes + 1``; walking the root of
+        # every remaining entry would spend one node each and make it
+        # ``max_nodes + 1 + N_entries``. The entry still ages on its directory
+        # mtime, so this is the same fail-safe direction as a truncated walk.
+        return _Scan(0, None, None, 0, False)
     entry_deadline = min(budget.deadline, time.monotonic() + _SCAN_SLICE_SECONDS)
     root_parts = len(path.parts)
     size = 0
@@ -590,9 +597,13 @@ def _scan_entry(path: Path, policy: CachePolicy, budget: _WalkBudget) -> _Scan:
 
     for current, dirs, files in os.walk(path, followlinks=False):
         # Pruning here is what makes the depth cap real: testing the depth after
-        # descending would still walk one level too far every time.
+        # descending would still walk one level too far every time. A pruned
+        # subtree means the walk saw only part of the entry, so the content
+        # clock is unavailable: degrade to the directory mtime (fail-safe),
+        # exactly like the node and time caps below.
         if len(Path(current).parts) - root_parts >= max_depth:
             dirs[:] = []
+            complete = False
         scanned += 1
         budget.nodes_left -= 1
         if budget.nodes_left < 0:
