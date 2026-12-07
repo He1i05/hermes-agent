@@ -807,8 +807,13 @@ def _sweep_partial_worktree_add(
     A killed add also strands its admin write lock (``<admin>/index.lock``): no git process will
     ever commit it, ``worktree prune`` does not remove it, and the next ``git add`` in that tree
     fails on it. The tree that owns it is being destroyed here, so it goes too.
+
+    Only an admin entry that is this repo's OWN linked-worktree entry may lose its lock: a leftover
+    dir with no admin entry of its own resolves ``--git-dir`` to the PARENT repo's ``.git`` (git
+    walks up), and unlinking ``<repo>/.git/index.lock`` would drop a lock another process holds.
     """
     admin = _git_abs_path(target, "--git-dir")  # before cleanup: sweep may drop the admin entry
+    common = _git_common_dir(repo_root)
     _cleanup_failed_worktree_add(
         str(repo_root),
         target,
@@ -816,7 +821,11 @@ def _sweep_partial_worktree_add(
         delete_branch=delete_branch,
         remove_dir=_removable_worktree_leftover(repo_root, target),
     )
-    if admin is not None:
+    if (
+        admin is not None
+        and common is not None
+        and _path_key(admin.parent) == _path_key(common / "worktrees")
+    ):
         with contextlib.suppress(OSError):
             (admin / "index.lock").unlink()
 

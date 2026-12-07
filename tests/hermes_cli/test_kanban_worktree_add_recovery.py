@@ -448,3 +448,33 @@ def test_sweep_releases_the_leftover_admin_write_lock(
     kbw._sweep_partial_worktree_add(repo, target, "wt/t_lockleft", delete_branch=False)
 
     assert not (admin / "index.lock").exists()
+
+
+def test_sweep_spares_the_repo_index_lock_of_an_unregistered_leftover(repo: Path) -> None:
+    """A leftover dir with no admin entry of its own must not cost the repo its live index lock.
+
+    Such a dir carries no `.git` file, so ``git rev-parse --git-dir`` walks UP and answers the
+    parent repository's ``.git``. The dir is still ours to remove, but that ``.git`` is not this
+    add's admin entry: ``<repo>/.git/index.lock`` is exactly where a concurrent commit in the same
+    checkout holds its lock. A killed ``rmtree`` leaves precisely this shape.
+    """
+    target = repo / ".worktrees" / "t_orphan"
+    target.mkdir(parents=True)
+    (target / "half-written.md").write_text("x\n", encoding="utf-8")
+    repo_lock = repo / ".git" / "index.lock"
+    repo_lock.write_bytes(b"")
+    lock_before = repo_lock.stat()
+
+    # The shape under test: git resolves the leftover's git-dir to the PARENT repo.
+    assert kbw._path_key(kbw._git_abs_path(target, "--git-dir")) == kbw._path_key(
+        (repo / ".git").resolve()
+    )
+
+    kbw._sweep_partial_worktree_add(repo, target, "wt/t_orphan", delete_branch=False)
+
+    assert not target.exists()  # the unregistered leftover itself is still swept
+    assert repo_lock.read_bytes() == b""  # ...but the repo's live lock survives untouched
+    assert repo_lock.stat().st_mtime_ns == lock_before.st_mtime_ns
+    repo_lock.unlink()
+    assert _git("-C", str(repo), "status", "--porcelain").strip() == ""
+    assert (repo / "README.md").read_text(encoding="utf-8") == "hello\n"
