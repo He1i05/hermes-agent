@@ -78,6 +78,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--cache-scratch-max-age-days", type=float, default=None)
     parser.add_argument("--cache-min-age-hours", type=float, default=None)
     parser.add_argument("--cache-max-profile-mb", type=int, default=None)
+    parser.add_argument("--cache-scratch-cap-mb", type=int, default=None,
+                        help="per-profile cache/scratch byte cap in MB (0 disables)")
+    parser.add_argument("--cache-clock", choices=("content", "dir"), default=None,
+                        help="scratch eviction clock: content (newest file write) or dir (legacy)")
+    parser.add_argument("--cache-walk-budget-seconds", type=float, default=None,
+                        help="wall-clock budget for the content-age walk of one sweep")
     parser.add_argument("--checkpoint-keep-last", type=int, default=None)
     parser.add_argument("--checkpoint-max-age-days", type=float, default=None)
     parser.add_argument("--checkpoint-min-keep-hours", type=float, default=None)
@@ -117,6 +123,21 @@ def policies(args: argparse.Namespace) -> tuple[CachePolicy, CheckpointPolicy]:
             cache_policy.scratch_max_age_days
             if args.cache_scratch_max_age_days is None
             else args.cache_scratch_max_age_days
+        ),
+        # Every field must be copied here: a knob omitted from this rebuild is
+        # silently discarded before run_retention ever sees it.
+        clock=cache_policy.clock if args.cache_clock is None else args.cache_clock,
+        scratch_cap_bytes=(
+            cache_policy.scratch_cap_bytes
+            if args.cache_scratch_cap_mb is None
+            else args.cache_scratch_cap_mb * 1024 * 1024
+        ),
+        content_walk_max_depth=cache_policy.content_walk_max_depth,
+        content_walk_max_nodes=cache_policy.content_walk_max_nodes,
+        content_walk_budget_seconds=(
+            cache_policy.content_walk_budget_seconds
+            if args.cache_walk_budget_seconds is None
+            else args.cache_walk_budget_seconds
         ),
     )
     checkpoint_policy = CheckpointPolicy(

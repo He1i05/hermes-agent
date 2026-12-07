@@ -13,8 +13,12 @@ Policy (all knobs live under the ``retention:`` config section, see
 * caches — evict top-level entries older than ``max_age_days`` (14) and, when a
   profile still exceeds ``max_profile_mb`` (2048), evict the oldest eligible
   entries until it fits. ``cache/scratch`` probe homes age faster
-  (``scratch_max_age_days``, 3). Nothing younger than ``min_age_hours`` (6) is
-  touched.
+  (``scratch_max_age_days``, 3) and are additionally bounded per profile by
+  ``scratch_cap_mb`` (1024). Nothing younger than ``min_age_hours`` (6) is
+  touched. Scratch entries age on their CONTENT clock (``clock: content``, the
+  newest regular-file mtime found by one node/depth/time-capped walk); every
+  other entry, and any entry whose walk was truncated, ages on its own
+  directory mtime (``clock: dir`` restores that for scratch too).
 * checkpoints — always keep the newest ``keep_last_projects`` (5) projects,
   delete projects whose ``last_touch`` is older than ``max_age_days`` (7), and
   when the store exceeds ``max_profile_mb`` (500) drop the oldest remaining
@@ -62,7 +66,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 CACHE_DIRNAME = "cache"
 CHECKPOINTS_DIRNAME = "checkpoints"
@@ -101,6 +105,18 @@ class CachePolicy:
     # the moment the probe ends, so they age out far sooner. 0 = follow
     # ``max_age_days``.
     scratch_max_age_days: float = 3.0
+    # ``"content"`` ages scratch entries on the newest regular-file mtime under
+    # them; ``"dir"`` is the legacy directory-mtime clock (one-key kill switch).
+    clock: str = "content"
+    # Per-profile ``cache/scratch`` byte ceiling, independent of the age windows.
+    # 0 disables it (same convention as ``max_age_days <= 0``).
+    scratch_cap_bytes: int = 1024 * 1024 * 1024
+    # Bounds on the content-age walk: per-entry depth, per-sweep nodes and
+    # per-sweep wall clock. Hitting any of them degrades that entry to the
+    # directory-mtime clock (never below it, so never more aggressive).
+    content_walk_max_depth: int = 16
+    content_walk_max_nodes: int = 400_000
+    content_walk_budget_seconds: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -139,6 +155,14 @@ class CacheEntry:
     mtime: float
     # True for a ``cache/scratch`` child: those age on ``scratch_max_age_days``.
     scratch: bool = False
+    # Content clock for ``scratch`` entries: newest/oldest regular-file mtime in
+    # the subtree. ``None`` = the walk was truncated (or the entry holds no
+    # regular file), so the eviction clock falls back to the directory ``mtime``.
+    # ``mtime`` itself MUST stay the entry directory's own ``st_mtime``: the
+    # executor re-validates it before deleting (``_remove_cache_path``).
+    newest_mtime: float | None = None
+    oldest_mtime: float | None = None
+    scan_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -189,6 +213,13 @@ class ProfileReport:
     checkpoint_removed: int = 0
     removed_paths: int = 0
     errors: tuple[str, ...] = ()
+    # ``cache/scratch`` subtotal for this profile: counted before planning and
+    # measured (apply) or projected (dry run) after it.
+    scratch_before: int = 0
+    scratch_after: int = 0
+    # Entries whose content-age walk was truncated and fell back to the
+    # directory clock. Degraded is reported, never an error.
+    degraded_entries: int = 0
 
 
 @dataclass(frozen=True)
@@ -213,6 +244,9 @@ class RunReport:
     checkpoint_policy: CheckpointPolicy = CheckpointPolicy()
     errors: tuple[str, ...] = field(default_factory=tuple)
     home_gc: HomeGcReport | None = None
+    # ``"<profile>: N entries"`` for every profile whose content-age walk was
+    # truncated. Recorded in the manifest; never counted as an error.
+    degraded: tuple[str, ...] = ()
 
     @property
     def home_removed(self) -> int:
@@ -476,6 +510,146 @@ def _age_hours(mtime: float, now: float) -> float:
     return (now - mtime) / 3600.0
 
 
+# One walk may never spend longer than this, whatever the sweep budget left.
+_SCAN_SLICE_SECONDS = 5.0
+# Check the clock every this many files, so one flat directory of 50k files
+# cannot blow the slice.
+_SCAN_FILES_PER_TIME_CHECK = 1024
+
+
+@dataclass(frozen=True)
+class _Scan:
+    """What one bounded content-age walk measured for a cache entry."""
+
+    size: int
+    oldest_mtime: float | None
+    newest_mtime: float | None
+    nodes: int
+    complete: bool
+
+
+class _WalkBudget:
+    """The nodes and wall clock one retention sweep may spend on content walks.
+
+    Held across every entry of a sweep: ``nodes_left`` shrinks as entries are
+    scanned and ``deadline`` is the shared wall-clock stop. Once either is
+    exhausted the remaining entries fall back to the directory clock, so a
+    degraded sweep is exactly as aggressive as the old one — never more.
+    """
+
+    __slots__ = ("deadline", "nodes_left")
+
+    def __init__(self, policy: CachePolicy, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self.deadline = clock() + max(0.0, policy.content_walk_budget_seconds)
+        self.nodes_left = max(0, policy.content_walk_max_nodes)
+
+
+def _scan_expired(entry_deadline: float, budget: _WalkBudget) -> bool:
+    now = time.monotonic()
+    return now > entry_deadline or now > budget.deadline
+
+
+def _scan_entry(path: Path, policy: CachePolicy, budget: _WalkBudget) -> _Scan:
+    """One capped ``os.walk``: byte size plus oldest/newest regular-file mtime.
+
+    Replaces ``path_bytes`` for cache entries (``path_bytes`` still serves the
+    other call sites, which need whole-tree sizes and nothing else). Bounded by
+    ``content_walk_max_depth`` (per entry), ``content_walk_max_nodes`` (per
+    sweep) and ``min(sweep deadline, now + _SCAN_SLICE_SECONDS)`` (per entry).
+
+    Node accounting is per node, not per directory: one node for each visited
+    directory plus one for each name in ``files``, decremented from the shared
+    budget and checked immediately after each increment. A truncated walk
+    therefore ends with ``nodes <= content_walk_max_nodes + 1`` (the node that
+    discovered the exhaustion is the +1), which is the bound the tests assert.
+
+    A truncated scan returns ``newest_mtime=None`` and a size that is only a
+    lower bound; both errors point at deleting less, never more. Symlinks are
+    never followed and never counted (``lstat`` only), matching ``path_bytes``.
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return _Scan(0, None, None, 0, False)
+    if stat.S_ISLNK(st.st_mode):
+        return _Scan(0, None, None, 0, True)
+    if not stat.S_ISDIR(st.st_mode):
+        if not stat.S_ISREG(st.st_mode):
+            return _Scan(0, None, None, 1, True)
+        return _Scan(st.st_size, st.st_mtime, st.st_mtime, 1, True)
+
+    max_depth = max(0, policy.content_walk_max_depth)
+    entry_deadline = min(budget.deadline, time.monotonic() + _SCAN_SLICE_SECONDS)
+    root_parts = len(path.parts)
+    size = 0
+    oldest: float | None = None
+    newest: float | None = None
+    scanned = 0
+    since_check = 0
+    complete = True
+
+    for current, dirs, files in os.walk(path, followlinks=False):
+        # Pruning here is what makes the depth cap real: testing the depth after
+        # descending would still walk one level too far every time.
+        if len(Path(current).parts) - root_parts >= max_depth:
+            dirs[:] = []
+        scanned += 1
+        budget.nodes_left -= 1
+        if budget.nodes_left < 0:
+            complete = False
+            break
+        for name in files:
+            scanned += 1
+            budget.nodes_left -= 1
+            if budget.nodes_left < 0:
+                complete = False
+                break
+            try:
+                file_st = os.lstat(os.path.join(current, name))
+            except OSError:
+                continue  # unreadable child contributes nothing; the scan goes on
+            if not stat.S_ISREG(file_st.st_mode):
+                continue
+            size += file_st.st_size
+            mtime = file_st.st_mtime
+            oldest = mtime if oldest is None else min(oldest, mtime)
+            newest = mtime if newest is None else max(newest, mtime)
+            since_check += 1
+            if since_check >= _SCAN_FILES_PER_TIME_CHECK:
+                since_check = 0
+                if _scan_expired(entry_deadline, budget):
+                    complete = False
+                    break
+        if not complete:
+            break
+        if _scan_expired(entry_deadline, budget):
+            complete = False
+            break
+
+    if not complete:
+        # Directory-mtime fallback; the size stays a lower bound of the truth.
+        return _Scan(size, None, None, scanned, False)
+    return _Scan(size, oldest, newest, scanned, True)
+
+
+def _clock_mtime(entry: CacheEntry, policy: CachePolicy) -> float:
+    """The timestamp the eviction clock reads for one entry.
+
+    ``scratch`` entries age on their content (newest regular-file write) unless
+    ``clock: "dir"`` or the walk could not finish; everything else ages on the
+    entry directory's own mtime, exactly as before.
+    """
+    if entry.scratch and policy.clock != "dir" and entry.newest_mtime is not None:
+        return entry.newest_mtime
+    return entry.mtime
+
+
+def _cap_label(cap_bytes: int) -> str:
+    if cap_bytes >= 1024 * 1024:
+        return f"{cap_bytes // (1024 * 1024)} MB"
+    return f"{cap_bytes} B"
+
+
 def _max_age_days(entry: CacheEntry, policy: CachePolicy) -> float:
     """Age window for one entry: ``cache/scratch`` probes expire sooner."""
     if entry.scratch and policy.scratch_max_age_days > 0:
@@ -483,21 +657,29 @@ def _max_age_days(entry: CacheEntry, policy: CachePolicy) -> float:
     return policy.max_age_days
 
 
-def cache_entries(cache_dir: Path) -> list[CacheEntry]:
+def cache_entries(
+    cache_dir: Path,
+    policy: CachePolicy | None = None,
+    budget: _WalkBudget | None = None,
+) -> list[CacheEntry]:
     """Top-level cache entries, with ``scratch/`` expanded one level."""
     if not cache_dir.is_dir():
         return []
+    policy = policy if policy is not None else CachePolicy()
+    budget = budget if budget is not None else _WalkBudget(policy)
     out: list[CacheEntry] = []
     for child in _children(cache_dir):
         if child.name in CACHE_EXPANDED_DIRS and child.is_dir() and not child.is_symlink():
             for grandchild in _children(child):
-                entry = _cache_entry(grandchild)
+                entry = _cache_entry(grandchild, policy, budget)
                 if entry is not None:
                     out.append(CacheEntry(
                         path=entry.path, size=entry.size, mtime=entry.mtime, scratch=True,
+                        newest_mtime=entry.newest_mtime, oldest_mtime=entry.oldest_mtime,
+                        scan_complete=entry.scan_complete,
                     ))
         else:
-            entry = _cache_entry(child)
+            entry = _cache_entry(child, policy, budget)
             if entry is not None:
                 out.append(entry)
     return out
@@ -510,12 +692,20 @@ def _children(directory: Path) -> list[Path]:
         return []
 
 
-def _cache_entry(path: Path) -> CacheEntry | None:
+def _cache_entry(path: Path, policy: CachePolicy, budget: _WalkBudget) -> CacheEntry | None:
     try:
         st = os.lstat(path)
     except OSError:
         return None
-    return CacheEntry(path=path, size=path_bytes(path), mtime=st.st_mtime)
+    # ``mtime`` stays the ENTRY DIRECTORY's own st_mtime: the executor refuses a
+    # directory whose mtime moved between planning and deletion. The content
+    # clock is ``newest_mtime``, read only through ``_clock_mtime``.
+    scan = _scan_entry(path, policy, budget)
+    return CacheEntry(
+        path=path, size=scan.size, mtime=st.st_mtime,
+        newest_mtime=scan.newest_mtime, oldest_mtime=scan.oldest_mtime,
+        scan_complete=scan.complete,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -536,7 +726,11 @@ def select_cache_evictions(
     ``policy.min_age_hours`` are never evicted by either rule.
     """
     total_before = sum(entry.size for entry in entries)
-    ordered = sorted(entries, key=lambda e: (e.mtime, str(e.path)))
+
+    def sort_key(entry: CacheEntry) -> tuple[float, str]:
+        return (_clock_mtime(entry, policy), str(entry.path))
+
+    ordered = sorted(entries, key=sort_key)
     eligible = [
         e for e in ordered
         if str(e.path) not in protected and _age_hours(e.mtime, now) >= policy.min_age_hours
@@ -544,15 +738,44 @@ def select_cache_evictions(
     victims: list[Decision] = []
     chosen: set[str] = set()
 
+    # 1. age rule, on the content clock for scratch entries.
     for entry in eligible:
         max_age_days = _max_age_days(entry, policy)
         if max_age_days <= 0:
             continue
-        if _age_hours(entry.mtime, now) <= max_age_days * 24:
+        if _age_hours(_clock_mtime(entry, policy), now) <= max_age_days * 24:
             continue
         victims.append(_decision(entry, f"older than {max_age_days:g} days"))
         chosen.add(str(entry.path))
 
+    # 2. per-root ``cache/scratch`` cap: independent of the age windows, so a
+    #    root whose entries all look fresh to the directory clock still sheds.
+    #    The sum and the candidates BOTH come from the entries the age rule did
+    #    not already take (mirroring ``remaining`` below): counting an
+    #    already-chosen victim in the sum but never subtracting it would keep
+    #    deleting past the cap. Protected entries are counted, never deleted.
+    survivors = [e for e in entries if e.scratch and str(e.path) not in chosen]
+    scratch_total = sum(entry.size for entry in survivors)
+    if policy.scratch_cap_bytes > 0 and scratch_total > policy.scratch_cap_bytes:
+        cap_label = _cap_label(policy.scratch_cap_bytes)
+        # A finite list: at most one iteration per surviving scratch entry, so a
+        # root that stays over cap (all protected, or size 0) cannot loop.
+        for entry in sorted(survivors, key=sort_key):
+            if scratch_total <= policy.scratch_cap_bytes:
+                break
+            if str(entry.path) in protected:
+                continue  # counts toward the sum, never a candidate
+            if entry.size <= 0:
+                continue  # deleting it would free nothing
+            if _age_hours(entry.mtime, now) < policy.min_age_hours:
+                continue  # same floor as the age rule, on the directory mtime
+            victims.append(_decision(
+                entry, f"scratch root over {cap_label} (oldest content first)"
+            ))
+            chosen.add(str(entry.path))
+            scratch_total -= entry.size
+
+    # 3. whole-profile ceiling, oldest content first.
     remaining = total_before - sum(v.size for v in victims)
     if policy.max_bytes > 0:
         for entry in eligible:
@@ -649,15 +872,27 @@ def open_card_ids(kanban_db: Path) -> frozenset[str] | None:
 # Executor
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class _CachePlan:
+    """What one profile's cache sweep planned, plus its scratch accounting."""
+
+    victims: tuple[Decision, ...]
+    cache_before: int
+    scratch_before: int
+    scratch_after: int
+    degraded: int
+
+
 def _plan_cache(
     profile_dir: Path,
     live_card_ids: frozenset[str] | None,
     policy: CachePolicy,
     now: float,
     live_databases: LiveDatabases | None = None,
-) -> tuple[list[Decision], int]:
+    walk_budget: _WalkBudget | None = None,
+) -> _CachePlan:
     cache_dir = profile_dir / CACHE_DIRNAME
-    entries = cache_entries(cache_dir)
+    entries = cache_entries(cache_dir, policy, walk_budget)
     protected = frozenset(
         str(entry.path)
         for entry in entries
@@ -667,7 +902,15 @@ def _plan_cache(
         )
     )
     victims, before, _after = select_cache_evictions(entries, policy, now=now, protected=protected)
-    return victims, before
+    scratch = [entry for entry in entries if entry.scratch]
+    removed = {str(victim.path) for victim in victims}
+    return _CachePlan(
+        victims=tuple(victims),
+        cache_before=before,
+        scratch_before=sum(entry.size for entry in scratch),
+        scratch_after=sum(entry.size for entry in scratch if str(entry.path) not in removed),
+        degraded=sum(1 for entry in scratch if not entry.scan_complete),
+    )
 
 
 def _checkpoint_projects(store: Path, base: Path, store_bytes: int) -> list[CheckpointProject]:
@@ -830,13 +1073,18 @@ def _write_manifest(
     header: str,
     plan: Sequence[tuple[str, str, Decision]],
     policy_line: str,
+    degraded: Sequence[str] = (),
 ) -> None:
     manifest.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         header,
         f"# policy: {policy_line}",
-        "# bytes\tkind\tprofile\treason\tpath",
     ]
+    if degraded:
+        lines.append(
+            f"# degraded: {'; '.join(degraded)} fell back to the directory-mtime clock"
+        )
+    lines.append("# bytes\tkind\tprofile\treason\tpath")
     for kind, profile, decision in plan:
         lines.append(f"{decision.size}\t{kind}\t{profile}\t{decision.reason}\t{decision.path}")
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -853,7 +1101,12 @@ def policy_line(cache_policy: CachePolicy, checkpoint_policy: CheckpointPolicy) 
         f"caches[max_age_days={cache_policy.max_age_days:g}, "
         f"scratch_max_age_days={cache_policy.scratch_max_age_days:g}, "
         f"min_age_hours={cache_policy.min_age_hours:g}, "
-        f"max_profile_mb={cache_policy.max_bytes // (1024 * 1024)}]; "
+        f"max_profile_mb={cache_policy.max_bytes // (1024 * 1024)}, "
+        f"scratch_cap_mb={cache_policy.scratch_cap_bytes // (1024 * 1024)}, "
+        f"clock={cache_policy.clock}, "
+        f"content_walk[max_depth={cache_policy.content_walk_max_depth}, "
+        f"max_nodes={cache_policy.content_walk_max_nodes}, "
+        f"budget_seconds={cache_policy.content_walk_budget_seconds:g}]]; "
         f"checkpoints[keep_last_projects={checkpoint_policy.keep_last_projects}, "
         f"max_age_days={checkpoint_policy.max_age_days:g}, "
         f"min_keep_hours={checkpoint_policy.min_keep_hours:g}, "
@@ -903,20 +1156,31 @@ def run_retention(
     cache_before: dict[str, int] = {}
     checkpoint_before: dict[str, int] = {}
     stores: dict[str, Path] = {}
+    cache_plans: dict[str, _CachePlan] = {}
+    # One node/time budget for every content walk of this sweep: a pathological
+    # tree degrades the rest of the sweep to the directory clock instead of
+    # running unbounded.
+    walk_budget = _WalkBudget(cache_policy)
     for profile_dir in profiles:
-        cache_victims, cache_total = _plan_cache(
-            profile_dir, live_card_ids, cache_policy, now, live_databases,
+        cache_plan = _plan_cache(
+            profile_dir, live_card_ids, cache_policy, now, live_databases, walk_budget,
         )
+        cache_plans[profile_dir.name] = cache_plan
         checkpoint_victims, checkpoint_total, store = _plan_checkpoints(
             profile_dir, checkpoint_policy, now
         )
-        cache_before[profile_dir.name] = cache_total
+        cache_before[profile_dir.name] = cache_plan.cache_before
         checkpoint_before[profile_dir.name] = checkpoint_total
         if store is not None:
             stores[profile_dir.name] = store
-        plan.extend(("cache", profile_dir.name, d) for d in cache_victims)
+        plan.extend(("cache", profile_dir.name, d) for d in cache_plan.victims)
         plan.extend(("checkpoint", profile_dir.name, d) for d in checkpoint_victims)
 
+    degraded = tuple(
+        f"{name}: {cache_plans[name].degraded} entries"
+        for name in sorted(cache_plans)
+        if cache_plans[name].degraded
+    )
     header = (
         f"# Hermes profile storage retention — {stamp} — "
         f"{'DRY RUN (nothing deleted)' if dry_run else 'APPLY'}"
@@ -926,6 +1190,7 @@ def run_retention(
         header=header,
         plan=plan,
         policy_line=policy_line(cache_policy, checkpoint_policy),
+        degraded=degraded,
     )
 
     removed: dict[str, list[str]] = {}
@@ -968,9 +1233,13 @@ def run_retention(
         checkpoint_after = path_bytes(profile_dir / CHECKPOINTS_DIRNAME)
         cache_delta = max(0, cache_before[name] - cache_after)
         checkpoint_delta = max(0, checkpoint_before[name] - checkpoint_after)
+        cache_plan = cache_plans[name]
+        scratch_after = cache_plan.scratch_after
         if dry_run:
             cache_delta = sum(d.size for k, p, d in plan if k == "cache" and p == name)
             checkpoint_delta = sum(d.size for k, p, d in plan if k == "checkpoint" and p == name)
+        else:
+            scratch_after = path_bytes(profile_dir / CACHE_DIRNAME / "scratch")
         cache_removed += cache_delta
         checkpoint_removed += checkpoint_delta
         removed_count += len(removed.get(name, []))
@@ -984,6 +1253,9 @@ def run_retention(
             checkpoint_removed=checkpoint_delta,
             removed_paths=len(removed.get(name, [])),
             errors=tuple(failures.get(name, [])),
+            scratch_before=cache_plan.scratch_before,
+            scratch_after=scratch_after,
+            degraded_entries=cache_plan.degraded,
         ))
 
     _append_manifest(manifest_path, [
@@ -1002,6 +1274,7 @@ def run_retention(
         checkpoint_policy=checkpoint_policy,
         errors=tuple(errors),
         home_gc=home_report,
+        degraded=degraded,
     )
 
 
@@ -1020,6 +1293,22 @@ def format_report(report: RunReport) -> str:
             lines.append(
                 "    over cache ceiling: every remaining entry is protected (live database,"
                 " symlink, open card) or younger than min_age_hours"
+            )
+        cap_bytes = report.cache_policy.scratch_cap_bytes
+        if cap_bytes > 0:
+            state = (
+                "over cap: every remaining entry is protected or younger than min_age_hours"
+                if profile.scratch_after > cap_bytes
+                else "under cap"
+            )
+            lines.append(
+                f"    scratch {_mb(profile.scratch_before)} → {_mb(profile.scratch_after)} MB "
+                f"/ cap {_cap_label(cap_bytes)} ({state})"
+            )
+        if profile.degraded_entries:
+            lines.append(
+                f"    degraded: {profile.degraded_entries} entries fell back to the "
+                "dir-mtime clock (content-walk nodes/time budget)"
             )
         if report.checkpoint_policy.max_bytes and profile.checkpoint_after > report.checkpoint_policy.max_bytes:
             lines.append(
@@ -1378,11 +1667,20 @@ def policies_from_config(section: Mapping[str, object] | None) -> tuple[CachePol
     checkpoints = section.get("checkpoints") if isinstance(section, Mapping) else None
     caches = caches if isinstance(caches, Mapping) else {}
     checkpoints = checkpoints if isinstance(checkpoints, Mapping) else {}
+    # Whitelist, not ``_str``: anything but an explicit ``"dir"`` means the
+    # content clock, so a typo can never silently age on the broken clock.
+    clock_value = caches.get("clock")
+    clock = "dir" if isinstance(clock_value, str) and clock_value.strip().lower() == "dir" else "content"
     cache_policy = CachePolicy(
         max_age_days=_float(caches.get("max_age_days"), 14.0),
         min_age_hours=_float(caches.get("min_age_hours"), 6.0),
         max_bytes=_int(caches.get("max_profile_mb"), 2048) * 1024 * 1024,
         scratch_max_age_days=_float(caches.get("scratch_max_age_days"), 3.0),
+        clock=clock,
+        scratch_cap_bytes=_int(caches.get("scratch_cap_mb"), 1024) * 1024 * 1024,
+        content_walk_max_depth=_int(caches.get("content_walk_max_depth"), 16),
+        content_walk_max_nodes=_int(caches.get("content_walk_max_nodes"), 400_000),
+        content_walk_budget_seconds=_float(caches.get("content_walk_budget_seconds"), 60.0),
     )
     checkpoint_policy = CheckpointPolicy(
         keep_last_projects=_int(checkpoints.get("keep_last_projects"), 5),
