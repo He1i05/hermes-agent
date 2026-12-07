@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.e2e.core.kanban._helpers import Board, gateway_pids_under, pid_alive, wait_until
+from tests.e2e.core.kanban._helpers import Board, _proc_argv, gateway_pids_under, pid_alive, wait_until
 
 pytestmark = [
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc scanning"),
@@ -95,6 +95,33 @@ def test_close_kills_only_the_gateways_under_the_boards_own_home(tmp_path):
             foreign.wait(timeout=10)
         except subprocess.TimeoutExpired:
             foreign.kill()
+
+
+def test_close_tolerates_a_stale_gateway_whose_home_is_gone(tmp_path):
+    """A stale gateway from a deleted profile dir must not make teardown raise.
+
+    ``gateway_pids_under`` used to ``resolve()`` every foreign ``HERMES_HOME``. Under
+    ``tests/home_io_guard`` a stat into the real home tree is refused outright, so one stale
+    ``gateway run`` pointing at a deleted profile made ``Board.close()`` raise — teardown failing
+    on the very leak it exists to reap. The comparison is lexical first now, so a gone (or
+    guarded) home answers "not mine" from the string.
+    """
+    board = Board(tmp_path / "board", "http://127.0.0.1:9/")
+    # Never created, and under the real home on purpose: resolving it is what the guard refuses.
+    gone_home = Path.home() / ".hermes" / "profiles" / "hermes-test-gone-profile" / ".hermes"
+    stale = _fake_gateway(gone_home)
+    try:
+        wait_until(lambda: "gateway run" in " ".join(_proc_argv(stale.pid)), 20,
+                   "the stale gateway lookalike to be visible in /proc")
+        board.close()  # must not raise
+        assert pid_alive(stale.pid), "teardown killed a gateway outside the board's home"
+    finally:
+        board.close()
+        stale.terminate()
+        try:
+            stale.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            stale.kill()
 
 
 def test_close_is_idempotent(tmp_path):
