@@ -127,7 +127,7 @@ def test_dispatcher_sigkill_mid_tick_never_destroys_or_duplicates_cards(tmp_path
             outcomes = Counter(r["outcome"] for t in created for r in board.runs(t))
             assert outcomes["reclaimed"] >= 1, outcomes
         finally:
-            board.kill_workers()
+            board.close()
 
 
 class SlowModel:
@@ -188,7 +188,7 @@ def test_ttl_expiry_extends_a_live_hung_workers_claim_instead_of_respawning(tmp_
             assert [r["outcome"] for r in board.runs(tid)] == ["completed"], board.diag(tid)
         finally:
             model.release.set()
-            board.kill_workers()
+            board.close()
 
 
 def test_unrecorded_spawn_survives_ttl_expiry_without_duplicate_execution(tmp_path) -> None:
@@ -238,4 +238,4 @@ def test_unrecorded_spawn_survives_ttl_expiry_without_duplicate_execution(tmp_pa
             assert model.first_calls == 1, board.diag(tid)
         finally:
             model.release.set()
-            board.kill_workers()
+            board.close()

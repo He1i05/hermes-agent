@@ -22,6 +22,7 @@ from gateway.kanban_watchers_common import (
     _resolve_auto_decompose_settings,
     _gc_retention_days,
     _to_thread_process_service,
+    kanban_dispatch_in_gateway_enabled,
     logger,
 )
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
@@ -218,19 +219,17 @@ class GatewayKanbanWatchersMixin:
         except Exception:
             logger.warning("kanban dispatcher: config loader unavailable; disabled")
             return None
-        env_override = os.environ.get("HERMES_KANBAN_DISPATCH_IN_GATEWAY", "").strip().lower()
-        if env_override in {"0", "false", "no", "off"}:
-            logger.info("kanban dispatcher: disabled via HERMES_KANBAN_DISPATCH_IN_GATEWAY env")
-            return None
         try:
+            if not kanban_dispatch_in_gateway_enabled():
+                logger.info("kanban dispatcher: disabled (kanban.dispatch_in_gateway=false or "
+                            "HERMES_KANBAN_DISPATCH_IN_GATEWAY); an external `hermes kanban daemon` "
+                            "owns dispatch")
+                return None
             cfg = _load_config()
         except Exception as exc:
             logger.warning("kanban dispatcher: cannot load config (%s); disabled", exc)
             return None
         kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
-        if not kanban_cfg.get("dispatch_in_gateway", True):
-            logger.info("kanban dispatcher: disabled via config kanban.dispatch_in_gateway=false")
-            return None
         try:
             from hermes_cli import kanban_db as _kb
         except Exception:

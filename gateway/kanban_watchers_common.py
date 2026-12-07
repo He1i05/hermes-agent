@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -104,6 +105,26 @@ def _gc_retention_days() -> int:
         return int(((load_config() or {}).get("kanban") or {}).get("done_sub_retention_days", 30))
     except Exception:
         return 30
+
+
+def kanban_dispatch_in_gateway_enabled() -> bool:
+    """Whether THIS process's embedded dispatcher acts on kanban work at all.
+
+    The env override and ``kanban.dispatch_in_gateway`` are the two gates
+    ``_kanban_dispatcher_boot`` honours; a caller deciding whether an *idle*
+    gateway may exit needs the same verdict, because a gateway whose embedded
+    dispatcher is off never books a card and so must not be held open by one.
+
+    Raises when the config cannot be read: an idle probe must treat that as
+    work (stay up), while the dispatcher boot catches it and disables itself.
+    """
+    env_override = os.environ.get("HERMES_KANBAN_DISPATCH_IN_GATEWAY", "").strip().lower()
+    if env_override in {"0", "false", "no", "off"}:
+        return False
+    from hermes_cli.config import load_config
+    cfg = load_config()
+    kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+    return bool(kanban_cfg.get("dispatch_in_gateway", True))
 
 
 def _kanban_dispatch_allowed() -> bool:
