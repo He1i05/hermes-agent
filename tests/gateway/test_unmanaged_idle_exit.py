@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -157,5 +158,105 @@ def test_secondary_local_session_adapter_does_not_count_as_messaging(tmp_path, m
 
         runner._profile_adapters["secondary"][Platform.TELEGRAM] = object()
         assert "telegram" in run_idle_exit.busy_reason(runner, window=0.2)
+    finally:
+        db.close()
+
+
+# Kanban work holds an auto-started gateway only when THIS process would act on it --------------
+#
+# Field failure: an e2e test killed a worker mid-run, leaving one card ``status='running'`` on the
+# scratch board. The harness sets ``kanban.dispatch_in_gateway: false``, so no dispatcher would ever
+# book that card, but the probe counted it as work: the watcher armed and never exited (22h12m50s
+# until an operator SIGTERMed it). The gate below is the fix; these tests pin both directions.
+
+_REAL_KANBAN_BUSY = run_idle_exit._kanban_busy
+
+
+@pytest.fixture
+def scratch_board(tmp_path, monkeypatch):
+    """Build a real scratch kanban home holding one card, with ``kanban.*`` config on disk.
+
+    ``load_config`` reads the same home the probe reads, so no gate is mocked: the verdict comes
+    from the operator-facing keys.
+    """
+    def build(status: str, **kanban_cfg: bool) -> str:
+        home = tmp_path / f"board-{status}-{len(list(tmp_path.iterdir()))}"
+        home.mkdir()
+        (home / "config.yaml").write_text(
+            "kanban:\n"
+            + "".join(f"  {key}: {'true' if value else 'false'}\n" for key, value in kanban_cfg.items()),
+            encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_connect as kbc
+        kb._INITIALIZED_PATHS.discard(str(kb.kanban_db_path(board="default").resolve()))
+        kb.init_db()
+        with kbc.connect() as conn:
+            tid = kb.create_task(conn, title=f"{status} card", assignee="default")
+            conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
+            conn.commit()
+        return tid
+    return build
+
+
+def test_running_card_is_not_work_when_the_embedded_dispatcher_is_off(tmp_path, monkeypatch, scratch_board):
+    """The 22h hang: nothing on this host can book the card, so an idle gateway must exit anyway."""
+    tid = scratch_board("running", dispatch_in_gateway=False)
+    monkeypatch.setattr(run_idle_exit, "_kanban_busy", _REAL_KANBAN_BUSY)
+    assert run_idle_exit._kanban_busy() is None, tid
+
+
+def test_running_card_still_holds_the_gateway_the_dispatcher_owns(tmp_path, monkeypatch, scratch_board):
+    tid = scratch_board("running", dispatch_in_gateway=True)
+    monkeypatch.setattr(run_idle_exit, "_kanban_busy", _REAL_KANBAN_BUSY)
+    assert "kanban work" in run_idle_exit._kanban_busy(), tid
+
+
+def test_env_escape_hatch_disables_the_kanban_hold(tmp_path, monkeypatch, scratch_board):
+    """``HERMES_KANBAN_DISPATCH_IN_GATEWAY=0`` disables the dispatcher, so it disables the hold."""
+    tid = scratch_board("running", dispatch_in_gateway=True)
+    monkeypatch.setattr(run_idle_exit, "_kanban_busy", _REAL_KANBAN_BUSY)
+    monkeypatch.setenv("HERMES_KANBAN_DISPATCH_IN_GATEWAY", "0")
+    assert run_idle_exit._kanban_busy() is None, tid
+
+
+@pytest.mark.parametrize("review_dispatch, busy", [(True, True), (False, False)])
+def test_review_card_holds_only_while_review_dispatch_is_on(
+        tmp_path, monkeypatch, scratch_board, review_dispatch, busy):
+    """A human-only review board has nothing due for this process."""
+    tid = scratch_board("review", dispatch_in_gateway=True, review_dispatch=review_dispatch)
+    monkeypatch.setattr(run_idle_exit, "_kanban_busy", _REAL_KANBAN_BUSY)
+    assert (run_idle_exit._kanban_busy() is not None) is busy, tid
+
+
+@pytest.mark.asyncio
+async def test_idle_watcher_exits_with_a_stuck_card_and_no_dispatcher(
+        tmp_path, monkeypatch, scratch_board):
+    """Bounded-time exit: the watcher leaves once its window elapses, with no operator help."""
+    scratch_board("running", dispatch_in_gateway=False)
+    runner, _home, db, stops = _runner(tmp_path, monkeypatch)  # window=0.2s
+    monkeypatch.setattr(run_idle_exit, "_kanban_busy", _REAL_KANBAN_BUSY)
+    try:
+        await asyncio.wait_for(run_idle_exit.unmanaged_idle_exit_watcher(runner), 10)
+        await runner._idle_exit_stop_task
+        assert stops == [True]
+        assert runner._exit_reason == (
+            f"{run_idle_exit.IDLE_EXIT_STOP_PREFIX} for 0s (gateway.unmanaged_idle_exit_seconds)")
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_watcher_stays_up_for_a_card_the_dispatcher_would_book(
+        tmp_path, monkeypatch, scratch_board):
+    scratch_board("running", dispatch_in_gateway=True)
+    runner, _home, db, _stops = _runner(tmp_path, monkeypatch)
+    monkeypatch.setattr(run_idle_exit, "_kanban_busy", _REAL_KANBAN_BUSY)
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(run_idle_exit.unmanaged_idle_exit_watcher(runner), 2)
+        assert runner._draining is False
     finally:
         db.close()

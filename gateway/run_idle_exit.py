@@ -114,15 +114,28 @@ def _cron_busy(homes) -> str | None:
 
 
 def _kanban_busy() -> str | None:
+    """Board work the *embedded* dispatcher would act on.
+
+    Gated on the dispatcher itself: a gateway with ``kanban.dispatch_in_gateway`` off never books a
+    card, so one left ``running`` (a crashed worker's bookkeeping, an external daemon's queue) must
+    not hold this gateway open forever — otherwise an ``--idle-exit`` daemon arms its watcher and
+    then never exits. ``review`` only counts while review dispatch is on: a human-only review board
+    has nothing due for this process.
+    """
+    from gateway.kanban_watchers_common import kanban_dispatch_in_gateway_enabled
     from hermes_cli import kanban_db
-    marks = ",".join("?" * len(_KANBAN_DUE_STATUSES))
+    from hermes_cli.kanban_db_dispatch import review_dispatch_enabled
+    if not kanban_dispatch_in_gateway_enabled():
+        return None
+    statuses = tuple(s for s in _KANBAN_DUE_STATUSES if s != "review" or review_dispatch_enabled())
+    marks = ",".join("?" * len(statuses))
     for meta in kanban_db.list_boards(include_archived=False):
         path = kanban_db.kanban_db_path(board=meta.get("slug"))
         if not path.exists():
             continue
         with contextlib.closing(sqlite3.connect(read_only_db_uri(path), uri=True, timeout=2)) as conn:
             if conn.execute(f"SELECT 1 FROM tasks WHERE status IN ({marks}) LIMIT 1",
-                            _KANBAN_DUE_STATUSES).fetchone():
+                            statuses).fetchone():
                 return f"kanban work on board {meta.get('slug')}"
     return None
 

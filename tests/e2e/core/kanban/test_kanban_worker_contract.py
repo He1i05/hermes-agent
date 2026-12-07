@@ -110,7 +110,7 @@ def test_declared_artifact_is_attached_or_reported(tmp_path, where: str) -> None
                 assert len(attached) == 1 and stored[0].read_text(encoding="utf-8") == payload, attached
                 assert not stored[0].is_relative_to(board.hermes_home / "kanban" / "workspaces"), stored
         finally:
-            board.kill_workers()
+            board.close()
 
 
 def _assert_visible_refusal(board: Board, srv: FakeLLMServer, tid: str, artifact: Path) -> None:
@@ -160,7 +160,7 @@ def test_worker_with_resolvable_pinned_skill_sees_it_on_first_request(tmp_path) 
             # The terminal call is the first answer; at most one closing turn follows it.
             assert 1 <= len(srv.main_requests()) <= 2, len(srv.main_requests())
         finally:
-            board.kill_workers()
+            board.close()
 
 
 def test_worker_with_unresolvable_pinned_skill_still_starts_its_session(tmp_path) -> None:
@@ -183,4 +183,4 @@ def test_worker_with_unresolvable_pinned_skill_still_starts_its_session(tmp_path
             assert SKILL_MARK not in str(srv.main_requests()[0]["messages"]), "removed skill still loaded"
             assert board.task(tid)["status"] == "done", board.diag(tid)
         finally:
-            board.kill_workers()
+            board.close()

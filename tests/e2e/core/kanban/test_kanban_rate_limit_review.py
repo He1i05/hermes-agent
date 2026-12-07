@@ -165,7 +165,7 @@ def _flow(root: Path, rate_limited_attempts: int) -> Any:
         try:
             ticks = drive(board, tid, model)
         finally:
-            board.kill_workers()
+            board.close()
         return Flow(board, tid, model, ticks)
 
 

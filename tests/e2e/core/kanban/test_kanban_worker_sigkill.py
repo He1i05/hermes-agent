@@ -140,7 +140,7 @@ def scenario(tmp_path_factory: pytest.TempPathFactory):
         try:
             yield _drive(board, director)
         finally:
-            board.kill_workers()
+            board.close()
 
 
 def _run_of_attempt(sc: Scenario, n: int) -> dict:
