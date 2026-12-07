@@ -951,6 +951,31 @@ def test_scan_node_cap_is_bounded(tmp_path):
     assert scan.nodes <= policy.content_walk_max_nodes + 1
 
 
+def test_sweep_node_budget_does_not_grow_with_the_entry_count(tmp_path):
+    """The shared budget is per SWEEP: entries past exhaustion must not each
+    spend one node, or the bound becomes ``max_nodes + 1 + N_entries``.
+
+    a74b02eb walked the root of every remaining entry (measured 1,059 nodes for
+    ``max_nodes=1000`` over 60 entries). Refusing to start keeps it bounded.
+    """
+    from hermes_cli.storage_retention import _WalkBudget, _scan_entry
+
+    policy = CachePolicy(content_walk_max_nodes=5)
+    budget = _WalkBudget(policy)
+    for index in range(20):
+        entry = tmp_path / f"e{index}"
+        entry.mkdir()
+        for file_index in range(3):
+            (entry / f"f{file_index}").write_bytes(b"x")
+
+    scans = [_scan_entry(tmp_path / f"e{index}", policy, budget) for index in range(20)]
+
+    assert sum(scan.nodes for scan in scans) <= policy.content_walk_max_nodes + 1
+    # every entry after the budget ran out degrades to the directory clock
+    assert all(scan.complete is False for scan in scans[1:])
+    assert all(scan.newest_mtime is None for scan in scans[1:])
+
+
 def test_scan_depth_cap_prunes_instead_of_descending(tmp_path):
     from hermes_cli.storage_retention import _WalkBudget, _scan_entry
 
@@ -963,6 +988,49 @@ def test_scan_depth_cap_prunes_instead_of_descending(tmp_path):
 
     assert scan.size == 0  # dirs[:] = [] at the cap: "c" was never entered
     assert scan.newest_mtime is None
+    assert scan.complete is False  # a pruned subtree is a partial scan
+
+
+def test_depth_cap_retains_an_entry_with_a_fresh_file_below_the_cap(tmp_path):
+    """RED on a74b02eb: the depth cap pruned the subtree but still reported
+    ``complete=True``, so the content clock used the stale shallow file and the
+    live entry was evicted.
+
+    Spec §1.5(5)/§6.1: on a depth-cap hit ``newest_mtime=None`` and
+    ``complete=False``; the entry falls back to the directory mtime (18 h here,
+    inside the 3-day scratch window) and must be kept. ``size`` stays a lower
+    bound because the deep file is never visited.
+    """
+    cache = tmp_path / "cache"
+    entry = cache / "scratch" / "deep-live"
+    entry.mkdir(parents=True)
+
+    shallow = entry / "stale.bin"
+    shallow.write_bytes(b"x" * 4096)
+    _stamp(shallow, 100 * DAY)  # stale shallow content
+
+    deep = entry
+    for index in range(1, 18):  # entry-relative depth 17: below the cap
+        deep = deep / f"d{index}"
+    deep.mkdir(parents=True)
+    fresh = deep / "fresh.bin"
+    fresh.write_bytes(b"x" * 4096)
+    _stamp(fresh, 60.0)  # written a minute ago: the entry is live
+
+    _stamp(entry, 18 * 3600)  # last: the directory clock is the fail-safe one
+
+    policy = CachePolicy(content_walk_max_depth=16)
+    entries = cache_entries(cache, policy)
+    scanned = entries[0]
+
+    assert scanned.scan_complete is False
+    assert scanned.newest_mtime is None
+    assert scanned.size == 4096  # lower bound: only the shallow file was visited
+
+    victims, before, after = select_cache_evictions(entries, policy, now=NOW)
+    assert [v.path.name for v in victims] == []
+    assert (before, after) == (4096, 4096)
+    assert entry.is_dir()
 
 
 def test_exhausted_walk_budget_degrades_to_the_directory_clock(tmp_path):
