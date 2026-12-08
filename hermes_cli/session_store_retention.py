@@ -38,7 +38,7 @@ Rollback, pre-registered (the card requires this in code *and* docs):
   under ``retention.sessions.root_backup_paths`` (default
   ``/mnt/mainpc/hermes-backup`` and ``~/.hermes/backups``) that is younger than
   ``root_backup_max_age_hours`` (36) and, when
-  ``root_backup_verify_integrity`` is true, answers ``PRAGMA quick_check`` =
+  ``root_backup_verify_integrity`` is true, answers ``PRAGMA integrity_check`` =
   ``ok``.  No such file → the root store is skipped with a recorded reason and
   the other stores continue.  Profile stores are covered by the Layer-2
   snapshot named in the proposal (§3).
@@ -735,7 +735,7 @@ def root_backup_gate(
         if integrity != "ok":
             return BackupGateResult(checked=True, ok=False, path=str(path), age_hours=age_hours,
                                     integrity=integrity,
-                                    reason=f"PRAGMA quick_check returned {integrity!r}")
+                                    reason=f"PRAGMA integrity_check returned {integrity!r}")
     return BackupGateResult(checked=True, ok=True, path=str(path), age_hours=age_hours,
                             integrity=integrity, reason="")
 
@@ -746,13 +746,18 @@ def _candidate_backups_iter(roots: Sequence[str]) -> Iterable[Path]:
 
 
 def _backup_integrity(path: Path) -> str:
-    """``PRAGMA quick_check`` on a backup, read-only and sidecar-free."""
+    """``PRAGMA integrity_check`` on a backup, read-only and sidecar-free.
+
+    The full check (not ``quick_check``) is what the activation contract
+    requires: a backup may only gate a live root-store prune when its complete
+    integrity check passes, indexes included.
+    """
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, timeout=120.0)
     except sqlite3.Error as exc:
         return f"open_failed: {exc}"
     try:
-        row = conn.execute("PRAGMA quick_check").fetchone()
+        row = conn.execute("PRAGMA integrity_check").fetchone()
         return str(row[0]) if row is not None else "empty"
     except sqlite3.Error as exc:
         return f"check_failed: {exc}"

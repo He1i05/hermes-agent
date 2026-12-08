@@ -373,7 +373,7 @@ retention:
     root_backup_paths:                    # where the gate looks for a root state.db backup
       - /mnt/mainpc/hermes-backup
       - ~/.hermes/backups
-    root_backup_verify_integrity: true    # PRAGMA quick_check = ok on the backup
+    root_backup_verify_integrity: true    # PRAGMA integrity_check = ok on the backup
 ```
 
 
@@ -500,7 +500,7 @@ line on the reaper's cron stdout.
 
 **Backup gate and rollback.** A live run against the root store first requires a
 fresh backup from `root_backup_paths` (younger than `root_backup_max_age_hours`,
-`PRAGMA quick_check` = `ok` when `root_backup_verify_integrity` is set). No such
+`PRAGMA integrity_check` = `ok` when `root_backup_verify_integrity` is set). No such
 backup means the root store is skipped with a recorded reason and the profile
 stores still run. To roll back, restore that gated `state.db` with the restore
 runbook (`attachments/t_63c50d14/restore-runbook-2026-12-06-snapshot.md`, steps
