@@ -85,6 +85,7 @@ has a CLI flag on ``scripts/session_store_retention.py``)::
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -92,6 +93,8 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+
+logger = logging.getLogger(__name__)
 
 MIB = 1024 * 1024
 DEFAULT_MAX_STORE_BYTES = 1000 * MIB
@@ -1060,6 +1063,44 @@ def _mb(value: object) -> int:
         return 0
 
 
+def receipt_summary_line(receipt: Mapping[str, Any]) -> str:
+    """One greppable ``key=value`` line for cron logs and the structured logger.
+
+    Same facts as the JSON receipt, one line: a scheduled run's outcome can be
+    found with ``grep session-retention`` without parsing a multi-line blob.
+    """
+    fleet = receipt.get("fleet") or {}
+    stores = receipt.get("stores") or []
+    mode = "dry-run" if receipt.get("dry_run") else "apply"
+    skipped = ",".join(
+        f"{store.get('store')}:{store.get('status')}"
+        for store in stores
+        if str(store.get("status", "")).startswith("skipped")
+    ) or "-"
+    return (
+        f"session-retention mode={mode} stores={fleet.get('stores', 0)} "
+        f"over_ceiling={fleet.get('over_ceiling', 0)} "
+        f"selected={sum(int(store.get('rows_selected', 0) or 0) for store in stores)} "
+        f"deleted={fleet.get('rows_deleted', 0)} "
+        f"reclaimed_mb={_mb(fleet.get('reclaimed_bytes', 0))} "
+        f"kill_switch={str(bool(receipt.get('kill_switch'))).lower()} "
+        f"skipped={skipped} receipt={receipt.get('receipt_path')}"
+    )
+
+
+def _log_receipt(receipt: Mapping[str, Any]) -> None:
+    """Emit the run through the structured logger (and a warning per gate skip)."""
+    level = logging.WARNING if receipt.get("kill_switch") else logging.INFO
+    logger.log(level, "%s", receipt_summary_line(receipt))
+    for store in receipt.get("stores") or []:
+        if store.get("status") == "skipped_backup_gate":
+            gate = store.get("backup_gate") or {}
+            logger.warning(
+                "session-retention: store %s skipped — root backup gate: %s",
+                store.get("store"), gate.get("reason") or "no fresh integrity-checked backup",
+            )
+
+
 # ---------------------------------------------------------------------------
 # One run
 # ---------------------------------------------------------------------------
@@ -1112,6 +1153,7 @@ def run_session_store_retention(
         receipt["manifest_path"] = None
         receipt["receipt_path"] = str(receipt_path)
         write_receipt(receipt_path, receipt)
+        _log_receipt(receipt)
         return receipt
 
     plans = [plan_store(target, policy, now=now) for target in targets]
@@ -1168,6 +1210,7 @@ def run_session_store_retention(
     receipt["manifest_path"] = str(manifest_path)
     receipt["receipt_path"] = str(receipt_path)
     write_receipt(receipt_path, receipt)
+    _log_receipt(receipt)
     return receipt
 
 
@@ -1198,6 +1241,7 @@ __all__ = [
     "plan_store",
     "policy_from_config",
     "policy_line",
+    "receipt_summary_line",
     "root_backup_gate",
     "run_session_store_retention",
     "select_victims",
