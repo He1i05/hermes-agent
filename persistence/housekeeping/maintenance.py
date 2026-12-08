@@ -181,7 +181,7 @@ ExportedMessage = TranscriptRow
 
 @dataclass(frozen=True, slots=True)
 class PruneCriteria:
-    """The prune filters, in evaluation order; ``source`` is the verbs' positional argument. Times are epoch seconds; an empty text filter is unset. ``include_open`` lifts the ended-session guard (archive only; ``prune_sessions`` refuses it)."""
+    """The prune filters, in evaluation order; ``source`` is the verbs' positional argument. Times are epoch seconds; an empty text filter is unset. ``include_open`` lifts the ended-session guard (archive only; ``prune_sessions`` refuses it). ``exclude_sources`` is the source keep-list a sweep must never select (the byte-ceiling policy protects messaging conversations)."""
 
     last_active_before: Optional[float] = None
     last_active_after: Optional[float] = None
@@ -208,6 +208,10 @@ class PruneCriteria:
     include_pinned: bool = False
     lineage_tips_only: bool = False
     include_open: bool = False
+    # Sources a bulk sweep must never touch.  The session-store retention policy
+    # protects messaging conversations (discord/telegram/slack/whatsapp/signal),
+    # which are user conversations rather than worker transcripts.
+    exclude_sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

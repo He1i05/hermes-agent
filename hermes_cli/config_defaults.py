@@ -537,6 +537,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "sweep_installs": True,
             "sweep_throwaways": True,
         },
+        # Bounded SessionStore retention (Option C, user-approved 2026-12-07):
+        # a per-store byte ceiling that evicts the oldest ENDED sessions only
+        # while ~/.hermes[/profiles/<name>]/state.db exceeds it.  Pinned, open,
+        # archived and messaging sessions are never deleted; kanban.db is never
+        # touched.  Dry-run by default; `scripts/session_store_retention.py
+        # --apply` deletes, and only with `enabled: true` (or --force).
+        "sessions": {
+            "enabled": False,
+            "max_store_mb": 1000,
+            "min_age_days": 14,
+            "headroom_mb": 8,
+            "keep_sources": ["discord", "telegram", "slack", "whatsapp", "signal"],
+            "root_backup_require": True,
+            "root_backup_max_age_hours": 36,
+            "root_backup_paths": ["/mnt/mainpc/hermes-backup", "~/.hermes/backups"],
+            "root_backup_verify_integrity": True,
+        },
     },
     # Hard cap (chars) for one auto-loaded context file (SOUL.md, AGENTS.md, CLAUDE.md, .hermes.md,
     # .cursorrules) before head/tail truncation. null = scale with the model's context window (floor

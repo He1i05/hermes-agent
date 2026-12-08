@@ -263,7 +263,8 @@ def _continued_ancestors_sql(candidates_where: str) -> str:
             ") SELECT id FROM kept")
 
 
-_PRUNE_FILTER_NAMES = frozenset(name for name, _, _ in _PRUNE_FILTERS) | {"archived", "include_pinned", "lineage_tips_only"}
+_PRUNE_FILTER_NAMES = frozenset(name for name, _, _ in _PRUNE_FILTERS) | {
+    "archived", "include_pinned", "lineage_tips_only", "exclude_sources"}
 
 
 def _prune_filter_where(*, archived: Optional[bool] = None, include_pinned: bool = False,
@@ -295,6 +296,13 @@ def _prune_filter_where(*, archived: Optional[bool] = None, include_pinned: bool
             params.extend(new_params)
     if isinstance(archived, bool):
         clauses.append(f"s.archived = {int(archived)}")
+    # Sources a sweep must leave alone (messaging conversations for the byte
+    # ceiling policy): an explicit NOT IN, applied by construction so no
+    # caller can forget it after selection.
+    excluded = tuple(str(value) for value in (filters.get("exclude_sources") or ()) if str(value))
+    if excluded:
+        clauses.append(f"COALESCE(s.source, '') NOT IN ({_placeholders(excluded)})")
+        params.extend(excluded)
     # Pinned is a durable "keep" flag: bulk prune/delete/archive exclude pinned rows unless opted in.
     if not include_pinned:
         clauses.append(_not_pinned_sql())
