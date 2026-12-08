@@ -181,10 +181,11 @@ ExportedMessage = TranscriptRow
 
 @dataclass(frozen=True, slots=True)
 class PruneCriteria:
-    """The prune filters, in evaluation order; ``source`` is the verbs' positional argument. Times are epoch seconds; an empty text filter is unset. ``include_open`` lifts the ended-session guard (archive only; ``prune_sessions`` refuses it). ``exclude_sources`` is the source keep-list a sweep must never select (the byte-ceiling policy protects messaging conversations)."""
+    """The prune filters, in evaluation order; ``source`` is the verbs' positional argument. Times are epoch seconds; an empty text filter is unset. ``ended_before`` bounds the end age itself (a row with no ``ended_at`` never matches): a byte-ceiling sweep passes it alongside the activity bound so a session that ended inside the protected window can never be selected however idle it looks. ``include_open`` lifts the ended-session guard (archive only; ``prune_sessions`` refuses it). ``exclude_sources`` is the source keep-list a sweep must never select (the byte-ceiling policy protects messaging conversations); source matching is case-insensitive."""
 
     last_active_before: Optional[float] = None
     last_active_after: Optional[float] = None
+    ended_before: Optional[float] = None
     started_before: Optional[float] = None
     started_after: Optional[float] = None
     title_like: Optional[str] = None

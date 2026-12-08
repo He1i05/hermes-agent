@@ -236,6 +236,10 @@ class InMemoryMaintenance:
 
     @staticmethod
     def _times_match(record: SessionRecord, last_active: float, c: PruneCriteria) -> bool:
+        if c.ended_before is not None and (record.ended_at is None or record.ended_at >= c.ended_before):
+            # The end age is its own bound: a recently-ended row is protected however
+            # idle it looks, and a row with no end can never satisfy it.
+            return False
         if c.last_active_before is not None and not (
             last_active < c.last_active_before
             and (record.end_reason != ORPHAN_REAP_END_REASON or (record.ended_at is not None and record.ended_at < c.last_active_before))
@@ -274,6 +278,7 @@ class InMemoryMaintenance:
     def _selected(self, c: PruneCriteria, source: Optional[str], *, open_rows: bool = False) -> list[tuple[float, SessionRecord]]:
         """``_prune_filter_where`` over every row, ordered by recency then ``started_at``; ``open_rows`` inverts the ended guard."""
         tail = set() if c.include_pinned else self._pinned_tail()
+        excluded_sources = {str(value).strip().lower() for value in (c.exclude_sources or ()) if str(value).strip()}
         out = []
         for row in self._rows().values():
             if not c.include_open and (row["ended_at"] is None) != open_rows:
@@ -282,7 +287,7 @@ class InMemoryMaintenance:
             last_active = self._recency(row)
             if (
                 (c.lineage_tips_only and (record.end_reason == END_REASON_COMPRESSION or record.title == CANONICAL_BOT_CHAT_TITLE))
-                or (c.exclude_sources and record.source in c.exclude_sources)
+                or (excluded_sources and str(record.source or "").strip().lower() in excluded_sources)
                 or (isinstance(c.archived, bool) and record.archived != c.archived)
                 or (not c.include_pinned and (record.pinned or record.session_id in tail))
                 or not self._times_match(record, last_active, c)
