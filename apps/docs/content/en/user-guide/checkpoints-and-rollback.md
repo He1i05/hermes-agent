@@ -431,9 +431,17 @@ what makes a second run a no-op until real growth refills that space.
 
 Never deleted, by construction: pinned sessions (and the continuations a pin
 covers), open/active sessions, archived sessions, and messaging sessions
-(`keep_sources`). `kanban.db` and every other database are never opened. The
+(`keep_sources`). `kanban.db` and every other database are never opened — a
+symlinked `state.db` is refused rather than followed. The
 run fails open: if the ended, `min_age_days`-old sessions cannot cover the
 overshoot, nothing is deleted and the store is reported as still over ceiling.
+
+The 14-day floor is enforced by the delete itself: the prune verb receives both
+the activity cutoff and an `ended_before` bound, so a session that ended inside
+the window is never removed whatever its last activity. The victim manifest is
+written before the first mutation and is the deleted set; a row the delete verb
+refuses (a live write guard) is reported as `refused` in the receipt rather
+than silently dropped.
 
 ```bash
 python3 scripts/session_store_retention.py                    # dry run (default)
@@ -448,7 +456,10 @@ receipt (`...json`) carrying per store: path, size before/after, ceiling,
 overshoot, rows considered/eligible/selected/deleted, skipped counts by reason
 (`active`, `no_activity`, `too_young`, `pinned`, `archived`, `messaging`), estimated and
 measured reclaimed bytes, backup-gate status, the candidate list, and the
-`dry_run` flag. `--dry-run` performs no database write at all.
+`dry_run` flag. `--dry-run` performs no database content write: the store's
+bytes and mtime are unchanged. (Reading a WAL-mode copy through the persistence
+layer can leave the empty `<store>-shm`/`<store>-wal` sidecars SQLite
+materializes for a read; live stores already carry both.)
 
 **Kill switch:** `HERMES_RETENTION_SESSIONS_DISABLED=1` in the environment skips
 every store before any database is opened. `retention.sessions.enabled: false`

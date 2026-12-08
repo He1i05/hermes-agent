@@ -299,6 +299,24 @@ def test_list_prune_candidates_and_prune(backend, scope_a):
     assert len(_messages(backend, scope_a, "s-prune-open")) == 5
 
 
+def test_prune_ended_before_bounds_the_end_age_independently_of_activity(backend, scope_a):
+    store_a = backend.open(scope_a)
+    store_a.maintenance.import_sessions([
+        _payload("s-idle-ended-newly", messages=[_msg("user", "idle", 0)], ended_at=time.time(), end_reason="done"),
+        _payload("s-idle-ended-long-ago", messages=[_msg("user", "idle", 0)], ended_at=_BASE + _HOUR, end_reason="done"),
+    ])
+    everything = PruneCriteria(last_active_before=time.time() + 60, ended_before=_BASE + 2 * _HOUR)
+    # CONTRACT: the end age is its own bound — both rows are past the activity cutoff, but only the old-ended row matches.
+    assert [c.session_id for c in store_a.maintenance.list_prune_candidates(criteria=everything)] == ["s-idle-ended-long-ago"]
+    assert store_a.maintenance.count_prune_matches(criteria=everything) == 1
+    assert store_a.maintenance.prune_reclaim_estimate(None, criteria=everything).prunable == 1
+    removed = store_a.maintenance.prune_sessions(criteria=everything, media_root=MEDIA_ROOT)
+    assert removed.deleted_ids == (SessionId("s-idle-ended-long-ago"),)
+    # CONTRACT: the recently-ended row survives whatever its activity, and never matches the bound alone.
+    assert store_a.sessions.get(SessionId("s-idle-ended-newly")) is not None
+    assert [c.session_id for c in store_a.maintenance.list_prune_candidates(criteria=PruneCriteria(ended_before=_BASE + 2 * _HOUR))] == []
+
+
 def test_prune_orphans_children_instead_of_cascading(backend, scope_a):
     store_a = backend.open(scope_a)
     old = _payload("s-prune-parent", messages=[_msg("user", "old parent", 0)], ended_at=_BASE + _HOUR, end_reason="done")

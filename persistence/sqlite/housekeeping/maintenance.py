@@ -227,6 +227,9 @@ _PRUNE_FILTERS = (
          "(COALESCE(s.end_reason, '') != 'startup_orphan_reap' OR s.ended_at < ?)"],
         [v, v])),
     ("last_active_after", "notnone", _one(_LAST_ACTIVE_SQL + " >= ?")),
+    # End age is its own bound: a session that ended recently is protected however old its
+    # last activity is (the byte-ceiling policy's ``min_age_days`` floor). NULL never matches.
+    ("ended_before", "notnone", _one("s.ended_at < ?")),
     ("started_before", "notnone", _one("s.started_at < ?")),
     ("started_after", "notnone", _one("s.started_at >= ?")),
     ("source", "truthy", _one("s.source = ?")),
@@ -298,10 +301,12 @@ def _prune_filter_where(*, archived: Optional[bool] = None, include_pinned: bool
         clauses.append(f"s.archived = {int(archived)}")
     # Sources a sweep must leave alone (messaging conversations for the byte
     # ceiling policy): an explicit NOT IN, applied by construction so no
-    # caller can forget it after selection.
-    excluded = tuple(str(value) for value in (filters.get("exclude_sources") or ()) if str(value))
+    # caller can forget it after selection. Matching is case-insensitive so a
+    # stored "Telegram" can never slip past a keep-list entry ("telegram").
+    excluded = tuple(str(value).strip().lower() for value in (filters.get("exclude_sources") or ())
+                     if str(value).strip())
     if excluded:
-        clauses.append(f"COALESCE(s.source, '') NOT IN ({_placeholders(excluded)})")
+        clauses.append(f"LOWER(COALESCE(s.source, '')) NOT IN ({_placeholders(excluded)})")
         params.extend(excluded)
     # Pinned is a durable "keep" flag: bulk prune/delete/archive exclude pinned rows unless opted in.
     if not include_pinned:
