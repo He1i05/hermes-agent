@@ -140,3 +140,34 @@ def test_a_permission_refusal_is_never_retried(owner_connect, ladder, tmp_path):
     assert 'permission_denied' in str(raised.value)
     assert len(owner.sent) == 1, 'the owner’s final word must fail the worker at once'
     assert ladder == []
+
+
+def test_stale_owner_discovery_refusal_waits_instead_of_exiting(monkeypatch, ladder, tmp_path, capsys):
+    """``Gateway inaccessible: service_manager_unavailable`` is the host's owner unit mid-restart,
+    not the card's failure: the worker stays inside its owner wait (the same doctrine that makes a
+    draining owner waitable) instead of printing ``Kanban owner refused`` and exiting rc 1."""
+    from hermes_cli.gateway_client import GatewayUnavailableError
+
+    owner = _Owner(refusals=0)
+    attempts = []
+
+    @contextlib.asynccontextmanager
+    async def _client():
+        attempts.append(1)
+        if len(attempts) <= 2:
+            raise GatewayUnavailableError('Gateway inaccessible: service_manager_unavailable',
+                                          'inaccessible', 'service_manager_unavailable')
+        async with GatewayClient(owner) as client:
+            yield client
+
+    monkeypatch.setattr('hermes_cli.gateway_client.connect_gateway', lambda *a, **k: _client())
+    for key, value in (('HERMES_KANBAN_BOARD', 'b'), ('HERMES_KANBAN_TASK', 't1'),
+                       ('HERMES_KANBAN_RUN_ID', '1'), ('HERMES_KANBAN_CLAIM_LOCK', 'lock'),
+                       ('HERMES_KANBAN_DB', str(tmp_path / 'kanban.db'))):
+        monkeypatch.setenv(key, value)
+
+    rc = kanban_worker_client._submit()
+
+    assert rc == 0, 'the recovered owner runs the attempt; the card keeps its failure budget'
+    assert len(attempts) == 3, 'two discovery refusals, then the successor'
+    assert 'Kanban owner refused' not in capsys.readouterr().err

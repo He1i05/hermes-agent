@@ -96,3 +96,19 @@ def test_the_wait_is_bounded_and_ctrl_c_stops_it():
     stop.set()
     with pytest.raises(SuccessorWaitStopped):
         wait_for_successor(refuse, announce=lambda: None, wake=stop, budget=60)
+
+
+def _discovery_refusal(reason_code):
+    from hermes_cli.gateway_client import GatewayUnavailableError
+    return GatewayUnavailableError(f"Gateway inaccessible: {reason_code}", "inaccessible", reason_code)
+
+
+def test_a_service_manager_unavailable_owner_is_restartable_but_a_bad_origin_is_final():
+    """A discovery refusal that only means "the user service manager is mid-restart" asks for the
+    successor, exactly like a draining owner; the same ``inaccessible`` family's final answers
+    (bad origin/pointer/state, a foreign profile) must keep failing the caller at once."""
+    from hermes_cli.gateway_owner_restart import restartable
+
+    assert restartable(_discovery_refusal("service_manager_unavailable")) is True
+    for final in ("invalid_api_origin", "invalid_supervisor", "invalid_runtime_state", "profile_mismatch"):
+        assert restartable(_discovery_refusal(final)) is False, final

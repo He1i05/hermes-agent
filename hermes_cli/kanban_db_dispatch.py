@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli import kanban_failure_class as _fc
+from hermes_cli import kanban_worker_reaper as _worker_reaper
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 
 if TYPE_CHECKING:
@@ -267,10 +268,11 @@ def _worker_log_exit_code(task_id: str, board: Optional[str] = None) -> Optional
 
 
 def reap_worker_zombies() -> list[int]:
-    """Reap exited workers without blocking; returns reaped PIDs. POSIX reaps
-    every child via ``waitpid(-1)``; Windows polls the ``Popen`` handles
-    parked by ``_default_spawn`` (the only way to learn a child's exit code
-    there), so the rate-limit sentinel exit is classified on both hosts."""
+    """Reap exited workers without blocking; returns reaped PIDs. POSIX waits only on the
+    children ``_default_spawn`` recorded (``waitpid(-1)`` would collect EVERY child of the
+    gateway — ACP providers, background terminals — and book it as a zombie worker); Windows
+    polls the ``Popen`` handles parked by ``_default_spawn`` (the only way to learn a child's
+    exit code there), so the rate-limit sentinel exit is classified on both hosts."""
     reaped: list[int] = []
     if _kb._IS_WINDOWS:
         for pid, proc in list(_live_worker_procs.items()):
@@ -281,19 +283,7 @@ def reap_worker_zombies() -> list[int]:
             _live_worker_procs.pop(pid, None)
             reaped.append(pid)
         return reaped
-    try:
-        while True:
-            try:
-                pid, status = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                break
-            if pid == 0:
-                break
-            _record_worker_exit(pid, status)
-            reaped.append(pid)
-    except Exception:
-        pass
-    return reaped
+    return _worker_reaper.reap_posix(_record_worker_exit)
 
 
 def _pid_alive(pid: Optional[int]) -> bool:
@@ -3289,6 +3279,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # the OS-level FD stays open in the child until it exits.
     if _kb._IS_WINDOWS:
         _live_worker_procs[proc.pid] = proc
+    else:
+        _worker_reaper.register(proc.pid)
     return proc.pid
 
 
