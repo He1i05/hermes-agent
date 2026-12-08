@@ -455,6 +455,49 @@ every store before any database is opened. `retention.sessions.enabled: false`
 (the default) additionally refuses `--apply`; the scheduled entry is expected to
 run dry until the first activation cycle is reviewed.
 
+### Scheduled run and activation
+
+The pruner rides the existing daily `hermes-disk-reaper` maintenance job
+(04:40 local, `~/.hermes/scripts/hermes-disk-reaper.py`) as one step alongside
+the profile-cache and Docker-image retention steps — no separate cron job, so
+its cadence is that job's schedule (`hermes cron edit hermes-disk-reaper` to
+change it). The step's mode is explicit on the reaper:
+`--session-retention-mode auto|dry-run|apply|off` (default `auto`).
+
+One cycle, by hand (safe, deletes nothing unless the config flag is on):
+
+```bash
+# what the scheduled step runs; --if-enabled = the config flag decides live vs dry
+python3 ~/.hermes/hermes-agent/scripts/session_store_retention.py \
+    --hermes-home ~/.hermes --apply --if-enabled --summary
+
+# report only, regardless of config
+python3 ~/.hermes/hermes-agent/scripts/session_store_retention.py \
+    --hermes-home ~/.hermes --dry-run --summary
+```
+
+**First activation is dry-run only.** With `retention.sessions.enabled: false`
+(the shipped default) the scheduled step is a dry run: it lists the candidate
+set, writes the receipt and manifest, deletes nothing, and exits 0. Review that
+receipt, then flip the durable switch in the **root** `~/.hermes/config.yaml`:
+
+```yaml
+retention:
+  sessions:
+    enabled: true        # live from the next scheduled cycle
+```
+
+The next 04:40 run applies the plan through the prune verb; the root store is
+still gated on a fresh integrity-checked backup (below), and the kill switch
+still wins over everything. To roll back: set `enabled: false` (or export
+`HERMES_RETENTION_SESSIONS_DISABLED=1` in the cron/gateway environment), then
+restore the gated backup with the runbook described next.
+
+Every run leaves a greppable trail: the JSON receipt and victim manifest under
+`~/.hermes/state/retention/`, one `session-retention mode=… stores=… deleted=…
+skipped=… receipt=…` line in `~/.hermes/logs/` (structured logger) and the same
+line on the reaper's cron stdout.
+
 **Backup gate and rollback.** A live run against the root store first requires a
 fresh backup from `root_backup_paths` (younger than `root_backup_max_age_hours`,
 `PRAGMA quick_check` = `ok` when `root_backup_verify_integrity` is set). No such
