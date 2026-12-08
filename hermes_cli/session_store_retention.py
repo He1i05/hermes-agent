@@ -15,7 +15,10 @@ approved on 2026-12-07 (card ``t_737c1743``; exact SQL and reclaim arithmetic in
 * Victims are **ended** sessions, evicted **oldest first**, and only while the
   estimated reclaim still covers the overshoot plus a small headroom band.  A
   session is eligible only when it ended at least ``min_age_days`` (14) ago and
-  its freshest activity is that old too.
+  its freshest activity is that old too; the delete passes the same cutoffs to
+  the persistence prune verb as ``last_active_before`` + ``ended_before``, so
+  the rule holds where rows are actually removed, not only in the planner that
+  writes the manifest.
 * Never deleted: pinned sessions (and the continuations a pin covers), open /
   active sessions, archived sessions, and messaging sessions
   (``discord``/``telegram``/``slack``/``whatsapp``/``signal``).  These are
@@ -86,6 +89,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import time
@@ -232,17 +236,28 @@ class StoreTarget:
     is_root: bool = False
 
 
+def _is_store_file(db_path: Path) -> bool:
+    """A real ``state.db`` file — a symlinked store is refused.
+
+    Without this, ``discover_stores`` follows a ``profiles/<name>/state.db``
+    symlink and a "live prune" can open and delete inside a different database
+    (e.g. ``kanban.db``), which makes the ``kanban.db``-is-never-opened
+    guarantee structural rather than name-based.
+    """
+    return db_path.is_file() and not db_path.is_symlink()
+
+
 def discover_stores(hermes_home: Path) -> tuple[StoreTarget, ...]:
     """The root store plus every live profile store under ``profiles/``.
 
     A profile counts only when its directory is a real (non-symlink, non-hidden)
-    directory holding a ``state.db`` file; ``kanban.db`` and every other
+    directory holding a real ``state.db`` file; ``kanban.db`` and every other
     database are never considered.
     """
     home = Path(hermes_home).expanduser()
     stores: list[StoreTarget] = []
     root_db = home / "state.db"
-    if root_db.is_file():
+    if _is_store_file(root_db):
         stores.append(StoreTarget(name="default", home=home, db_path=root_db, is_root=True))
     profiles_root = home / "profiles"
     if profiles_root.is_dir():
@@ -250,7 +265,7 @@ def discover_stores(hermes_home: Path) -> tuple[StoreTarget, ...]:
             if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
                 continue
             db_path = child / "state.db"
-            if db_path.is_file():
+            if _is_store_file(db_path):
                 stores.append(StoreTarget(name=child.name, home=child, db_path=db_path))
     return tuple(stores)
 
@@ -532,7 +547,7 @@ def select_victims(eligible: Sequence[SessionRow], *, required_payload_bytes: in
         accumulated += row.payload_bytes
         if accumulated * factor >= required_payload_bytes:
             return Selection(tuple(chosen), required_payload_bytes, accumulated, True,
-                             cutoff=chosen[-1].recency)
+                             cutoff=math.nextafter(chosen[-1].recency, math.inf))
     return Selection((), required_payload_bytes, accumulated, False)
 
 
@@ -547,16 +562,23 @@ class StorePlan:
     classification: Classification | None = None
     selection: Selection | None = None
     detail: str = ""
+    #: The ``ended_at`` floor the plan was classified and refined at
+    #: (``now - min_age_days``).  The delete path passes it as the engine's
+    #: ``ended_before`` bound, so the 14-day rule is enforced where the rows are
+    #: actually removed, not only in the classifier that builds the manifest.
+    min_age_cutoff: float | None = None
 
 
-def _exact_candidate_ids(target: StoreTarget, cutoff: float,
+def _exact_candidate_ids(target: StoreTarget, cutoff: float, min_age_cutoff: float,
                          policy: SessionStorePolicy) -> tuple[str, ...] | None:
     """The ids the engine's prune verb would select at ``cutoff`` (read-only).
 
     Uses the persistence layer so the whole-lineage rule (a compression
     ancestor survives while its continuation survives) and every keep rule are
-    the engine's, not a second implementation.  ``None`` when the persistence
-    layer is unavailable in this interpreter.
+    the engine's, not a second implementation.  ``min_age_cutoff`` is the
+    ``ended_before`` bound: the exact set must carry the same end-age guard the
+    delete does, or the dry-run manifest could omit a row the delete takes.
+    ``None`` when the persistence layer is unavailable in this interpreter.
     """
     try:
         from persistence.core.errors import PersistenceError
@@ -568,8 +590,8 @@ def _exact_candidate_ids(target: StoreTarget, cutoff: float,
         with open_persistence_reader(target.db_path) as store:
             candidates = store.maintenance.list_prune_candidates(
                 None,
-                criteria=PruneCriteria(last_active_before=cutoff, archived=False,
-                                       exclude_sources=policy.keep_sources),
+                criteria=PruneCriteria(last_active_before=cutoff, ended_before=min_age_cutoff,
+                                       archived=False, exclude_sources=policy.keep_sources),
                 whole_lineages=True,
             )
     except (PersistenceError, sqlite3.Error, OSError, ValueError):
@@ -580,7 +602,7 @@ def _exact_candidate_ids(target: StoreTarget, cutoff: float,
 
 
 def _refine_selection(target: StoreTarget, classification: Classification,
-                      sizes: StoreSizes, *, required: int,
+                      sizes: StoreSizes, *, required: int, min_age_cutoff: float,
                       policy: SessionStorePolicy) -> tuple[Selection, str]:
     """Replace the raw prefix with the engine's exact set via binary search.
 
@@ -590,6 +612,12 @@ def _refine_selection(target: StoreTarget, classification: Classification,
     search finds the smallest oldest-first cutoff whose engine selection covers
     the overshoot — and the dry-run receipt then lists exactly what a live run
     would delete.
+
+    ``probe(k)`` must cover the first k eligible rows, so its cutoff is the
+    smallest float strictly above row k's recency (``nextafter``): the engine's
+    ``last_active < cutoff`` bound is strict, and using the row's own recency
+    selected only k-1 rows (a store whose every eligible row is needed then
+    failed open to ``insufficient_eligible``).
     """
     eligible = classification.eligible
     factor = sizes.factor
@@ -600,8 +628,8 @@ def _refine_selection(target: StoreTarget, classification: Classification,
 
     def probe(index: int) -> tuple[tuple[str, ...], int]:
         if index not in cache:
-            cutoff = eligible[index - 1].recency
-            ids = _exact_candidate_ids(target, cutoff, policy)
+            cutoff = math.nextafter(eligible[index - 1].recency, math.inf)
+            ids = _exact_candidate_ids(target, cutoff, min_age_cutoff, policy)
             if ids is None:
                 cache[index] = ((), -1)
             else:
@@ -625,7 +653,8 @@ def _refine_selection(target: StoreTarget, classification: Classification,
     ids, reclaim = probe(low)
     chosen = set(ids)
     victims = tuple(row for row in eligible if row.session_id in chosen)
-    return Selection(victims, required, reclaim, True, cutoff=eligible[low - 1].recency), (
+    return Selection(victims, required, reclaim, True,
+                     cutoff=math.nextafter(eligible[low - 1].recency, math.inf)), (
         f"exact engine set refined over {len(cache)} cutoffs")
 
 
@@ -637,6 +666,9 @@ def plan_store(target: StoreTarget, policy: SessionStorePolicy, *, now: float | 
     over pays for ``dbstat`` and the payload aggregate.
     """
     now = time.time() if now is None else now
+    if target.db_path.is_symlink():
+        return StorePlan(target, "refused_symlink",
+                         detail="store file is a symlink; refusing to open it")
     if not target.db_path.is_file():
         return StorePlan(target, "missing", detail="state.db not found")
     try:
@@ -651,8 +683,9 @@ def plan_store(target: StoreTarget, policy: SessionStorePolicy, *, now: float | 
         return StorePlan(target, "error", detail=f"{type(exc).__name__}: {exc}")
     over_by = max(0, sizes.effective_bytes - policy.max_store_bytes)
     factor = sizes.factor
-    cutoff = now - policy.min_age_days * 86400.0
-    classification = classify_sessions(rows, min_age_cutoff=cutoff, keep_sources=policy.keep_sources)
+    min_age_cutoff = now - policy.min_age_days * 86400.0
+    classification = classify_sessions(rows, min_age_cutoff=min_age_cutoff,
+                                       keep_sources=policy.keep_sources)
     if factor is None:
         return StorePlan(target, "no_factor", sizes=sizes, over_by=over_by,
                          classification=classification,
@@ -663,15 +696,18 @@ def plan_store(target: StoreTarget, policy: SessionStorePolicy, *, now: float | 
     if not selection.covered:
         return StorePlan(target, "insufficient_eligible", sizes=sizes, over_by=over_by,
                          classification=classification, selection=selection,
+                         min_age_cutoff=min_age_cutoff,
                          detail="ended >=min_age_days sessions cannot cover the overshoot; "
                                 "nothing deleted (fail-open)")
     refined, detail = _refine_selection(target, classification, sizes, required=required,
-                                        policy=policy)
+                                        min_age_cutoff=min_age_cutoff, policy=policy)
     if not refined.covered:
         return StorePlan(target, "insufficient_eligible", sizes=sizes, over_by=over_by,
-                         classification=classification, selection=refined, detail=detail)
+                         classification=classification, selection=refined,
+                         detail=detail, min_age_cutoff=min_age_cutoff)
     return StorePlan(target, "planned", sizes=sizes, over_by=over_by,
-                     classification=classification, selection=refined, detail=detail)
+                     classification=classification, selection=refined, detail=detail,
+                     min_age_cutoff=min_age_cutoff)
 
 
 # ---------------------------------------------------------------------------
@@ -795,6 +831,15 @@ class StoreReport:
     backup_gate: Mapping[str, Any] = field(default_factory=dict)
     candidates: tuple[Mapping[str, Any], ...] = ()
     detail: str = ""
+    #: Selected rows the delete verb refused (a live write guard or a retire
+    #: guard).  They stay in the manifest and in ``rows_selected`` and are
+    #: reported here so ``rows_selected == rows_deleted + rows_refused`` holds.
+    rows_refused: int = 0
+    refused_ids: tuple[str, ...] = ()
+    #: Rows the delete removed that the manifest did not list.  Must be empty:
+    #: a non-empty value means the plan and the delete predicates diverged.
+    unlisted_deleted_ids: tuple[str, ...] = ()
+    deleted_ids: tuple[str, ...] = ()
 
 
 def _candidate_rows(rows: Sequence[SessionRow]) -> tuple[dict[str, Any], ...]:
@@ -810,7 +855,10 @@ def _report_for_plan(plan: StorePlan, policy: SessionStorePolicy, *, dry_run: bo
                      size_after: int | None = None, effective_after: int | None = None,
                      reclaimed_measured: int = 0,
                      victims: Sequence[SessionRow] | None = None,
-                     detail: str = "", backup_gate: Mapping[str, Any] | None = None) -> StoreReport:
+                     detail: str = "", backup_gate: Mapping[str, Any] | None = None,
+                     refused_ids: Sequence[str] = (),
+                     unlisted_deleted_ids: Sequence[str] = (),
+                     deleted_ids: Sequence[str] = ()) -> StoreReport:
     sizes = plan.sizes
     classification = plan.classification
     selection = plan.selection
@@ -845,15 +893,26 @@ def _report_for_plan(plan: StorePlan, policy: SessionStorePolicy, *, dry_run: bo
         backup_gate=dict(backup_gate or {}),
         candidates=_candidate_rows(chosen),
         detail=detail or plan.detail,
+        rows_refused=len(refused_ids),
+        refused_ids=tuple(refused_ids),
+        unlisted_deleted_ids=tuple(unlisted_deleted_ids),
+        deleted_ids=tuple(deleted_ids),
     )
 
 
-def _exact_candidates(store: Any, cutoff: float, policy: SessionStorePolicy) -> tuple[Any, ...]:
+def _prune_criteria(cutoff: float, min_age_cutoff: float,
+                    policy: SessionStorePolicy) -> Any:
+    """The one criteria object both the exact-set probe and the delete use."""
     from persistence.housekeeping.maintenance import PruneCriteria
+    return PruneCriteria(last_active_before=cutoff, ended_before=min_age_cutoff,
+                         archived=False, exclude_sources=policy.keep_sources)
+
+
+def _exact_candidates(store: Any, cutoff: float, min_age_cutoff: float,
+                      policy: SessionStorePolicy) -> tuple[Any, ...]:
     return store.maintenance.list_prune_candidates(
         None,
-        criteria=PruneCriteria(last_active_before=cutoff, archived=False,
-                               exclude_sources=policy.keep_sources),
+        criteria=_prune_criteria(cutoff, min_age_cutoff, policy),
         whole_lineages=True,
     )
 
@@ -870,21 +929,27 @@ def apply_store_plan(plan: StorePlan, policy: SessionStorePolicy, *,
                                 status=plan.status if plan.status != "planned" else "no_victims")
     cutoff = plan.selection.cutoff
     if cutoff is None:
-        cutoff = plan.selection.victims[-1].recency
+        cutoff = math.nextafter(plan.selection.victims[-1].recency, math.inf)
+    min_age_cutoff = plan.min_age_cutoff
+    if min_age_cutoff is None:
+        reference = time.time() if now is None else now
+        min_age_cutoff = reference - policy.min_age_days * 86400.0
     try:
         from persistence_assembly import open_persistence, profile_scope
-        from persistence.housekeeping.maintenance import PruneCriteria
         from session_retention import after_sessions_removed
     except ImportError as exc:  # pragma: no cover - repository always ships these
         return _report_for_plan(plan, policy, dry_run=False, status="error",
                                 detail=f"persistence import failed: {exc}")
     try:
         with open_persistence(profile_scope(home=plan.target.home), eager=True) as store:
-            candidates = _exact_candidates(store, cutoff, policy)
+            # Both calls use ONE criteria object: the ended-age guard the
+            # classifier applied is now the engine's ``ended_before`` bound, so
+            # the set the manifest lists is the set the delete takes.
+            criteria = _prune_criteria(cutoff, min_age_cutoff, policy)
+            candidates = _exact_candidates(store, cutoff, min_age_cutoff, policy)
             outcome = store.maintenance.prune_sessions(
                 None,
-                criteria=PruneCriteria(last_active_before=cutoff, archived=False,
-                                       exclude_sources=policy.keep_sources),
+                criteria=criteria,
                 exclude_active_write_guards=True,
                 media_root=str(plan.target.home / "cache" / "documents" / "native-inputs"),
             )
@@ -895,12 +960,25 @@ def apply_store_plan(plan: StorePlan, policy: SessionStorePolicy, *,
             after_sessions_removed(store, plan.target.home, outcome.deleted_ids, reason="prune",
                                    sessions_dir=plan.target.home / "sessions")
         chosen = tuple(plan.classification.eligible) if plan.classification else ()
+        planned = [row for row in chosen if row.session_id in
+                   {victim.session_id for victim in plan.selection.victims}]
+        planned_ids = {row.session_id for row in planned}
+        refused = sorted(planned_ids - deleted)
+        unlisted = sorted(deleted - planned_ids)
+        detail = (f"{len(candidates)} exact candidates, {len(deleted)} deleted"
+                  f"{f', {len(refused)} refused by a write/retire guard' if refused else ''}"
+                  f"{f', {len(unlisted)} deleted but not in the manifest' if unlisted else ''}")
         return _report_for_plan(
-            plan, policy, dry_run=False, status="pruned", dry_deleted=outcome.count,
+            plan, policy, dry_run=False,
+            status="pruned" if not unlisted else "pruned_unlisted",
+            dry_deleted=outcome.count,
             size_after=after, effective_after=after_effective,
             reclaimed_measured=measured,
-            victims=[row for row in chosen if row.session_id in deleted],
-            detail=f"{len(candidates)} exact candidates, {outcome.count} deleted",
+            victims=planned,
+            refused_ids=refused,
+            unlisted_deleted_ids=unlisted,
+            deleted_ids=sorted(deleted),
+            detail=detail,
         )
     except (sqlite3.Error, OSError, ValueError, ImportError) as exc:
         return _report_for_plan(plan, policy, dry_run=False, status="error",
@@ -990,10 +1068,23 @@ def write_receipt(path: Path, receipt: Mapping[str, Any]) -> None:
     path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _over_ceiling(report: StoreReport) -> bool:
+    """Whether a store is over its ceiling, on the same measure as the decision.
+
+    The decision (``plan_store``) compares *live* bytes; a posted-prune store has
+    the same file size, so comparing ``size_before`` here reported
+    ``over_ceiling=1`` for a store the receipt itself called ``under_ceiling``.
+    ``effective_before`` is 0 only on the paths that skip measuring (kill switch,
+    missing store): there the file size is the only fact available.
+    """
+    measured = report.effective_before or report.size_before
+    return measured > report.ceiling
+
+
 def build_receipt(reports: Sequence[StoreReport], policy: SessionStorePolicy, *,
                   now: float, started: float, dry_run: bool,
                   kill_switch: bool) -> dict[str, Any]:
-    over = [report for report in reports if report.size_before > report.ceiling]
+    over = [report for report in reports if _over_ceiling(report)]
     return {
         "tool": _TOOL_NAME,
         "version": _RECEIPT_VERSION,
@@ -1018,6 +1109,8 @@ def build_receipt(reports: Sequence[StoreReport], policy: SessionStorePolicy, *,
                                 else report.size_before) for report in reports),
             "ceiling_bytes": policy.max_store_bytes * len(reports),
             "reclaimed_bytes": sum(report.reclaimed_bytes_estimate for report in reports),
+            "rows_selected": sum(report.rows_selected for report in reports),
+            "rows_refused": sum(report.rows_refused for report in reports),
             "rows_deleted": sum(report.rows_deleted for report in reports),
         },
         "stores": [asdict(report) for report in reports],
@@ -1050,7 +1143,8 @@ def format_receipt(receipt: Mapping[str, Any]) -> str:
             f"(live {_mb(store.get('effective_before', 0))} MB, ceiling "
             f"{_mb(store.get('ceiling', 0))} MB, over {_mb(store.get('over_by', 0))} MB): "
             f"considered={store.get('rows_considered', 0)} eligible={store.get('rows_eligible', 0)} "
-            f"selected={store.get('rows_selected', 0)} deleted={store.get('rows_deleted', 0)} "
+            f"selected={store.get('rows_selected', 0)} refused={store.get('rows_refused', 0)} "
+            f"deleted={store.get('rows_deleted', 0)} "
             f"skipped={skipped} reclaimed≈{_mb(store.get('reclaimed_bytes_estimate', 0))} MB"
             f"{gate_text}"
         )
@@ -1086,6 +1180,7 @@ def receipt_summary_line(receipt: Mapping[str, Any]) -> str:
         f"session-retention mode={mode} stores={fleet.get('stores', 0)} "
         f"over_ceiling={fleet.get('over_ceiling', 0)} "
         f"selected={sum(int(store.get('rows_selected', 0) or 0) for store in stores)} "
+        f"refused={fleet.get('rows_refused', 0)} "
         f"deleted={fleet.get('rows_deleted', 0)} "
         f"reclaimed_mb={_mb(fleet.get('reclaimed_bytes', 0))} "
         f"kill_switch={str(bool(receipt.get('kill_switch'))).lower()} "
@@ -1206,8 +1301,14 @@ def run_session_store_retention(
         append_manifest(manifest_path, [
             f"# executed: {report.store} status={report.status} "
             f"selected={report.rows_selected} deleted={report.rows_deleted} "
+            f"refused={report.rows_refused} "
             f"estimate_bytes={report.reclaimed_bytes_estimate}" for report in reports
             if report.store in applied
+        ])
+        append_manifest(manifest_path, [
+            f"# unlisted deletion: {report.store} {session_id}"
+            for report in reports if report.store in applied
+            for session_id in report.unlisted_deleted_ids
         ])
 
     receipt = build_receipt(reports, policy, now=time.time(), started=started,

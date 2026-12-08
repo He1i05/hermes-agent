@@ -88,7 +88,12 @@ def _refuse_live_store_path(db_path: Path) -> None:
 
 @dataclass(frozen=True)
 class Seed:
-    """One session to land; ``payload`` bytes ride in a tool-result message."""
+    """One session to land; ``payload`` bytes ride in a tool-result message.
+
+    ``ended_age_days`` defaults to ``age_days`` (ended == last activity, the
+    common case).  Set it apart to model a session whose ``ended_at`` diverged
+    from its activity — e.g. a reaper closing an idle old session today.
+    """
 
     id: str
     age_days: float
@@ -99,10 +104,12 @@ class Seed:
     open: bool = False
     role: str = "tool"
     end_reason: str = "done"
+    ended_age_days: float | None = None
 
 
 def _insert_session(conn: sqlite3.Connection, seed: Seed, *, now: float) -> None:
     ts = now - seed.age_days * DAY
+    ended_ts = ts if seed.ended_age_days is None else now - seed.ended_age_days * DAY
     conn.execute(
         "INSERT INTO sessions (id, source, started_at, ended_at, end_reason,"
         " last_activity_at, pinned, archived, message_count)"
@@ -111,7 +118,7 @@ def _insert_session(conn: sqlite3.Connection, seed: Seed, *, now: float) -> None
             seed.id,
             seed.source,
             ts - 600.0,
-            None if seed.open else ts,
+            None if seed.open else ended_ts,
             None if seed.open else seed.end_reason,
             ts,
             int(seed.pinned),
@@ -406,6 +413,83 @@ def test_overshoot_covered_only_by_young_sessions_fails_open(build_store, tmp_pa
     assert _sha256(home / "state.db") == before
 
 
+def test_ended_at_diverging_from_recency_cannot_smuggle_a_young_session_out(
+    build_store, tmp_path
+):
+    """The 14-day floor is enforced by the delete, not only by the classifier.
+
+    ``s-ended-yesterday`` is the most idle session (60 d) but it ended 1 day
+    ago, so the classifier protects it.  A recency-only delete still takes it
+    (the plan cutoff sits past its recency), which both deleted a protected
+    session and produced ``selected=1 deleted=2`` with the victim missing from
+    the manifest.
+    """
+    home = build_store([
+        Seed("s-ended-yesterday", 60, ended_age_days=1),
+        Seed("s-middle", 45),
+        Seed("s-newest", 40),
+    ])
+    policy = _policy_over(home, over_by=MIB // 2)
+
+    dry = _run(home, policy, dry_run=True, out=tmp_path / "out", tag="divergence-dry")
+    row = _store_row(dry)
+    assert row["status"] == "dry_run"
+    manifest_ids = [c["session_id"] for c in row["candidates"]]
+    assert "s-ended-yesterday" not in manifest_ids
+    assert row["skipped"]["too_young"] == 1
+    before = _session_ids(home / "state.db")
+    assert _sha256(home / "state.db")  # the dry run wrote no rows
+
+    applied = _run(home, policy, dry_run=False, out=tmp_path / "out", tag="divergence")
+    row = _store_row(applied)
+
+    after = _session_ids(home / "state.db")
+    assert "s-ended-yesterday" in after, "a session ended 1 day ago was deleted"
+    deleted = sorted(before - after)
+    # The manifest is the deleted set: no row vanished that it did not name.
+    assert [c["session_id"] for c in row["candidates"]] == manifest_ids
+    assert deleted == sorted(manifest_ids)
+    assert row["status"] == "pruned"
+    assert row["rows_selected"] == row["rows_deleted"] == len(manifest_ids)
+    assert row["rows_refused"] == 0
+    assert list(row["refused_ids"]) == []
+    assert list(row["unlisted_deleted_ids"]) == []
+    assert sorted(row["deleted_ids"]) == deleted
+    assert applied["fleet"]["rows_selected"] == applied["fleet"]["rows_deleted"]
+
+    manifest = (tmp_path / "out" / "divergence.manifest.txt").read_text(encoding="utf-8")
+    victim_lines = [line for line in manifest.splitlines()
+                    if line and not line.startswith("#")]
+    assert sorted(line.split("\t")[3] for line in victim_lines) == sorted(manifest_ids)
+    assert "s-ended-yesterday" not in manifest
+    assert "# executed:" in manifest
+
+
+def test_a_single_eligible_session_still_covers_the_overshoot(build_store, tmp_path):
+    """probe(k) covers the first k rows: the old strict-< cutoff covered k-1.
+
+    A store whose only eligible row is exactly what the overshoot needs used to
+    fail open to ``insufficient_eligible`` and delete nothing.
+    """
+    home = build_store([
+        Seed("s-only-eligible", 60, payload_bytes=2 * MIB),
+        Seed("s-young-a", 10),
+        Seed("s-young-b", 1),
+    ])
+    policy = _policy_over(home, over_by=MIB // 2)
+
+    dry = _run(home, policy, dry_run=True, out=tmp_path / "out", tag="single-dry")
+    row = _store_row(dry)
+    assert row["status"] == "dry_run"
+    assert [c["session_id"] for c in row["candidates"]] == ["s-only-eligible"]
+
+    applied = _run(home, policy, dry_run=False, out=tmp_path / "out", tag="single")
+    row = _store_row(applied)
+    assert row["status"] == "pruned"
+    assert row["rows_selected"] == row["rows_deleted"] == 1
+    assert _session_ids(home / "state.db") == {"s-young-a", "s-young-b"}
+
+
 # ---------------------------------------------------------------------------
 # pinned / open / archived / messaging: never deleted, however old
 # ---------------------------------------------------------------------------
@@ -485,6 +569,28 @@ def test_kanban_db_is_never_opened_or_touched(build_store, tmp_path):
     assert [Path(entry["path"]).name for entry in receipt["stores"]] == ["state.db"]
 
 
+@pytest.mark.platforms("posix")
+def test_a_symlinked_store_file_is_refused(build_store, tmp_path):
+    """"kanban.db is never opened" is structural: a symlink is not a store."""
+    home = build_store([Seed(f"s-{index}", 60 - index) for index in range(4)])
+    kanban = home / "kanban.db"
+    _write_kanban(kanban)
+    ghost = home / "profiles" / "ghost"
+    ghost.mkdir(parents=True)
+    (ghost / "state.db").symlink_to(kanban)
+    before = (_sha256(kanban), _sidecars(kanban))
+
+    assert [target.name for target in discover_stores(home)] == ["default"]
+
+    # A caller that builds the target by hand is refused too, whatever the name.
+    from hermes_cli.session_store_retention import StoreTarget
+
+    plan = plan_store(StoreTarget(name="ghost", home=ghost, db_path=ghost / "state.db"),
+                      _policy_over(home, over_by=MIB), now=NOW)
+    assert plan.status == "refused_symlink"
+    assert (_sha256(kanban), _sidecars(kanban)) == before
+
+
 # ---------------------------------------------------------------------------
 # dry-run: no rows changed, candidates and reclaimed bytes still reported
 # ---------------------------------------------------------------------------
@@ -547,6 +653,11 @@ def test_second_run_on_the_pruned_store_is_a_no_op(build_store, tmp_path):
     assert row["status"] == "under_ceiling"
     assert row["rows_selected"] == 0 and row["rows_deleted"] == 0
     assert second["fleet"]["rows_deleted"] == 0
+    # The receipt's "over ceiling" count must use the same live-byte measure as
+    # the decision: the file is still larger than the ceiling after the prune.
+    assert row["size_before"] > row["ceiling"]
+    assert row["effective_before"] <= row["ceiling"]
+    assert second["fleet"]["over_ceiling"] == 0
     assert _session_ids(home / "state.db") == surviving
 
 
