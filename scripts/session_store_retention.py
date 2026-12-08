@@ -33,6 +33,16 @@ Usage (from the repo root, or via the deployed checkout):
     python3 scripts/session_store_retention.py --apply         # live, needs enabled: true
     python3 scripts/session_store_retention.py --store builder --max-store-mb 200 --apply --force
     python3 scripts/session_store_retention.py --json           # machine-readable receipt on stdout
+
+Scheduled entry (the daily ``hermes-disk-reaper`` maintenance job) runs::
+
+    python3 scripts/session_store_retention.py --apply --if-enabled --summary
+
+``--if-enabled`` makes ``retention.sessions.enabled`` the single live switch:
+while it is false the scheduled run is a dry run and exits 0, so activating the
+pruner is a config change, not a code change.  ``--summary`` prints one
+greppable ``session-retention ...`` line (the structured logger gets the same
+line) and the JSON receipt stays on disk.
 """
 
 from __future__ import annotations
@@ -53,8 +63,24 @@ from hermes_cli.session_store_retention import (  # sys.path bootstrap above
     format_receipt,
     kill_switch_active,
     policy_from_config,
+    receipt_summary_line,
     run_session_store_retention,
 )
+
+
+def _setup_logging(home: Path) -> None:
+    """Best-effort structured logging so the receipt line lands in ``<home>/logs``.
+
+    The module logs one greppable ``session-retention ...`` record per run; a
+    cron ``no_agent`` script has no logging configured otherwise.  A logging
+    failure must never abort a retention run.
+    """
+    try:
+        from hermes_logging import setup_logging
+
+        setup_logging(hermes_home=home)
+    except Exception:  # health: allow BLE001 -- logging setup is never fatal to a retention run
+        pass
 
 
 def _config_section() -> dict:
@@ -89,6 +115,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                       help="explicit form of the default: report only, delete nothing")
     parser.add_argument("--force", action="store_true",
                         help="with --apply: run even when retention.sessions.enabled is false")
+    parser.add_argument("--if-enabled", dest="if_enabled", action="store_true",
+                        help="with --apply: downgrade to a dry run (exit 0) when "
+                             "retention.sessions.enabled is false instead of refusing; "
+                             "the scheduled maintenance step uses this so the config "
+                             "flag is the single live switch")
     parser.add_argument("--hermes-home", type=Path, default=None,
                         help="Hermes home to scan (default: <real home>/.hermes)")
     parser.add_argument("--store", action="append", default=None, metavar="NAME",
@@ -107,6 +138,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--receipt", type=Path, default=None, help="receipt JSON path")
     parser.add_argument("--manifest", type=Path, default=None, help="victim manifest path")
     parser.add_argument("--json", action="store_true", help="print the receipt JSON on stdout")
+    parser.add_argument("--summary", action="store_true",
+                        help="print one greppable key=value line (cron/log use)")
     parser.add_argument("--quiet", action="store_true", help="only print when something happened")
     return parser.parse_args(argv)
 
@@ -152,14 +185,22 @@ def main(argv: list[str] | None = None) -> int:
     if not discover_stores(home):
         print(f"no state.db stores under {home}", file=sys.stderr)
         return 2
+    _setup_logging(home)
     dry_run = not args.apply
     enabled = str(_sessions_section().get("enabled", False)).strip().lower() in {
         "1", "true", "yes", "on"}
     if not dry_run and not args.force and not enabled:
-        print("refusing --apply: retention.sessions.enabled is false "
-              "(set it in config.yaml, or pass --force for a deliberate manual run)",
-              file=sys.stderr)
-        return 3
+        if args.if_enabled:
+            # The scheduled entry requests apply and lets the durable config
+            # flag decide: a disabled policy means dry-run, not a failure.
+            dry_run = True
+            print("retention.sessions.enabled is false: scheduled run downgraded to a dry run",
+                  file=sys.stderr)
+        else:
+            print("refusing --apply: retention.sessions.enabled is false "
+                  "(set it in config.yaml, or pass --force for a deliberate manual run)",
+                  file=sys.stderr)
+            return 3
     if kill_switch_active():
         print(f"{KILL_SWITCH_ENV} is set: every store will be skipped", file=sys.stderr)
     receipt = run_session_store_retention(
@@ -172,6 +213,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.json:
         print(json.dumps(receipt, indent=2, sort_keys=True))
+    elif args.summary:
+        print(receipt_summary_line(receipt))
     elif not args.quiet or receipt.get("fleet", {}).get("rows_deleted") or receipt.get("dry_run"):
         print(format_receipt(receipt))
     if not args.json:
