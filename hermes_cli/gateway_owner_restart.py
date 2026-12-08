@@ -17,11 +17,13 @@ from hermes_cli.gateway_connection import hold_wait, release_wait
 OWNER_RESTART_REASONS = frozenset({'runtime_draining', 'runtime_retired'})
 _TRANSIENT_OWNER_STATES = frozenset({'draining', 'starting'})
 # Control-socket answers a restarting owner gives (an ``inaccessible`` owner's reason, from
-# discovery or the ticket fetch): a reset or half-written answer, or a replaced owner refusing a
-# stale instance. Unsafe nodes or peers, a refused authorization, a bad pointer or a failed start
-# stay final.
+# discovery or the ticket fetch): a reset or half-written answer, a replaced owner refusing a
+# stale instance, or the user service manager momentarily unavailable while the owner unit
+# restarts (``ensure_gateway_runtime`` could not reach systemd/launchd). Unsafe nodes or peers,
+# a refused authorization, a bad pointer or a failed start stay final.
 _RESTART_CONTROL_REASONS = frozenset({'invalid_control_peer', 'incomplete_control_response',
-                                      'invalid_control_response'})
+                                      'invalid_control_response',
+                                      'service_manager_unavailable'})
 
 
 def owner_restarting(exc) -> bool:

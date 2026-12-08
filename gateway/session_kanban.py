@@ -7,8 +7,32 @@ import threading
 import json
 from pathlib import Path
 import sqlite3
+import time
 
 from persistence.core.errors import AuthorityRefusal
+
+
+def _refresh_claim_lease(conn, task_id, claim_lock):
+    """Re-stamp a still-held claim's lease from now, inside the CALLER's write transaction.
+
+    The claim can already be at (or past) its TTL when it reaches the owner's admission, and a
+    lease that lapses before the interpreter binds lets ``release_stale_claims`` reclaim an
+    attempt the owner is already executing (the ``stale_kanban_claim`` raised at bind).
+    ``heartbeat_claim`` cannot be used here: it opens its own ``write_txn`` (which would nest) and
+    CASes on the caller's id, not the task's ``claim_lock``. Returns the new expiry, or ``None``
+    when the claim is no longer this lock's (nothing written).
+    """
+    from hermes_cli import kanban_db as kb
+    expires = int(time.time()) + kb._resolve_claim_ttl_seconds()
+    cur = conn.execute(
+        "UPDATE tasks SET claim_expires = ? "
+        "WHERE id = ? AND status = 'running' AND claim_lock = ?",
+        (expires, task_id, claim_lock),
+    )
+    if cur.rowcount != 1:
+        return None
+    kb._extend_run_claim(conn, task_id, expires)
+    return expires
 
 
 def build_kanban_policy(connection, params, config):
@@ -30,21 +54,41 @@ def build_kanban_policy(connection, params, config):
             conn.row_factory = sqlite3.Row
             task = kb.get_task(conn, params['task_id'])
             run = conn.execute('SELECT * FROM task_runs WHERE id=?', (params['run_id'],)).fetchone()
-            if (task is None or run is None or task.status != 'running' or run['status'] != 'running'
-                    or task.current_run_id != params['run_id'] or run['task_id'] != task.id
-                    or task.claim_lock != params['claim_lock'] or run['claim_lock'] != task.claim_lock):
-                raise AuthorityRefusal('stale_kanban_claim')
+            # Each predicate names itself: a bare ``stale_kanban_claim`` made every occurrence in
+            # the field impossible to attribute to the check that fired.
+            if task is None:
+                raise AuthorityRefusal('stale_kanban_claim', field='task', detail='no such task')
+            if run is None:
+                raise AuthorityRefusal('stale_kanban_claim', field='run', detail=f"no run {params['run_id']}")
+            if task.status != 'running':
+                raise AuthorityRefusal('stale_kanban_claim', field='status', detail=task.status)
+            if run['status'] != 'running':
+                raise AuthorityRefusal('stale_kanban_claim', field='run.status', detail=run['status'])
+            if task.current_run_id != params['run_id']:
+                raise AuthorityRefusal('stale_kanban_claim', field='current_run_id',
+                                       detail=f"{task.current_run_id} != {params['run_id']}")
+            if run['task_id'] != task.id:
+                raise AuthorityRefusal('stale_kanban_claim', field='run.task_id', detail=run['task_id'])
+            if task.claim_lock != params['claim_lock'] or run['claim_lock'] != task.claim_lock:
+                raise AuthorityRefusal('stale_kanban_claim', field='claim_lock',
+                                       detail=f"task={task.claim_lock!r} run={run['claim_lock']!r}")
             if Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
                 raise AuthorityRefusal('profile_mismatch')
             bound = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
                                  (task.id, task.current_run_id)).fetchone()
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
-                raise AuthorityRefusal('stale_kanban_claim')
+                raise AuthorityRefusal('stale_kanban_claim', field='owner_admitted',
+                                       detail='marker names another request')
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
+    except AuthorityRefusal:
+        # Deliberate refusals keep their code (``AuthorityRefusal`` subclasses ``ValueError``, which
+        # the clause below converts: without this the claim/profile predicates degrade to
+        # ``invalid_kanban_claim`` and their ``field``/``detail`` never reach the client).
+        raise
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
@@ -133,15 +177,29 @@ async def run_task(connection, params):
                                   (params['task_id'], params['run_id'])).fetchone()
             if marker:
                 if json.loads(marker[0])['session_id'] != ref.session_id:
-                    raise AuthorityRefusal('stale_kanban_claim')
+                    raise AuthorityRefusal('stale_kanban_claim', field='owner_admitted',
+                                           detail='marker names another session')
             else:
                 task = kb.get_task(conn, params['task_id'])
-                if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
-                    raise AuthorityRefusal('stale_kanban_claim')
+                if task is None:
+                    raise AuthorityRefusal('stale_kanban_claim', field='task', detail='no such task')
+                if task.status != 'running':
+                    raise AuthorityRefusal('stale_kanban_claim', field='status', detail=task.status)
+                if task.current_run_id != params['run_id']:
+                    raise AuthorityRefusal('stale_kanban_claim', field='current_run_id',
+                                           detail=f"{task.current_run_id} != {params['run_id']}")
+                if task.claim_lock != params['claim_lock']:
+                    raise AuthorityRefusal('stale_kanban_claim', field='claim_lock',
+                                           detail=f"{task.claim_lock!r} != {params['claim_lock']!r}")
                 kb._append_event(conn, task.id, 'owner_admitted',
                     {'db': owner_db, 'session_id': ref.session_id,
                      'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},
                     run_id=task.current_run_id)
+            # Re-stamp the lease in this same write transaction: the claim can already be at (or
+            # past) its TTL when it reaches admission, and a lease that lapses before the
+            # interpreter binds lets ``release_stale_claims`` reclaim an attempt the owner is
+            # already executing (the ``stale_kanban_claim`` at bind_worker_context).
+            _refresh_claim_lease(conn, params['task_id'], params['claim_lock'])
     from gateway.session_runtime_workers import tracked_write
     await tracked_write(authority, admit_claim)
     await connection.resume(ref, {})
@@ -193,9 +251,22 @@ def bind_worker_context(frame):
     with connect_closing(Path(context['db'])) as conn:
         with kb.write_txn(conn):
             task = kb.get_task(conn, context['task_id'])
-            if (task is None or task.status != 'running' or task.current_run_id != context['run_id']
-                    or task.claim_lock != context['claim_lock']):
-                raise AuthorityRefusal('stale_kanban_claim')
+            # A claim a successor took refuses; one that still carries this run's
+            # ``current_run_id`` and ``claim_lock`` is ours and is re-asserted below.
+            if task is None:
+                raise AuthorityRefusal('stale_kanban_claim', field='task', detail='no such task')
+            if task.status != 'running':
+                raise AuthorityRefusal('stale_kanban_claim', field='status', detail=task.status)
+            if task.current_run_id != context['run_id']:
+                raise AuthorityRefusal('stale_kanban_claim', field='current_run_id',
+                                       detail=f"{task.current_run_id} != {context['run_id']}")
+            if task.claim_lock != context['claim_lock']:
+                raise AuthorityRefusal('stale_kanban_claim', field='claim_lock',
+                                       detail=f"{task.claim_lock!r} != {context['claim_lock']!r}")
+            # The claim is still ours: re-stamp its lease in this same transaction, so a claim
+            # that expired between admission and this bind cannot be reclaimed underneath a
+            # running interpreter.
+            _refresh_claim_lease(conn, task.id, context['claim_lock'])
             # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
             # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound
             # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
