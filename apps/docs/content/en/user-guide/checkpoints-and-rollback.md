@@ -362,7 +362,20 @@ retention:
     throwaway_min_age_hours: 6
     sweep_installs: true      # false = leave installs/ entirely alone
     sweep_throwaways: true    # false = leave the throwaway trees alone
+  sessions:                   # bounded state.db session ceiling (Option C)
+    enabled: false            # live pruning needs this AND an explicit --apply (or --force)
+    max_store_mb: 1000        # per-store ceiling; 4 stores x 1000 MB = the 4.0 GB fleet cap
+    min_age_days: 14          # never delete a session that ended more recently than this
+    headroom_mb: 8            # reclaim a little past the overshoot so the next run is quiet
+    keep_sources: [discord, telegram, slack, whatsapp, signal]  # never pruned
+    root_backup_require: true             # a live prune of the root store needs a proven backup
+    root_backup_max_age_hours: 36         # how fresh that backup must be
+    root_backup_paths:                    # where the gate looks for a root state.db backup
+      - /mnt/mainpc/hermes-backup
+      - ~/.hermes/backups
+    root_backup_verify_integrity: true    # PRAGMA quick_check = ok on the backup
 ```
+
 
 The pass only scans `profiles/<name>/cache/` and `profiles/<name>/checkpoints/`,
 plus the home-level `gc` roots. It never follows a symlink out of a profile.
@@ -403,6 +416,62 @@ owns those (`archived` immediately, `done` N days after completion, never
 When the newest checkpoint projects alone exceed `max_profile_mb`, the store
 stays above the cap and that is reported: one rollback snapshot per live project
 is never sacrificed just to reach the number.
+
+### Bounded session-store ceiling (`state.db`)
+
+The `retention.sessions` policy caps every Hermes session store — the root
+`~/.hermes/state.db` and each `~/.hermes/profiles/<name>/state.db` — at
+`max_store_mb` (1,000 MB; four stores = a 4.0 GB fleet ceiling). It is
+**reactive**: a store under its ceiling loses nothing. Only when a store exceeds
+the ceiling does it evict the oldest **ended** sessions until the estimated
+reclaim covers the overshoot plus `headroom_mb`. The ceiling is measured on
+**live bytes** — the file minus pages already on SQLite's freelist — because a
+prune only frees pages and does not shrink the file; measuring the live bytes is
+what makes a second run a no-op until real growth refills that space.
+
+Never deleted, by construction: pinned sessions (and the continuations a pin
+covers), open/active sessions, archived sessions, and messaging sessions
+(`keep_sources`). `kanban.db` and every other database are never opened. The
+run fails open: if the ended, `min_age_days`-old sessions cannot cover the
+overshoot, nothing is deleted and the store is reported as still over ceiling.
+
+```bash
+python3 scripts/session_store_retention.py                    # dry run (default)
+python3 scripts/session_store_retention.py --apply            # live, needs enabled: true
+python3 scripts/session_store_retention.py --apply --force    # deliberate manual live run
+python3 scripts/session_store_retention.py --json             # machine-readable receipt
+```
+
+Every run writes a victim manifest **before** the first mutation
+(`<home>/state/retention/session-retention-<stamp>.manifest.txt`) and a JSON
+receipt (`...json`) carrying per store: path, size before/after, ceiling,
+overshoot, rows considered/eligible/selected/deleted, skipped counts by reason
+(`active`, `no_activity`, `too_young`, `pinned`, `archived`, `messaging`), estimated and
+measured reclaimed bytes, backup-gate status, the candidate list, and the
+`dry_run` flag. `--dry-run` performs no database write at all.
+
+**Kill switch:** `HERMES_RETENTION_SESSIONS_DISABLED=1` in the environment skips
+every store before any database is opened. `retention.sessions.enabled: false`
+(the default) additionally refuses `--apply`; the scheduled entry is expected to
+run dry until the first activation cycle is reviewed.
+
+**Backup gate and rollback.** A live run against the root store first requires a
+fresh backup from `root_backup_paths` (younger than `root_backup_max_age_hours`,
+`PRAGMA quick_check` = `ok` when `root_backup_verify_integrity` is set). No such
+backup means the root store is skipped with a recorded reason and the profile
+stores still run. To roll back, restore that gated `state.db` with the restore
+runbook (`attachments/t_63c50d14/restore-runbook-2026-12-06-snapshot.md`, steps
+0–8): stop `hermes-gateway` and `hermes-dashboard`, move `state.db`/`-wal`/`-shm`
+aside (never delete), copy the backup into place, `chown`/`chmod 600`,
+`PRAGMA integrity_check` = `ok`, restart.
+
+A prune only moves pages to the freelist — the file does **not** shrink. Disk is
+returned by the sanctioned offline pre-start VACUUM
+(`touch ~/.hermes/state/vacuum-on-next-boot`, run by
+`hermes-state-vacuum-pre.service`), never by this tool. The reclaim figure is an
+estimate from the store's dbstat ratio; a run can end marginally above the
+ceiling and the next run takes the remainder, never more than one session
+beyond the target.
 
 ## Best Practices
 

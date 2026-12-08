@@ -282,6 +282,7 @@ class InMemoryMaintenance:
             last_active = self._recency(row)
             if (
                 (c.lineage_tips_only and (record.end_reason == END_REASON_COMPRESSION or record.title == CANONICAL_BOT_CHAT_TITLE))
+                or (c.exclude_sources and record.source in c.exclude_sources)
                 or (isinstance(c.archived, bool) and record.archived != c.archived)
                 or (not c.include_pinned and (record.pinned or record.session_id in tail))
                 or not self._times_match(record, last_active, c)
