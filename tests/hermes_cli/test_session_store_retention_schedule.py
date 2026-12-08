@@ -33,6 +33,7 @@ import pytest
 from hermes_cli.session_store_retention import (
     SessionStorePolicy,
     receipt_summary_line,
+    root_backup_gate,
     run_session_store_retention,
 )
 
@@ -232,3 +233,28 @@ def test_summary_line_names_the_receipt_and_skip_reason(home: Path, tmp_path: Pa
     assert f"receipt={receipt['receipt_path']}" in line
     assert Path(receipt["receipt_path"]).is_file()
     assert Path(receipt["manifest_path"]).is_file()
+
+
+def test_root_backup_gate_accepts_fresh_integrity_ok_backup(tmp_path: Path) -> None:
+    """A fresh backup that passes PRAGMA integrity_check satisfies the gate."""
+    backup_dir = tmp_path / "backups"
+    backup = backup_dir / "state.db"
+    _make_store(backup, [])
+    gate = root_backup_gate(_policy(backup_dir))
+    assert gate.checked is True
+    assert gate.ok is True
+    assert gate.integrity == "ok"
+    assert gate.path == str(backup)
+
+
+def test_root_backup_gate_rejects_a_backup_that_fails_integrity_check(tmp_path: Path) -> None:
+    """A corrupt backup never satisfies the gate, and the reason names the pragma."""
+    backup_dir = tmp_path / "backups"
+    backup = backup_dir / "state.db"
+    backup_dir.mkdir(parents=True)
+    backup.write_bytes(b"not a sqlite database\n" * 500)
+    gate = root_backup_gate(_policy(backup_dir))
+    assert gate.checked is True
+    assert gate.ok is False
+    assert gate.integrity != "ok"
+    assert "integrity_check" in gate.reason
