@@ -181,8 +181,9 @@ def test_spawn_resolves_claimed_task_policy(
         # A worker cannot replace trusted settings or reuse another claim.
         with pytest.raises(AuthorityRefusal, match="invalid_params"):
             build_kanban_policy(connection, params | {"model": "forged"}, config)
-        with pytest.raises(AuthorityRefusal, match="invalid_kanban_claim"):
+        with pytest.raises(AuthorityRefusal, match="stale_kanban_claim") as refused:
             build_kanban_policy(connection, params | {"claim_lock": "forged"}, config)
+        assert refused.value.field == "claim_lock"
         assert json.dumps(config, sort_keys=True) == original_config
         captured["resolved"] = True
         return 0
