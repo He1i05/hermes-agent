@@ -117,7 +117,7 @@ def normalize_phase(value: Any) -> Optional[str]:
         canonical = _norm(value)
         if canonical:
             return canonical
-    except Exception:
+    except ImportError:  # T1's kanban_phases module is not in this tree
         pass
     token = re.sub(r"[\s_]+", "-", value.strip().lower()).strip("-")
     return _LOCAL_PHASE_ALIASES.get(token)

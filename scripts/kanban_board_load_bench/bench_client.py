@@ -56,7 +56,7 @@ def main() -> int:
                 "cache": resp.getheader("X-Board-Cache"),
                 "etag": resp.getheader("ETag"),
             })
-        except Exception as exc:
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             results.append({"round": i, "status": None, "error": f"{type(exc).__name__}: {exc}"})
             break
         if args.interval:

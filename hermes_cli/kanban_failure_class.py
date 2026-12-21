@@ -179,7 +179,7 @@ def _landed_host_loss_class():
     """
     try:
         from hermes_cli import kanban_db_dispatch as kdd
-    except Exception:  # pragma: no cover - import-order only
+    except ImportError:  # pragma: no cover - import-order only
         return None
     fn = getattr(kdd, "_host_loss_class", None)
     return fn if callable(fn) else None
@@ -202,7 +202,7 @@ def host_loss_variant(text: Any) -> Optional[str]:
         return None
     try:
         return fn(_text(text))
-    except Exception:  # pragma: no cover - a predicate bug must not 500 the board
+    except Exception:  # health: allow BLE001 -- a predicate bug must not 500 the board
         return None
 
 
@@ -238,7 +238,7 @@ def _row_get(row: Any, col: str, default: Any = None) -> Any:
     try:
         if hasattr(row, "keys") and col in row.keys():
             return row[col]
-    except Exception:
+    except (AttributeError, IndexError, KeyError, TypeError):
         pass
     if isinstance(row, dict):
         return row.get(col, default)
@@ -252,7 +252,7 @@ def _meta(row: Any) -> dict:
     if isinstance(raw, str) and raw:
         try:
             parsed = json.loads(raw)
-        except Exception:
+        except (TypeError, ValueError):
             return {}
         return parsed if isinstance(parsed, dict) else {}
     return {}

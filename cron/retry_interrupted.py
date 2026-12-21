@@ -109,7 +109,7 @@ def retry_enabled(cfg: Optional[dict] = None) -> bool:
             from hermes_cli.config import load_config
 
             cfg = load_config() or {}
-        except Exception:  # config unreadable — keep the reliability default
+        except Exception:  # health: allow BLE001 -- an unreadable config must keep the reliability default (retry on)
             return True
     cron_cfg = (cfg or {}).get("cron")
     if not isinstance(cron_cfg, dict):

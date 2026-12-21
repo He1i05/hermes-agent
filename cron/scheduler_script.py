@@ -456,7 +456,7 @@ def _progress_stamp_interval() -> float:
     late-bound from ``cron.scheduler`` to avoid an import cycle."""
     try:
         every = float(_sched._RUN_CLAIM_HEARTBEAT_SECONDS)
-    except Exception:
+    except (AttributeError, TypeError, ValueError):
         return 60.0
     return every if every > 0 else 60.0
 

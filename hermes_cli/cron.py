@@ -3,6 +3,7 @@
 import contextlib
 import json
 import re
+import sqlite3
 import sys
 from datetime import timezone, UTC
 from pathlib import Path
@@ -557,7 +558,7 @@ def _cron_incident_doctor_issues() -> list[str]:
         if _ledger_missing():
             return []  # a profile that never ran cron has no ledger; doctor must not mint one
         rows = pending_unannounced(SWEEP_MIN_AGE_MINUTES)
-    except Exception:
+    except (ImportError, OSError, sqlite3.Error):
         return []  # a store that cannot be read is `hermes cron incidents`' problem, not doctor's
     issues = []
     for row in rows:

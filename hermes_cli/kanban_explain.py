@@ -23,6 +23,7 @@ Read-only: nothing here writes to the board.
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -45,7 +46,7 @@ def _kanban_cfg(explicit: Optional[dict] = None) -> dict:
         cfg = load_config() or {}
         section = cfg.get("kanban") if isinstance(cfg, dict) else None
         return section if isinstance(section, dict) else {}
-    except Exception:
+    except Exception:  # health: allow BLE001 -- a broken config must never 500 a board read
         return {}
 
 
@@ -360,7 +361,7 @@ def _graph_event_id(conn) -> Optional[int]:
             f"WHERE kind NOT IN ({_INERT_KIND_PLACEHOLDERS})",
             _PAYLOAD_INERT_EVENT_KINDS,
         ).fetchone()
-    except Exception:
+    except sqlite3.Error:
         return None
     if row is None:
         return None
@@ -451,7 +452,7 @@ def _memo_key(conn, ids: list[str], cfg: dict, rl_cooldown: int) -> Optional[tup
         return None
     try:
         cfg_digest = repr(sorted((cfg or {}).items()))
-    except Exception:
+    except (AttributeError, TypeError, ValueError):
         return None
     return (event_id, len(ids), hash(tuple(ids)), cfg_digest, int(rl_cooldown))
 

@@ -463,7 +463,7 @@ def worktree_preserve_reason(path: str) -> Optional[str]:
             _worktree_is_dirty,
             removal_blocked,
         )
-    except Exception:
+    except ImportError:
         return "CLI safety predicates unavailable"
     try:
         wp = Path(path).expanduser()
@@ -484,7 +484,7 @@ def worktree_preserve_reason(path: str) -> Optional[str]:
         blocked = removal_blocked(str(wp))
         if blocked:
             return blocked[1]
-    except Exception:
+    except Exception:  # health: allow BLE001 -- every doubt fails safe toward preserving the worktree
         return "safety predicates failed"
     return None
 
