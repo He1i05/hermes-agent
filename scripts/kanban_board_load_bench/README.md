@@ -6,16 +6,18 @@ service or the live `kanban.db`.
 
 ```bash
 # 1. A scratch HERMES_HOME holding a COPY of the board — never the live file.
-mkdir -p /tmp/bench_home
-sqlite3 "$HOME/.hermes/kanban.db" "VACUUM INTO '/tmp/bench_home/kanban.db'"   # consistent snapshot
+#    Hermes exports TMPDIR=HERMES_HOME/cache/scratch; the ${TMPDIR:-/tmp} fallback is for bare shells.
+BENCH_DIR="${TMPDIR:-/tmp}/kanban-board-bench"
+mkdir -p "$BENCH_DIR/home"
+sqlite3 "$HOME/.hermes/kanban.db" "VACUUM INTO '$BENCH_DIR/home/kanban.db'"   # consistent snapshot
 # no sqlite3 CLI? cp the DB *and* its -wal sidecar so the copy is readable:
-#   cp "$HOME/.hermes/kanban.db"* /tmp/bench_home/
+#   cp "$HOME/.hermes/kanban.db"* "$BENCH_DIR/home/"
 
 # 2. 8 concurrent readers, 4 rounds each, against a copy of the tree under test:
 scripts/kanban_board_load_bench/bench_drive.py \
-  --label post --source "$PWD" --home /tmp/bench_home \
+  --label post --source "$PWD" --home "$BENCH_DIR/home" \
   --port 9127 --readers 8 --rounds 4 --duration 180 \
-  --conditional --outdir /tmp/board-bench
+  --conditional --outdir "$BENCH_DIR/out"
 ```
 
 `--source` picks the tree whose `hermes_cli` is imported (a meta-path editable install is
