@@ -781,31 +781,35 @@ async def wait_for_hold_stop(authority, session_id, generation):
 def _worker_launch(authority, row, policy):
     """The worker's ``(argv, env, detachable)``, prepared together and off the loop (the scope probe may block).
 
-    A detachable worker of a systemd-supervised gateway runs in its own transient user scope
-    (``systemd-run --scope`` execs in place: same pid, same pipes), so the service's cgroup kill
-    on a restart does not reach it. The wrapper gets the user-bus variables the probe was given
-    (derived from this process's environ: a system-level unit inherits no session variables) over
-    the worker's own env. Without a scope there (``degraded``) the restart kills the worker anyway,
-    so it is not detachable and keeps the ordinary Stop. Everywhere else ``start_new_session``
-    already detaches it, with ``_worker_env`` unchanged."""
+    A worker of a systemd-supervised gateway runs in its own transient user scope
+    (``systemd-run --scope`` execs in place: same pid, same pipes) whether or not
+    ``gateway.detached_workers`` opts into restart hand-off: the scope keeps the worker's CPU — and
+    every test/lint subprocess it spawns — out of the gateway unit's cgroup, so the unit's CPU
+    accounting and its cgroup kill on a restart stop describing work the gateway is not doing.
+    ``detachable`` (the durable hand-off listener) still needs ``gateway.detached_workers`` AND a
+    scope: without one the restart kills the worker anyway, so it is not detachable and keeps the
+    ordinary Stop. The wrapper gets the user-bus variables the probe was given (derived from this
+    process's environ: a system-level unit inherits no session variables) over the worker's own env.
+    Everywhere else ``start_new_session`` already detaches it, with ``_worker_env`` unchanged."""
     argv, env = [sys.executable, '-m', 'agent.managed_worker'], _worker_env(authority)
     from gateway.session_detached_workers import detach_enabled
-    if policy is None or not detach_enabled(policy):
-        return argv, env, False
     from gateway.systemd_scope import restart_safe_gateway_child_argv, systemd_user_bus_env
     dispatch = restart_safe_gateway_child_argv(argv, unit_suffix='mw-' + row['admission_id'][:12],
                                                require_restart_safe_scope=False,
-                                               degraded_consequence=_UNSCOPED_DETACH_CONSEQUENCE)
+                                               degraded_consequence=_UNSCOPED_WORKER_CONSEQUENCE)
+    detachable_opt_in = policy is not None and detach_enabled(policy)
     if dispatch.mode != 'scoped':
-        return argv, env, dispatch.mode == 'in_process'
+        return argv, env, detachable_opt_in and dispatch.mode == 'in_process'
     probed = systemd_user_bus_env()
     bus = {name: probed[name] for name in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS') if name in probed}
-    return dispatch.argv, {**(os.environ if env is None else env), **bus}, True
+    return dispatch.argv, {**(os.environ if env is None else env), **bus}, detachable_opt_in
 
 
-_UNSCOPED_DETACH_CONSEQUENCE = (
-    "gateway.detached_workers is off for managed workers until then: they run inside the gateway's "
-    "cgroup and a gateway restart stops them as without the setting."
+_UNSCOPED_WORKER_CONSEQUENCE = (
+    "managed workers run inside the gateway unit's cgroup: their CPU (and every test/lint child "
+    "they spawn) is accounted to hermes-gateway.service and a gateway restart stops them. "
+    "Run `loginctl enable-linger <gateway-user>` (or use a user-D-Bus systemd gateway) so each "
+    "worker gets its own transient scope."
 )
 
 
