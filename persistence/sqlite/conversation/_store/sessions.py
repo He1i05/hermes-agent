@@ -8,7 +8,6 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol, Sequence
-from session_rules.activity import ActivityProvenance, bound_activity_description, normalize_activity_provenance
 from persistence.sqlite._state.errors import SessionActiveWriteGuardError
 from persistence.sqlite._state.common import _shape_preview
 from persistence.sqlite._holder import ReadHolder, StoreHolder
@@ -628,60 +627,6 @@ def backfill_repo_roots(holder: StoreHolder, cwd_to_root: dict[str, str]) -> Non
             "UPDATE sessions SET git_repo_root = ? WHERE cwd = ? AND COALESCE(git_repo_root, '') = ''",
             pairs, many=True,
         )
-
-
-def touch_session_activity(
-    holder: StoreHolder, session_id: str, ts: Optional[float] = None, *, description: Optional[str] = None,
-    provenance: Optional[ActivityProvenance | str] = None,
-) -> None:
-    """Stamp durable mid-turn activity (observation-only; rate-limited by the caller) so surfaces see
-    activity before any message row lands. Never moves ``last_activity_at`` backwards.
-
-    Called (rate-limited) from ``AIAgent._touch_activity`` so gateway/CLI surfaces and stall consumers
-    observe API/tool/compaction activity even when no new message row has been written yet (#72016 /
-    #72039).
-    """
-    if not session_id:
-        return
-    when = float(ts if ts is not None else time.time())
-    holder._write_sql(
-        "UPDATE sessions SET last_activity_at = ?, "
-        "last_activity_description = ?, last_activity_provenance = ? "
-        "WHERE id = ? AND (last_activity_at IS NULL OR last_activity_at < ?)",
-        (
-            when, bound_activity_description(description),
-            normalize_activity_provenance(provenance).value, session_id, when,
-        ),
-        patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
-    )
-
-
-def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
-    """Clear activity labels after a turn (``last_activity_at`` is kept so idle / watchdog clocks stay
-    continuous). A no-op clear skips the write transaction.
-
-    Description and provenance are observation labels for *what was happening at* that timestamp during
-    an active turn; once the turn is idle they must not keep advertising "compressing" / "executing
-    tool" (#72039).
-    Response-critical-path contract (#76354 review S1): runs in the turn's ``finally``; a no-op clear
-    (labels already empty) skips the write transaction entirely, and a real clear uses the same short
-    sub-second busy budget as :meth:`touch_session_activity` instead of the full routine write patience.
-    """
-    if not session_id:
-        return
-    try:
-        row = holder._read_one(
-            "SELECT last_activity_description, last_activity_provenance FROM sessions WHERE id = ?",
-            (session_id,),
-        )
-    except sqlite3.Error:
-        row = None
-    if row is not None and not row[0] and (not row[1] or row[1] == ActivityProvenance.UNKNOWN.value):
-        return
-    holder._write_sql(
-        "UPDATE sessions SET last_activity_description = ?, last_activity_provenance = ? WHERE id = ?",
-        ("", ActivityProvenance.UNKNOWN.value, session_id), patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
-    )
 
 
 def update_session_meta(

@@ -37,6 +37,7 @@ from ._store.core import is_kanban_owned_session, retag_kanban_worker_sessions
 from ._store.gateway import list_gateway_sessions
 from ._store.local import LOCAL_POLICY_GLOB_LITERAL, POLICY_PREFIX, local_lineage_owner, local_policy_target_expr
 from ._store.local_migration import LEGACY_PREFIX
+from ._store.activity import clear_session_activity_labels, touch_session_activity
 from ._store.model_config import recent_model_config_key_ids, session_ids_with_model_config_key, update_conversation_model_config_value
 from ._store.portability import (
     cron_run_identity, distinct_session_cwds, get_session_rich_row, list_cron_job_runs, list_skill_scaffolded_sessions,
@@ -47,13 +48,13 @@ from ._store.sql_common import _sql_session_last_active
 from ._store.sessions import (
     INTERNAL_LISTING_SOURCES, _own_profile_name, _parse_model_config,
     backfill_acp_session_cwd, backfill_null_session_profiles, backfill_repo_roots,
-    clear_session_activity_labels, count_empty_sessions, create_session, declared_scope_identity, delete_empty_sessions,
+    count_empty_sessions, create_session, declared_scope_identity, delete_empty_sessions,
     delete_session, delete_session_if_empty, delete_sessions, discard_unadmitted_session, end_session, get_session,
     get_session_delete_targets, get_session_list_row, get_session_model_config_value, list_recent_sessions_bounded,
     list_sessions_rich, patch_session_model_config, promote_to_session_reset, publish_session_git_metadata,
     reopen_session, resolve_session_id, retire_undrained_queue_rows, search_sessions, session_count,
     session_count_by_source, session_count_ge, session_lifecycle_statuses, session_unread, set_session_archived,
-    set_session_hidden, set_session_pinned, set_session_read, set_session_yolo, touch_session_activity,
+    set_session_hidden, set_session_pinned, set_session_read, set_session_yolo,
     unarchive_recoverable_session, update_session_cwd, update_session_meta, update_session_model,
     update_session_runtime_lock, update_session_tool_names, update_system_prompt,
 )

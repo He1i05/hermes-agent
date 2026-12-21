@@ -5,12 +5,12 @@ import json
 import pytest
 
 from agent.session_activity import ActivityProvenance, build_activity_snapshot
+from persistence.sqlite.conversation._store.activity import clear_session_activity_labels, touch_session_activity
 from persistence.sqlite.conversation._store.compression import get_compression_chain
 from persistence.sqlite.conversation._store.gateway import list_gateway_sessions
 from persistence.sqlite.conversation._store.messages import append_message, resolve_resume_session_id
 from persistence.sqlite.conversation._store.portability import _get_session_rich_rows_batch, list_cron_job_runs
 from persistence.sqlite.conversation._store.sessions import (
-    clear_session_activity_labels,
     create_session,
     delete_session,
     end_session,
@@ -20,7 +20,6 @@ from persistence.sqlite.conversation._store.sessions import (
     reopen_session,
     session_count,
     session_count_by_source,
-    touch_session_activity,
     update_session_cwd,
     update_system_prompt,
 )
