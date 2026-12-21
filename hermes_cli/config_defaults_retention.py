@@ -61,4 +61,4 @@ RETENTION_DEFAULTS: dict[str, Any] = {
         "root_backup_paths": ["/mnt/mainpc/hermes-backup", "~/.hermes/backups"],
         "root_backup_verify_integrity": True,
     },
-},
+}

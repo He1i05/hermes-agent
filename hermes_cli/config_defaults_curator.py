@@ -32,4 +32,4 @@ CURATOR_DEFAULTS: dict[str, Any] = {
         "enabled": True,
         "keep": 2,  # retain last N regular snapshots
     },
-},
+}
