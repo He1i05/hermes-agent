@@ -52,6 +52,7 @@ _OWNERS = ("persistence/", "persistence_assembly.py")
 _SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "tests"}
 _ALLOWED: dict[str, str] = {
     "hermes_state_loop_guard.py": "the debug loop guard wraps the backend holder's two choke points",
+    "hermes_cli/kanban_test_isolation.py": "reuses persistence/sqlite/_state/guard._has_pytest_ancestor so the kanban and state.db guards share one pytest-ancestry definition; imported lazily inside the check, opens no store",
 }
 _BACKEND_DIR = "persistence/sqlite"
 _HOME_READERS = frozenset({

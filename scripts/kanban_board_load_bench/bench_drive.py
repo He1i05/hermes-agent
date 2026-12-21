@@ -104,7 +104,10 @@ def main() -> int:
         out, _ = server.communicate(timeout=args.duration + 120)
     except subprocess.TimeoutExpired:
         server.kill()
-        out, _ = server.communicate()
+        try:
+            out, _ = server.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            out = ""
 
     server_results = json.loads((outdir / "server.json").read_text(encoding="utf-8-sig"))
     readers = [json.loads((outdir / f"reader-{i}.json").read_text(encoding="utf-8-sig"))

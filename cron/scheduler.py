@@ -3251,91 +3251,11 @@ def _run_one_job_body(
         return finish_completed_run(d, fire_owner, execution_id, adapters=adapters, loop=loop)
 
     except BaseException as e:
-        from cron.scheduler_authority import CronExecutionUnknown
-        if isinstance(e, CronExecutionUnknown):
-            from cron.executions import give_up_execution
-            from cron.jobs_error_text import sanitize_persisted_error
-            from cron.scheduler_authority import pause_for_unknown
-            # One sanitized string for both stores: _lift_pause matches the pause by its reason.
-            reason = sanitize_persisted_error(str(e)) or "unverified admission"
-            pause_for_unknown(job["id"], execution_id, reason)
-            give_up_execution(execution_id, reason=reason)
-            logger.error("Cron %s paused with unverified admission: %s", job["id"], e)
-            return False
-        # BaseException, not Exception: CancelledError/KeyboardInterrupt/SystemExit propagate here.
-        # Without mark_job_run(False) a finite one-shot is wedged: claim_dispatch consumed
-        # repeat.completed but last_run_at is never written. Record first, then re-raise
-        # non-Exception. Owner fencing still applies.
-        # BaseException, not Exception (#73973): the inner run_job handler re-raises CancelledError /
-        # KeyboardInterrupt / SystemExit after agent teardown, and none of those are Exception subclasses.
-        # If they escape without mark_job_run(False), a finite one-shot is left wedged — claim_dispatch()
-        # already consumed repeat.completed, but last_run_at is never written, so the job sits in state
-        # "scheduled" until the run-claim TTL expires and the dispatch-limit guard removes it with no output
-        # and no error. Owner fencing still applies: a stale worker must not record over a replacement claim
-        # owner.
-        _err_text = str(e) or type(e).__name__
-        # A config backend outage (a SystemExit by design) fails this fire, never the ticker.
-        contained = isinstance(e, (Exception, ConfigBackendUnavailable))
-        logger.error(
-            "Error processing job %s: %s",
-            job["id"],
-            _err_text,
-            exc_info=(type(e), e, e.__traceback__))
-        delivery_outcome = "suppressed"
-        # Owner fencing: a stale worker whose claim was taken over (or transport-cancelled) must not
-        # send a failure alert on top of the replacement run's; fall through to fenced bookkeeping.
-        if (
-            contained
-            and not delivery_attempted
-            and not isinstance(e, _FireClaimLostDuringSideEffect)
-            and not _fire_claim_ownership_lost()
+        if not _book_failed_fire(
+            e, job=job, execution_id=execution_id, fire_owner=fire_owner,
+            adapters=adapters, loop=loop, delivery_attempted=delivery_attempted,
+            claim_lost=_fire_claim_ownership_lost, execution_token=execution_token,
         ):
-            delivery_error, delivery_outcome = _deliver_crash_failure(
-                job, _err_text, adapters=adapters, loop=loop)
-        try:
-            if (
-                not _consume_interrupted_flag(job["id"], execution_token)
-                and not self_removal_delivery_allowed(job["id"])  # no record left to mark
-            ):
-                mark_kwargs = {}
-                if fire_owner is not None:
-                    mark_kwargs["expected_fire_owner"] = fire_owner
-                if contained:
-                    mark_kwargs["delivery_error"] = delivery_error
-                from cron.retry_interrupted import is_off_lattice_rerun
-                if is_off_lattice_rerun(job):
-                    # A crashed ladder/recovery re-run: its occurrence already counted toward repeat.
-                    mark_kwargs["ladder_rung"] = True
-                mark_job_run(job["id"], False, _err_text, **mark_kwargs)
-        except Exception as record_err:
-            # Never let bookkeeping mask the original interruption.
-            logger.error("Failed to record interrupted run for job %s: %s", job["id"], record_err)
-        # An interruption that reached here is a kill, not a job failure: CancelledError,
-        # KeyboardInterrupt and SystemExit are BaseExceptions (``contained`` is false for them),
-        # which is exactly the "no fault of the job" class. A contained Exception (auth error,
-        # timeout, script exit) keeps today's no-retry behaviour — retrying a broken key six
-        # times a night is a bug, not a feature. A lost fire claim means a replacement run
-        # exists, so it must not also be retried.
-        interrupted_outcome = (not contained) and not _fire_claim_ownership_lost()
-        retry_intent = None
-        if interrupted_outcome:
-            try:
-                from cron.retry_interrupted import retry_intent_for
-
-                retry_intent = retry_intent_for(
-                    job, execution_id=execution_id, outcome_class="interrupted")
-            except Exception as retry_err:  # never let retry planning block the terminal write
-                logger.debug("Retry planning skipped for job %s: %s", job["id"], retry_err,
-                             exc_info=True)
-        try:
-            finish_execution(
-                execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome,
-                outcome_class="interrupted" if interrupted_outcome else None,
-                retry_intent=retry_intent,
-            )
-        except Exception as record_err:
-            logger.error("Failed to finish execution record for job %s: %s", job["id"], record_err)
-        if not contained:
             raise
         return False
     finally:
@@ -3351,6 +3271,111 @@ def _run_one_job_body(
             from terminal_backends.terminal_scope import reset_terminal_scope
 
             reset_terminal_scope(_terminal_scope_token)
+
+
+def _book_failed_fire(
+    e: BaseException,
+    *,
+    job: dict,
+    execution_id: str,
+    fire_owner,
+    adapters,
+    loop,
+    delivery_attempted: bool,
+    claim_lost: Callable[[], bool],
+    execution_token: Optional[object],
+) -> bool:
+    """Record a failed or interrupted fire (the ``except`` half of ``_run_one_job_body``).
+
+    Returns ``True`` when the error is contained (the ticker keeps running); ``False``
+    when the caller must re-raise (a ``BaseException`` — CancelledError / KeyboardInterrupt /
+    SystemExit) so the process-level handler still sees the interruption.
+    """
+    from cron.scheduler_authority import CronExecutionUnknown
+    if isinstance(e, CronExecutionUnknown):
+        from cron.executions import give_up_execution
+        from cron.jobs_error_text import sanitize_persisted_error
+        from cron.scheduler_authority import pause_for_unknown
+        # One sanitized string for both stores: _lift_pause matches the pause by its reason.
+        reason = sanitize_persisted_error(str(e)) or "unverified admission"
+        pause_for_unknown(job["id"], execution_id, reason)
+        give_up_execution(execution_id, reason=reason)
+        logger.error("Cron %s paused with unverified admission: %s", job["id"], e)
+        return True
+    # BaseException, not Exception: CancelledError/KeyboardInterrupt/SystemExit propagate here.
+    # Without mark_job_run(False) a finite one-shot is wedged: claim_dispatch consumed
+    # repeat.completed but last_run_at is never written. Record first, then re-raise
+    # non-Exception. Owner fencing still applies.
+    # BaseException, not Exception (#73973): the inner run_job handler re-raises CancelledError /
+    # KeyboardInterrupt / SystemExit after agent teardown, and none of those are Exception subclasses.
+    # If they escape without mark_job_run(False), a finite one-shot is left wedged — claim_dispatch()
+    # already consumed repeat.completed, but last_run_at is never written, so the job sits in state
+    # "scheduled" until the run-claim TTL expires and the dispatch-limit guard removes it with no output
+    # and no error. Owner fencing still applies: a stale worker must not record over a replacement claim
+    # owner.
+    _err_text = str(e) or type(e).__name__
+    # A config backend outage (a SystemExit by design) fails this fire, never the ticker.
+    contained = isinstance(e, (Exception, ConfigBackendUnavailable))
+    logger.error(
+        "Error processing job %s: %s",
+        job["id"],
+        _err_text,
+        exc_info=(type(e), e, e.__traceback__))
+    delivery_outcome = "suppressed"
+    # Owner fencing: a stale worker whose claim was taken over (or transport-cancelled) must not
+    # send a failure alert on top of the replacement run's; fall through to fenced bookkeeping.
+    if (
+        contained
+        and not delivery_attempted
+        and not isinstance(e, _FireClaimLostDuringSideEffect)
+        and not claim_lost()
+    ):
+        delivery_error, delivery_outcome = _deliver_crash_failure(
+            job, _err_text, adapters=adapters, loop=loop)
+    try:
+        if (
+            not _consume_interrupted_flag(job["id"], execution_token)
+            and not self_removal_delivery_allowed(job["id"])  # no record left to mark
+        ):
+            mark_kwargs = {}
+            if fire_owner is not None:
+                mark_kwargs["expected_fire_owner"] = fire_owner
+            if contained:
+                mark_kwargs["delivery_error"] = delivery_error
+            from cron.retry_interrupted import is_off_lattice_rerun
+            if is_off_lattice_rerun(job):
+                # A crashed ladder/recovery re-run: its occurrence already counted toward repeat.
+                mark_kwargs["ladder_rung"] = True
+            mark_job_run(job["id"], False, _err_text, **mark_kwargs)
+    except Exception as record_err:
+        # Never let bookkeeping mask the original interruption.
+        logger.error("Failed to record interrupted run for job %s: %s", job["id"], record_err, exc_info=True)
+    # An interruption that reached here is a kill, not a job failure: CancelledError,
+    # KeyboardInterrupt and SystemExit are BaseExceptions (``contained`` is false for them),
+    # which is exactly the "no fault of the job" class. A contained Exception (auth error,
+    # timeout, script exit) keeps today's no-retry behaviour — retrying a broken key six
+    # times a night is a bug, not a feature. A lost fire claim means a replacement run
+    # exists, so it must not also be retried.
+    interrupted_outcome = (not contained) and not claim_lost()
+    retry_intent = None
+    if interrupted_outcome:
+        try:
+            from cron.retry_interrupted import retry_intent_for
+
+            retry_intent = retry_intent_for(
+                job, execution_id=execution_id, outcome_class="interrupted")
+        except Exception as retry_err:  # never let retry planning block the terminal write
+            logger.debug("Retry planning skipped for job %s: %s", job["id"], retry_err,
+                         exc_info=True)
+    try:
+        finish_execution(
+            execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome,
+            outcome_class="interrupted" if interrupted_outcome else None,
+            retry_intent=retry_intent,
+        )
+    except Exception as record_err:
+        logger.error("Failed to finish execution record for job %s: %s", job["id"], record_err, exc_info=True)
+    return contained
 
 
 def _wait_for_external_cron_worker_body(

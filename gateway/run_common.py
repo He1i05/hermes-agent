@@ -22,6 +22,32 @@ def _csv_or_list_to_set(raw: Any) -> set[str]:
     return {part.strip() for part in str(raw).split(",") if part.strip()}
 
 
+def _gateway_platform_value(platform: Any) -> str:
+    """Return a normalized gateway platform value for enums or raw strings."""
+    return str(getattr(platform, "value", platform) or "").strip().lower()
+
+
+def _home_target_env_var(platform_name: str) -> str:
+    """Home-target env var: the plugin's ``cron_deliver_env_var``, then
+    ``<PLATFORM>_HOME_CHANNEL``."""
+    from cron.scheduler_delivery import _resolve_home_env_var
+    return _resolve_home_env_var(platform_name) or f"{platform_name.upper()}_HOME_CHANNEL"
+
+
+def _home_thread_env_var(platform_name: str) -> str:
+    """Return the optional thread/topic env var for a platform home target."""
+    return f"{_home_target_env_var(platform_name)}_THREAD_ID"
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, round(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
 def startup_should_abort(runner: Any) -> bool:
     """Single predicate for whether shutdown, drain, or restart must abort startup."""
     shutdown_event = getattr(runner, "_shutdown_event", None)

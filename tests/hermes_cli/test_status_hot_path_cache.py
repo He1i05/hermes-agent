@@ -80,7 +80,9 @@ def _clean_caches():
 def _counting_loader(calls: list[int], names: list[str], delay: float = 0.0):
     def _load(*_a, **_k):
         if delay:
-            time.sleep(delay)
+            # The delay is the behaviour under test: the concurrent-collapse test needs the
+            # first loader to stay in flight while the other polls arrive.
+            time.sleep(delay)  # health: allow HX013 -- a simulated slow loader the concurrent-collapse test races against
         calls.append(1)
         return _FakeGatewayConfig(names)
 

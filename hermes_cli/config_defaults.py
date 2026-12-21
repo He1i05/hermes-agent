@@ -7,6 +7,8 @@ docs of config.yaml.
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
+from hermes_cli.config_defaults_curator import CURATOR_DEFAULTS
+from hermes_cli.config_defaults_retention import RETENTION_DEFAULTS
 from hermes_cli.config_schema import (
     AttachmentsSection,
     DatabaseSection,
@@ -497,64 +499,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "retention_days": 7,
         "min_interval_hours": 24,
     },
-    # Bounded retention for per-profile caches, checkpoint stores and the unowned
-    # home-level directories, enforced by `python3 scripts/profile_retention.py --apply`
-    # (dry-run by default). Caches: evict entries older than max_age_days (probe
-    # HOMEs under cache/scratch: scratch_max_age_days) and, per profile, the oldest
-    # eligible entries until the profile fits max_profile_mb. cache/scratch also
-    # ages on its CONTENT (clock: content = newest file write under the entry;
-    # "dir" = the legacy entry-directory clock) and is capped separately per
-    # profile by scratch_cap_mb (0 disables). The content walk is bounded by
-    # content_walk_* (depth per entry, nodes and seconds per sweep); an entry whose
-    # walk is truncated falls back to the directory clock. Checkpoints: always
-    # keep the newest keep_last_projects projects and drop stale/over-ceiling ones.
-    # gc: install stores (live + the newest keep_installs) and unowned throwaway
-    # trees. Nothing younger than the min-age floor is touched; a database keeps its
-    # tree only while it is LIVE. See website/docs/user-guide/checkpoints-and-rollback.md.
-    "retention": {
-        "caches": {
-            "max_age_days": 14,
-            "scratch_max_age_days": 3,
-            "min_age_hours": 6,
-            "max_profile_mb": 2048,
-            "clock": "content",
-            "scratch_cap_mb": 1024,
-            "content_walk_max_depth": 16,
-            "content_walk_max_nodes": 400000,
-            "content_walk_budget_seconds": 60.0,
-        },
-        "checkpoints": {
-            "keep_last_projects": 5,
-            "max_age_days": 7,
-            "min_keep_hours": 12,
-            "max_profile_mb": 500,
-        },
-        "gc": {
-            "keep_installs": 2,
-            "installs_min_age_hours": 6,
-            "throwaway_max_age_days": 3,
-            "throwaway_min_age_hours": 6,
-            "sweep_installs": True,
-            "sweep_throwaways": True,
-        },
-        # Bounded SessionStore retention (Option C, user-approved 2026-12-07):
-        # a per-store byte ceiling that evicts the oldest ENDED sessions only
-        # while ~/.hermes[/profiles/<name>]/state.db exceeds it.  Pinned, open,
-        # archived and messaging sessions are never deleted; kanban.db is never
-        # touched.  Dry-run by default; `scripts/session_store_retention.py
-        # --apply` deletes, and only with `enabled: true` (or --force).
-        "sessions": {
-            "enabled": False,
-            "max_store_mb": 1000,
-            "min_age_days": 14,
-            "headroom_mb": 8,
-            "keep_sources": ["discord", "telegram", "slack", "whatsapp", "signal"],
-            "root_backup_require": True,
-            "root_backup_max_age_hours": 36,
-            "root_backup_paths": ["/mnt/mainpc/hermes-backup", "~/.hermes/backups"],
-            "root_backup_verify_integrity": True,
-        },
-    },
+    "retention": RETENTION_DEFAULTS,
     # Hard cap (chars) for one auto-loaded context file (SOUL.md, AGENTS.md, CLAUDE.md, .hermes.md,
     # .cursorrules) before head/tail truncation. null = scale with the model's context window (floor
     # 20K, ceiling 500K); a positive int pins a fixed cap. Separate from read_file limits.
@@ -1490,35 +1435,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ledger_max_bytes": 5 * 1024 * 1024,
     },
 
-    # Curator — background maintenance of AGENT-CREATED skills (never hub-installed): marks
-    # long-unused skills stale, archives (never deletes) obsolete ones, optionally consolidates
-    # overlaps via a forked aux-model agent. Inactivity-triggered from session start, no cron
-    # daemon. `hermes curator status` shows the last run.
-    "curator": {
-        "enabled": True,
-        "interval_hours": 24 * 7,  # hours between runs
-        "min_idle_hours": 2,  # only run after the agent has been idle this long
-        "stale_after_days": 14,  # mark "stale" after this many unused days
-        "archive_after_days": 30,  # move to skills/.archive/ (recoverable) after this many
-        # LLM consolidation (umbrella-building) pass. OFF = deterministic inactivity prune only, no
-        # aux-model cost. `hermes curator run --consolidate` overrides once.
-        "consolidate": False,
-        # Also prune bundled built-ins (a suppression list stops `hermes update` restoring them);
-        # hub-installed skills are NEVER pruned. OFF by default: shipped skills vanishing from
-        # `skills_list` because nobody loaded them for 30 days surprised people (57 gone in one
-        # startup tick). true = built-ins age out like agent-created skills.
-        "prune_builtins": False,
-        # TTL purge of skills/.archive/: 0 = never; > 0 lets the explicit `hermes curator purge`
-        # delete older archived skills (never automatic; logged in the ledger).
-        "archive_ttl_days": 0,
-        # Before a consolidation pass (the only one that rewrites skill content in place), snapshot
-        # ~/.hermes/skills/ to ~/.hermes/skills/.curator_backups/<utc-iso>/skills.tar.gz (`hermes curator
-        # rollback`). The prune-only pass just moves directories into .archive/ and takes none.
-        "backup": {
-            "enabled": True,
-            "keep": 2,  # retain last N regular snapshots
-        },
-    },
+    "curator": CURATOR_DEFAULTS,
     # IANA timezone (e.g. "Asia/Kolkata", "America/New_York"). Empty = server-local time.
     "timezone": "",
 

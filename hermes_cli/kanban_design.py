@@ -893,21 +893,20 @@ def validate_design_card(body: Any, *, is_design: Optional[bool] = None) -> Desi
             code=code, heading=section.heading, present=bool(items),
             items=[_item_text(i) for i in items],
         )
-        if code == "D1":
-            _validate_d1(report, items)
-        elif code == "D2":
-            _validate_d2(report, items)
-        elif code == "D3":
-            _validate_d3(report, items)
-        elif code == "D4":
-            _validate_d4(report, items)
-        elif code == "D5":
-            _validate_d5(report, items)
-        else:
-            _validate_d6(report, items)
+        _SECTION_VALIDATORS[code](report, items)
         sections[code] = report
     violations = [f"{code}: {'; '.join(r.issues)}" for code, r in sections.items() if r.issues]
     return DesignValidation(is_design=bool(is_design), sections=sections, violations=violations)
+
+
+_SECTION_VALIDATORS = {
+    "D1": _validate_d1,
+    "D2": _validate_d2,
+    "D3": _validate_d3,
+    "D4": _validate_d4,
+    "D5": _validate_d5,
+    "D6": _validate_d6,
+}
 
 
 def design_review_metadata(body: Any, *, is_design: Optional[bool] = None) -> dict[str, Any]:

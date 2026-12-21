@@ -64,7 +64,10 @@ def run_git(
             out, err = proc.communicate(timeout=terminate_grace)
         except subprocess.TimeoutExpired:
             proc.kill()
-            out, err = proc.communicate()
+            try:
+                out, err = proc.communicate(timeout=terminate_grace)
+            except subprocess.TimeoutExpired:
+                out, err = "", ""
         raise subprocess.TimeoutExpired(
             [git, *args], timeout, output=out, stderr=err
         ) from None

@@ -47,7 +47,13 @@ from agent.turn_context import compression_made_progress
 from agent.session_activity import ActivityProvenance, AwakeIdleMeter
 from hermes_cli.config import config_exists
 from hermes_cli.terminal_env import apply_terminal_env
-from gateway.run_common import _csv_or_list_to_set
+from gateway.run_common import (
+    _csv_or_list_to_set,
+    _format_duration,
+    _gateway_platform_value,
+    _home_target_env_var,
+    _home_thread_env_var,
+)
 from gateway.response_filters import storage_failure_reply
 from gateway.run_resume_evidence import unanswered_tool_calls_record
 from hermes_cli.fallback_config import pre_agent_fallback_notice
@@ -457,11 +463,6 @@ def _ensure_windows_gateway_venv_imports() -> None:
 
         os.environ["VIRTUAL_ENV"] = str(resolved_venv)
         return
-
-
-def _gateway_platform_value(platform: Any) -> str:
-    """Return a normalized gateway platform value for enums or raw strings."""
-    return str(getattr(platform, "value", platform) or "").strip().lower()
 
 
 def _non_conversational_metadata(
@@ -1399,17 +1400,6 @@ def _strip_auto_continue_noise(content: Any) -> Any:
         text = text[end + 1 :].lstrip()
     return text
 
-def _home_target_env_var(platform_name: str) -> str:
-    """Home-target env var: the plugin's ``cron_deliver_env_var``, then
-    ``<PLATFORM>_HOME_CHANNEL``."""
-    from cron.scheduler_delivery import _resolve_home_env_var
-    return _resolve_home_env_var(platform_name) or f"{platform_name.upper()}_HOME_CHANNEL"
-
-
-def _home_thread_env_var(platform_name: str) -> str:
-    """Return the optional thread/topic env var for a platform home target."""
-    return f"{_home_target_env_var(platform_name)}_THREAD_ID"
-
 
 def _restart_notification_pending() -> bool:
     """Return True when a /restart completion marker is waiting to be delivered."""
@@ -2332,15 +2322,6 @@ def _build_document_context_note(
         f"To read it, extract the document's text yourself — for example with the "
         f"terminal tool or the ocr-and-documents skill — before answering, instead "
         f"of asking the user to paste the contents.]")
-
-
-def _format_duration(seconds: float) -> str:
-    total = max(0, round(seconds))
-    hours, rem = divmod(total, 3600)
-    minutes, secs = divmod(rem, 60)
-    if hours:
-        return f"{hours}:{minutes:02d}:{secs:02d}"
-    return f"{minutes}:{secs:02d}"
 
 
 async def _probe_audio_duration(path: str) -> Optional[str]:
