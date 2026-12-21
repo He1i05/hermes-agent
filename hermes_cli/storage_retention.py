@@ -330,7 +330,7 @@ def _live_process_paths(proc_root: Path) -> Iterable[str]:
             except OSError:
                 continue
         try:
-            maps = (pid_dir / "maps").read_text(encoding="utf-8", errors="replace")
+            maps = (pid_dir / "maps").read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
         for line in maps.splitlines():

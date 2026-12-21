@@ -106,8 +106,8 @@ def main() -> int:
         server.kill()
         out, _ = server.communicate()
 
-    server_results = json.loads((outdir / "server.json").read_text(encoding="utf-8"))
-    readers = [json.loads((outdir / f"reader-{i}.json").read_text(encoding="utf-8"))
+    server_results = json.loads((outdir / "server.json").read_text(encoding="utf-8-sig"))
+    readers = [json.loads((outdir / f"reader-{i}.json").read_text(encoding="utf-8-sig"))
                for i in range(args.readers) if (outdir / f"reader-{i}.json").exists()]
 
     flat = [r for reader in readers for r in reader if r.get("status") == 200]

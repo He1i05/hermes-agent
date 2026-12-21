@@ -576,6 +576,7 @@ def _start_gateway_start_cron_and_housekeeping(runner):
         adapters=runner.adapters,
         loop=asyncio.get_running_loop(),
     )
+    from gateway.runtime_ownership import process_ownership
     if poller_supervisor_thread is not None:
         process_ownership.start_writer(poller_supervisor_thread)
 
@@ -586,7 +587,6 @@ def _start_gateway_start_cron_and_housekeeping(runner):
                 "cron_provider": cron_provider if cron_thread is not None else None,
                 "runner": runner, "cron_thread": cron_thread},
         daemon=True, name="gateway-housekeeping")
-    from gateway.runtime_ownership import process_ownership
     process_ownership.start_writer(housekeeping_thread)
     return cron_stop, cron_provider, cron_thread, housekeeping_thread
 

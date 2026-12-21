@@ -765,7 +765,7 @@ def _worktree_add_locked_initializing(target: Path) -> bool:
     if admin is None:
         return False
     try:
-        reason = (admin / "locked").read_text(encoding="utf-8", errors="replace")
+        reason = (admin / "locked").read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return False
     first = reason.strip().splitlines()[:1]
