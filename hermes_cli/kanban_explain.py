@@ -339,7 +339,15 @@ _PAYLOAD_INERT_EVENT_KINDS = (
     "attached",
     "attachment_removed",
 )
-_INERT_KIND_PLACEHOLDERS = ",".join("?" for _ in _PAYLOAD_INERT_EVENT_KINDS)
+# SQL literals, NOT placeholders: SQLite matches a partial index only when the query's
+# WHERE clause is the index's WHERE clause expression-for-expression, and a bound
+# parameter is never equal to a literal. ``idx_events_payload_watermark``
+# (hermes_cli/kanban_db_connect.py) is built from this same tuple, so the two cannot
+# drift; with it ``MAX(id)`` is the rightmost index entry instead of a walk over every
+# trailing heartbeat row.
+_INERT_KIND_LITERALS = ", ".join(
+    "'" + kind.replace("'", "''") + "'" for kind in _PAYLOAD_INERT_EVENT_KINDS
+)
 
 
 def _graph_event_id(conn) -> Optional[int]:
@@ -354,12 +362,16 @@ def _graph_event_id(conn) -> Optional[int]:
 
     ``None`` disables the memo (a caller with no event table still gets a correct
     per-read index; it just does not get reuse).
+
+    The query spells the kinds as literals so it matches the partial index
+    ``idx_events_payload_watermark``; ``MAX(id)`` is then one rightmost-leaf seek,
+    never a scan of the heartbeat history (5 000 trailing heartbeats cost ~55 000
+    SQLite VM steps without the index).
     """
     try:
         row = conn.execute(
             f"SELECT COALESCE(MAX(id), 0) AS m FROM task_events "
-            f"WHERE kind NOT IN ({_INERT_KIND_PLACEHOLDERS})",
-            _PAYLOAD_INERT_EVENT_KINDS,
+            f"WHERE kind NOT IN ({_INERT_KIND_LITERALS})"
         ).fetchone()
     except sqlite3.Error:
         return None

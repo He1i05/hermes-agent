@@ -250,6 +250,42 @@ def test_heartbeat_only_window_reuses_the_memo_across_fresh_connections(board, m
     assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
 
 
+def test_payload_watermark_query_stays_on_the_partial_index(board):
+    """The watermark must not scan the heartbeat history.
+
+    ``_graph_event_id`` runs on every board read. Without the partial index
+    ``idx_events_payload_watermark`` its ``MAX(id) ... WHERE kind NOT IN (...)`` walks
+    every trailing ``heartbeat`` row: 5 000 heartbeats cost ~55 000 SQLite VM steps per
+    call, which ``test_board_read_cost_does_not_grow_with_heartbeat_history`` pins at
+    the HTTP layer. The query spells the inert kinds as literals because SQLite only
+    matches a partial index against an identical WHERE clause.
+    """
+    conn = board
+    tid = kb.create_task(conn, title="card")
+    before = ke._graph_event_id(conn)
+    with kb.write_txn(conn):
+        conn.executemany(
+            "INSERT INTO task_events(task_id, kind, created_at) VALUES (?, 'heartbeat', 1)",
+            [(tid,)] * 5000,
+        )
+    steps = [0]
+
+    def count_steps():
+        steps[0] += 100
+        return 0
+
+    conn.set_progress_handler(count_steps, 100)
+    try:
+        after = ke._graph_event_id(conn)
+    finally:
+        conn.set_progress_handler(None, 0)
+    assert after == before, "a heartbeat must not move the payload watermark"
+    assert steps[0] <= 1000, (
+        f"the watermark query scanned the heartbeat history ({steps[0]} VM steps): "
+        "the partial index idx_events_payload_watermark was not used"
+    )
+
+
 @pytest.mark.parametrize("kind", ke._PAYLOAD_INERT_EVENT_KINDS)
 def test_inert_event_kinds_do_not_move_the_payload_watermark(board, kind):
     """Every denylisted kind is inert *at the watermark*, not just by convention."""
