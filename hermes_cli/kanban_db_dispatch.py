@@ -2690,6 +2690,11 @@ from hermes_cli.kanban_db_respawn_guard import _coerce_infrastructure_cooldown
 # Sibling crash-sweep module (imported last: it reaches back here late-bound via ``_kbd``).
 from hermes_cli.kanban_db_dispatch_crash import (
     _GIT_PROBE_TIMEOUT_SECONDS,
+    _HOST_LOSS_BARE_TOKENS,
+    _HOST_LOSS_WRAPPER,
+    _INFRASTRUCTURE_TAIL_CHARS,
+    _PROVIDER_WALL_RE,
+    _WRAPPED_CLASSES,
     _CrashSweep,
     _DeadWorker,
     _ReclaimCandidate,
