@@ -1503,12 +1503,13 @@ class StoreHolder:
         now = time.monotonic()
         if now - self._last_checkpoint_at < self._CHECKPOINT_COOLDOWN_S:
             return
-        acquired = self._lock.acquire(timeout=_CHECKPOINT_LOCK_TIMEOUT_S)
-        if not acquired:
-            # Best-effort maintenance: a writer busy past the bound has work in flight, and the
-            # WAL will be checkpointed on its next attempt rather than pinning this timer thread.
-            logger.debug("WAL checkpoint (PASSIVE) skipped: the writer mutex stayed busy")
-            return
+        # No writer-mutex acquire here: the checkpoint runs on a dedicated connection
+        # and must never be serialised with writers (StoreContention, 2026-12-01..04).
+        # ``_try_wal_checkpoint`` already serialises checkpoints against each other and
+        # against close() on its own non-blocking ``_checkpoint_lock``. Acquiring
+        # ``_lock`` here is an unpaired-acquire host (a writer mutex leak) if it is not
+        # released, and holding it across the checkpoint re-creates the contention the
+        # dedicated connection exists to avoid.
         try:
             wal_bytes = os.stat(f"{self.db_path}-wal").st_size
         except OSError:
