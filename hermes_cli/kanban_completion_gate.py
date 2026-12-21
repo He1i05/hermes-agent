@@ -126,10 +126,15 @@ _ABS_PATH = re.compile(r"(/[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]+)+)")
 
 #: Trees that are never a card's repo: the agent's own install + data roots.
 #: Attributing a scratch workspace path to these would check a sha against the
-#: wrong tree (this host has 13 ``hermes_cli`` checkouts).
-_NEVER_A_DOMAIN = frozenset(
-    p for p in (str(Path.home()), str(Path.home() / ".hermes")) if p
-)
+#: wrong tree (this host has 13 ``hermes_cli`` checkouts). Resolved per call, not
+#: at import, so a routed profile's home and a changed default root are honoured.
+def _never_a_domain() -> frozenset[str]:
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+
+    home = Path.home()
+    return frozenset(
+        p for p in (str(home), str(get_hermes_home()), str(get_default_hermes_root())) if p
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -242,7 +247,7 @@ def _toplevel(path: str) -> Optional[str]:
     A payload path token is often a file (``.../wiki/page.md``) or already deleted
     (a cleaned-up scratch workspace), so attribution walks up to the nearest existing
     directory first — bounded to :data:`_MAX_PARENT_WALK` levels, and never past a
-    root the agent owns outright (see :data:`_NEVER_A_DOMAIN`).
+    root the agent owns outright (see :func:`_never_a_domain`).
     """
     if not path:
         return None
@@ -259,7 +264,7 @@ def _toplevel(path: str) -> Optional[str]:
     if rc != 0 or not out:
         return None
     root = out.strip()
-    if not root or root in _NEVER_A_DOMAIN:
+    if not root or root in _never_a_domain():
         return None
     return root
 

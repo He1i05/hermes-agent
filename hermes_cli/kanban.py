@@ -512,43 +512,21 @@ def _print_explain(explain: dict, field, task_id: str | None = None) -> None:
         field("abandon", f"no{whose} — " + "; ".join(plan.get("blocked_by") or ["not eligible"]))
 
 
-def _cmd_show(args: argparse.Namespace) -> int:
-    rsk, rc = _run_state_kwargs(args, "show")
-    if rc:
-        return rc
-    graph = None
-    want_json = getattr(args, "json", False)
-    with kbc.connect_closing() as conn:
-        task = kb.get_task(conn, args.task_id)
-        if not task:
-            return _err(f"no such task: {args.task_id}")
-        comments = kb.list_comments(conn, args.task_id)
-        events = kb.list_events(conn, args.task_id)
-        parents = kb.parent_ids(conn, args.task_id)
-        children = kb.child_ids(conn, args.task_id)
-        runs = kb.list_runs(conn, args.task_id, **rsk)
-        # Workers hand off via task_runs.summary; tasks.result stays NULL unless set.
-        latest_summary = kb.latest_summary(conn, args.task_id)
-        explain = None
-        if getattr(args, "explain", False):
-            from hermes_cli import kanban_explain as ke
+def _show_json_payload(
+    task, latest_summary, parents, children, comments, events, runs, explain,
+) -> dict:
+    payload = {
+        "task": _task_to_dict(task), "latest_summary": latest_summary, "parents": parents, "children": children,
+        "comments": [_obj_dict(c, ("author", "body", "created_at")) for c in comments],
+        "events": [_obj_dict(e, ("kind", "payload", "created_at", "run_id")) for e in events],
+        "runs": [_obj_dict(r, _SHOW_RUN_FIELDS) for r in runs],
+    }
+    if explain is not None:
+        payload["explain"] = explain
+    return payload
 
-            explain = ke.task_explain(conn, task)
-        if not want_json:
-            graph = kb.task_graph_context(conn, task.id)
 
-    if want_json:
-        payload = {
-            "task": _task_to_dict(task), "latest_summary": latest_summary, "parents": parents, "children": children,
-            "comments": [_obj_dict(c, ("author", "body", "created_at")) for c in comments],
-            "events": [_obj_dict(e, ("kind", "payload", "created_at", "run_id")) for e in events],
-            "runs": [_obj_dict(r, _SHOW_RUN_FIELDS) for r in runs],
-        }
-        if explain is not None:
-            payload["explain"] = explain
-        _print_json(payload)
-        return 0
-
+def _print_show_header(task, *, parents, children, events, runs, graph, explain) -> None:
     def field(label: str, value) -> None:
         print(f"  {label + ':':<11}{value}")
 
@@ -592,6 +570,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
         field("parents", ", ".join(parents))
     if children:
         field("children", ", ".join(children))
+
+
+def _print_show_sections(task, latest_summary, comments, events) -> None:
     if task.body:
         _print_section("Body:", [task.body])
     if task.result:
@@ -605,19 +586,58 @@ def _cmd_show(args: argparse.Namespace) -> int:
         _print_section(f"Events ({len(events)}):", (
             f"  [{_fmt_ts(e.created_at)}]{f' [run {e.run_id}]' if e.run_id else ''} {e.kind}"
             f"{f' {e.payload}' if e.payload else ''}" for e in events[-20:]))
-    if runs:
-        print()
-        print(f"Runs ({len(runs)}):")
-        for r in runs:
-            # Clamp to 0 so NTP backward-jumps don't print negative seconds.
-            elapsed = max(0, r.ended_at - r.started_at) if r.ended_at else None
-            el = f"{elapsed}s" if elapsed is not None else "active"
-            outcome = r.outcome or r.status or "active"
-            print(f"  #{r.id:<3} {outcome:<12} @{r.profile or '-'}  {el}  {_fmt_ts(r.started_at)}")
-            if r.summary:
-                print(f"        → {r.summary.splitlines()[0][:160]}")
-            if r.error:
-                print(f"        ! {r.error.splitlines()[0][:160]}")
+
+
+def _print_show_runs(runs) -> None:
+    if not runs:
+        return
+    print()
+    print(f"Runs ({len(runs)}):")
+    for r in runs:
+        # Clamp to 0 so NTP backward-jumps don't print negative seconds.
+        elapsed = max(0, r.ended_at - r.started_at) if r.ended_at else None
+        el = f"{elapsed}s" if elapsed is not None else "active"
+        outcome = r.outcome or r.status or "active"
+        print(f"  #{r.id:<3} {outcome:<12} @{r.profile or '-'}  {el}  {_fmt_ts(r.started_at)}")
+        if r.summary:
+            print(f"        → {r.summary.splitlines()[0][:160]}")
+        if r.error:
+            print(f"        ! {r.error.splitlines()[0][:160]}")
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    rsk, rc = _run_state_kwargs(args, "show")
+    if rc:
+        return rc
+    graph = None
+    want_json = getattr(args, "json", False)
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, args.task_id)
+        if not task:
+            return _err(f"no such task: {args.task_id}")
+        comments = kb.list_comments(conn, args.task_id)
+        events = kb.list_events(conn, args.task_id)
+        parents = kb.parent_ids(conn, args.task_id)
+        children = kb.child_ids(conn, args.task_id)
+        runs = kb.list_runs(conn, args.task_id, **rsk)
+        # Workers hand off via task_runs.summary; tasks.result stays NULL unless set.
+        latest_summary = kb.latest_summary(conn, args.task_id)
+        explain = None
+        if getattr(args, "explain", False):
+            from hermes_cli import kanban_explain as ke
+
+            explain = ke.task_explain(conn, task)
+        if not want_json:
+            graph = kb.task_graph_context(conn, task.id)
+
+    if want_json:
+        _print_json(_show_json_payload(
+            task, latest_summary, parents, children, comments, events, runs, explain))
+        return 0
+    _print_show_header(task, parents=parents, children=children, events=events,
+                       runs=runs, graph=graph, explain=explain)
+    _print_show_sections(task, latest_summary, comments, events)
+    _print_show_runs(runs)
     return 0
 
 

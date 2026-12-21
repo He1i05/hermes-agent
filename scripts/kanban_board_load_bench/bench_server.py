@@ -80,11 +80,12 @@ async def main(args) -> int:
         await asyncio.sleep(0.05)
 
     loop_tid = threading.get_native_id()
-    Path(args.ready).write_text(str(loop_tid), encoding="utf-8")
+    await asyncio.to_thread(Path(args.ready).write_text, str(loop_tid), encoding="utf-8")
     # Measurement starts only when the driver says the instance is warm (it fetches /board
     # itself first when asked), so a cold first read never pollutes the steady-state numbers.
+    go_path = Path(args.go)
     go_deadline = time.time() + 300
-    while not Path(args.go).exists():
+    while not await asyncio.to_thread(go_path.exists):
         if time.time() > go_deadline:
             raise RuntimeError("driver never signalled go")
         await asyncio.sleep(0.05)
@@ -98,7 +99,7 @@ async def main(args) -> int:
     deadline = t0 + args.duration
     stop_file = Path(args.stop)
     while time.perf_counter() < deadline:
-        if stop_file.exists():
+        if await asyncio.to_thread(stop_file.exists):
             break
         await asyncio.sleep(0.2)
 
@@ -131,7 +132,7 @@ async def main(args) -> int:
         "board_cache_hits": getattr(plugin, "_BOARD_HIT_COUNT", None),
         "board_reads": len(getattr(plugin, "_test_board_reads", []) or []) or None,
     }
-    Path(args.out).write_text(json.dumps(results, indent=2), encoding="utf-8")
+    await asyncio.to_thread(Path(args.out).write_text, json.dumps(results, indent=2), encoding="utf-8")
     print(json.dumps(results, indent=2))
     return 0
 
