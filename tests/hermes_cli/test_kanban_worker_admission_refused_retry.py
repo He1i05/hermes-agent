@@ -14,10 +14,13 @@ parking it as an unexplained ``execution unknown``.
 import asyncio
 import contextlib
 import json
+from pathlib import Path
 
 import pytest
 from websockets.protocol import State
 
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_worker_client
 from hermes_cli.gateway_client import GatewayClient
 
@@ -142,12 +145,40 @@ def test_a_permission_refusal_is_never_retried(owner_connect, ladder, tmp_path):
     assert ladder == []
 
 
-def test_stale_owner_discovery_refusal_waits_instead_of_exiting(monkeypatch, ladder, tmp_path, capsys):
+@pytest.fixture
+def claimed_board(tmp_path, monkeypatch):
+    """A real board with one claimed run for this worker to adopt its pid on.
+
+    ``_submit`` registers the worker on the board (``_register_worker``) before it
+    contacts the owner, and that step resolves ``HERMES_KANBAN_DB`` strictly: a worker
+    must never fabricate an empty board at a missing path (an sqlite connect there
+    would succeed, ``adopt_worker_pid`` would then call the run "reclaimed", and the
+    worker would exit 0 with no trailer while the real queue never heard of it).
+    Drives ``_submit`` end to end through a board that exists.
+    """
+    for key in ("HERMES_HOME", "HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD",
+                "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK"):
+        monkeypatch.delenv(key, raising=False)
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    db_path = kb.init_db()
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="stale owner discovery", assignee="default")
+        claimed = kb.claim_task(conn, tid, ttl_seconds=60)
+    assert claimed is not None
+    return claimed, db_path
+
+
+def test_stale_owner_discovery_refusal_waits_instead_of_exiting(claimed_board, monkeypatch, ladder, capsys):
     """``Gateway inaccessible: service_manager_unavailable`` is the host's owner unit mid-restart,
     not the card's failure: the worker stays inside its owner wait (the same doctrine that makes a
     draining owner waitable) instead of printing ``Kanban owner refused`` and exiting rc 1."""
     from hermes_cli.gateway_client import GatewayUnavailableError
 
+    claimed, db_path = claimed_board
     owner = _Owner(refusals=0)
     attempts = []
 
@@ -161,9 +192,10 @@ def test_stale_owner_discovery_refusal_waits_instead_of_exiting(monkeypatch, lad
             yield client
 
     monkeypatch.setattr('hermes_cli.gateway_client.connect_gateway', lambda *a, **k: _client())
-    for key, value in (('HERMES_KANBAN_BOARD', 'b'), ('HERMES_KANBAN_TASK', 't1'),
-                       ('HERMES_KANBAN_RUN_ID', '1'), ('HERMES_KANBAN_CLAIM_LOCK', 'lock'),
-                       ('HERMES_KANBAN_DB', str(tmp_path / 'kanban.db'))):
+    for key, value in (('HERMES_KANBAN_BOARD', 'default'), ('HERMES_KANBAN_TASK', claimed.id),
+                       ('HERMES_KANBAN_RUN_ID', str(claimed.current_run_id)),
+                       ('HERMES_KANBAN_CLAIM_LOCK', claimed.claim_lock),
+                       ('HERMES_KANBAN_DB', str(db_path))):
         monkeypatch.setenv(key, value)
 
     rc = kanban_worker_client._submit()
