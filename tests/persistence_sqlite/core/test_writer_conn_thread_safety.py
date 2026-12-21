@@ -29,10 +29,9 @@ import pytest
 
 from persistence.sqlite import _schema
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store.activity import clear_session_activity_labels
 from persistence.sqlite.conversation._store.messages import append_message, append_messages_batch, get_messages
-from persistence.sqlite.conversation._store.sessions import (
-    clear_session_activity_labels, create_session, get_session,
-)
+from persistence.sqlite.conversation._store.sessions import create_session, get_session
 from tests.persistence_sqlite.core._lent_store import lent_store
 
 

@@ -85,14 +85,17 @@ def describe_site(site) -> str:
 
 
 @contextmanager
-def writer_mutex_until(lock, deadline, *, db=None, site=None):
+def writer_mutex_until(lock, deadline, *, db=None, site=None, warn_on_timeout: bool = True):
     """Do not let an observation or lease renewal queue forever behind another writer.
 
     With ``db``, the holder (thread name, write callback, acquire time) is recorded on
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
-    recorded: no SQL, parameters or frame locals."""
+    recorded: no SQL, parameters or frame locals. ``warn_on_timeout=False`` is for a waiter that
+    defers a refused write instead of failing it (a deferred activity stamp): it must not emit
+    the holder WARNING for a write it is handing to the next transaction anyway.
+    """
     if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
-        if db is not None:
+        if db is not None and warn_on_timeout:
             _log_writer_owner(db, site)
         raise WriterMutexTimeout(
             "database is locked (in-process state.db writer mutex exceeded write patience)"

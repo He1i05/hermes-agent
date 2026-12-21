@@ -21,7 +21,8 @@ from persistence.sqlite._state.errors import classify_persistence_error
 from persistence.sqlite._state.write import WriterMutexTimeout
 from storage_errors import is_sqlite_lock_error
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session, get_session, touch_session_activity
+from persistence.sqlite.conversation._store.activity import touch_session_activity
+from persistence.sqlite.conversation._store.sessions import create_session, get_session
 from tests.waiting import wait_until
 
 
@@ -56,19 +57,14 @@ def _refresh_shaped_write(db):
     )
 
 
-@pytest.mark.parametrize("operation", ["activity", "lease"])
-def test_write_patience_bounds_local_mutex_wait(db, operation):
-    entered = threading.Event()
-    done = threading.Event()
+def test_lease_shaped_write_refuses_within_patience(db):
+    """A lease refresh is a correctness boundary: it still refuses (never lands stale) within patience."""
     errors = []
+    done = threading.Event()
 
     def write():
-        entered.set()
         try:
-            if operation == "activity":
-                touch_session_activity(db, "owned", 123.0, description="receiving stream response")
-            else:
-                _refresh_shaped_write(db)
+            _refresh_shaped_write(db)
         except Exception as exc:
             errors.append(exc)
         finally:
@@ -78,13 +74,12 @@ def test_write_patience_bounds_local_mutex_wait(db, operation):
     worker = threading.Thread(target=write, daemon=True)
     try:
         worker.start()
-        assert entered.wait(5), "writer thread never started"
         completed_while_mutex_held = done.wait(2)
     finally:
         db._lock.release()
         worker.join(5)
     assert not worker.is_alive(), "test writer did not settle after releasing the mutex"
-    assert completed_while_mutex_held, "observation/lease write ignored its patience while the Python mutex stayed held"
+    assert completed_while_mutex_held, "lease write ignored its patience while the Python mutex stayed held"
     assert len(errors) == 1 and isinstance(errors[0], sqlite3.OperationalError)
     assert "locked" in str(errors[0]).lower()
 

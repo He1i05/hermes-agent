@@ -19,10 +19,9 @@ from persistence.sqlite.conversation._store.messages import (
     append_message, get_ancestor_display_prefix, get_messages, get_messages_around, get_messages_as_conversation,
     get_resume_conversations,
 )
+from persistence.sqlite.conversation._store.activity import clear_session_activity_labels
 from persistence.sqlite.conversation._store.search import get_anchored_view, search_messages
-from persistence.sqlite.conversation._store.sessions import (
-    clear_session_activity_labels, create_session, end_session, get_session,
-)
+from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
 from tests.persistence_sqlite.core._lent_store import lent_store
 
 
