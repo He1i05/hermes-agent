@@ -332,7 +332,7 @@ def _classify_dead_worker(
         # exit summary would otherwise be mistaken for this one (and whose prose would surface
         # on the board as if this worker had said it). No attributable run block -> the bounded
         # tail, exactly what the diagnostic read before.
-        source = _run_scoped_log_segment(log_text)
+        source = _kbd._run_scoped_log_segment(log_text)
         if source is None and log_text:
             source = log_text[-_WORKER_OUTPUT_TAIL_BYTES:]
         worker_output = _kbd._worker_final_output(task_id, board=board, log_text=source)
@@ -372,10 +372,10 @@ def _classify_clean_exit(
     into a proven-exhausted provider. ``rate_limited`` takes the cooldown and hands the evidence
     to the retry worker through metadata instead.
     """
-    segment = _run_scoped_log_segment(log_text)
+    segment = _kbd._run_scoped_log_segment(log_text)
     if segment is not None and _PROVIDER_WALL_RE.search(segment):
         payload: dict = {"pid": pid, "claimer": claimer, "exit_code": code}
-        evidence = _workspace_evidence(workspace_path, workspace_kind, run_started_at)
+        evidence = _kbd._workspace_evidence(workspace_path, workspace_kind, run_started_at)
         if evidence:
             payload["evidence"] = evidence
         return _DeadWorker(
@@ -385,7 +385,7 @@ def _classify_clean_exit(
             "rate_limited", payload, rate_limited=True, evidence=evidence,
         )
     if segment is not None:
-        evidence = _workspace_evidence(workspace_path, workspace_kind, run_started_at)
+        evidence = _kbd._workspace_evidence(workspace_path, workspace_kind, run_started_at)
         if evidence:
             return _DeadWorker(
                 "clean_exit", code, _work_present_error(evidence), "work_present",

@@ -3254,6 +3254,7 @@ def _run_one_job_body(
         if not _book_failed_fire(
             e, job=job, execution_id=execution_id, fire_owner=fire_owner,
             adapters=adapters, loop=loop, delivery_attempted=delivery_attempted,
+            delivery_error=delivery_error,
             claim_lost=_fire_claim_ownership_lost, execution_token=execution_token,
         ):
             raise
@@ -3282,6 +3283,7 @@ def _book_failed_fire(
     adapters,
     loop,
     delivery_attempted: bool,
+    delivery_error: Optional[str],
     claim_lost: Callable[[], bool],
     execution_token: Optional[object],
 ) -> bool:

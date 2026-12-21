@@ -195,14 +195,17 @@ def _hermes_code_checkout() -> Optional[Path]:
     tried too. Best effort: no candidate ⇒ ``None``.
     """
     try:
-        from hermes_constants import get_hermes_home
+        from hermes_constants import get_default_hermes_root, get_hermes_home
         home = Path(get_hermes_home()).expanduser()
+        default_home = Path(get_default_hermes_root()).expanduser()
     except (ImportError, OSError, RuntimeError):
+        # health: allow HX001 -- fallback when hermes_constants cannot be imported
         home = Path.home() / ".hermes"
+        default_home = home
     candidates = [home / "hermes-agent"]
     if home.parent.name == "profiles":
         candidates.append(home.parent.parent / "hermes-agent")
-    candidates.append(Path.home() / ".hermes" / "hermes-agent")
+    candidates.append(default_home / "hermes-agent")
     seen: set[str] = set()
     for candidate in candidates:
         key = str(candidate.resolve(strict=False))
