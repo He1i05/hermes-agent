@@ -1157,7 +1157,7 @@ class SessionRepository(Protocol):
         description: Optional[str] = None,
         provenance: Optional[str] = None,
     ) -> None:
-        """Stamp ``last_activity_at`` (default now) with its labels when it is newer than the stored stamp. Waits at most the activity patience (``StoreContention``)."""
+        """Stamp ``last_activity_at`` (default now) with its labels when it is newer than the stored stamp. Waits at most the activity patience; a stamp a busy writer refuses inside that budget is deferred to the next write transaction instead of raising."""
         ...
 
     def clear_activity_labels(self, session_id: SessionId) -> None:

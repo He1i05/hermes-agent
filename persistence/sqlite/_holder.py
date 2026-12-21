@@ -54,6 +54,7 @@ from persistence.sqlite._state.readpool import (
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
+from persistence.sqlite._state.activity import PendingActivity
 from persistence.sqlite._state.write import WriterMutexTimeout, read_site, write_site, writer_mutex_until
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
@@ -444,6 +445,8 @@ class StoreHolder:
         self._token_writer_thread: Optional[threading.Thread] = None
         self._token_writer_stop = self._token_writer_busy = False
         self._token_atexit_hook: Optional[Callable[[], None]] = None
+        # Activity stamps a short-patience heartbeat could not write (see _state.activity).
+        self._pending_activity = PendingActivity()
         # Opened via persistence.sqlite._registry.acquire(): close() releases a refcount instead.
         # Set True when this instance is opened via persistence.sqlite._registry.acquire(). Makes close() a no-op so the
         # registry (not individual callers) controls the connection lifecycle (#90837).
@@ -1007,12 +1010,16 @@ class StoreHolder:
 
     def _execute_write(  # health: allow CC -- lock retry, rollback and repair share one deadline
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
+        warn_on_timeout: bool = True,
     ) -> T:
         """Run *fn(conn)* inside BEGIN IMMEDIATE with jittered lock retry; commit
         is handled here (callers must not commit). Returns *fn*'s result.
         BEGIN IMMEDIATE takes the WAL write lock up front so contention surfaces
         immediately; on locked/busy the Python lock is released, a jitter slept,
-        and the WHOLE callback retried — *fn* must stay idempotent under retry."""
+        and the WHOLE callback retried — *fn* must stay idempotent under retry.
+        Deferred observation-only activity stamps drain inside this transaction first (so a
+        callback that clears labels sees them). ``warn_on_timeout=False`` keeps a caller that
+        defers a refused write (see ``touch_session_activity``) out of the holder WARNING."""
         check_storage_io("write")
         self._log_reopen_notice("write")
         if patience_s is None:
@@ -1040,15 +1047,19 @@ class StoreHolder:
             # stable post-close state (identity cleared → adopt / reopen path).
             fn_started = False
             try:
-                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
+                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn),
+                                        warn_on_timeout=warn_on_timeout):
                     self._raise_if_db_replaced()
                     conn = self._conn if self._conn is not None else self._reopen_after_close_locked(context="write")
                     conn.execute("BEGIN IMMEDIATE")
+                    drained: dict = {}
                     try:
+                        drained = self._pending_activity.drain_into(conn) if self._pending_activity else {}
                         fn_started = True
                         result = fn(conn)
                         conn.commit()
                     except BaseException:
+                        self._pending_activity.restore(drained)
                         try:
                             conn.rollback()
                         except Exception:  # health: allow BLE001 S110 -- a failed rollback must not hide the error re-raised
@@ -1130,11 +1141,12 @@ class StoreHolder:
 
     def _write_sql(
         self, sql: str, params: Any = (), *, many: bool = False, patience_s: Optional[float] = None,
+        warn_on_timeout: bool = True,
     ) -> None:
         """Run one INSERT/UPDATE/DELETE through ``_execute_write``."""
         def _do(conn):
             (conn.executemany if many else conn.execute)(sql, params)
-        self._execute_write(_do, patience_s=patience_s)
+        self._execute_write(_do, patience_s=patience_s, warn_on_timeout=warn_on_timeout)
 
     def _write_rowcount(self, sql: str, params: Any = (), *, patience_s: Optional[float] = None) -> int:
         """Run one UPDATE/DELETE through ``_execute_write``; return rows changed
@@ -1613,6 +1625,12 @@ class StoreHolder:
         hook, self._token_atexit_hook = self._token_atexit_hook, None
         if hook is not None:
             atexit.unregister(hook)
+        if not self.read_only and self._pending_activity and self._conn is not None:
+            # A deferred activity stamp is observation-only: best effort before the connection goes.
+            try:
+                self._execute_write(lambda conn: None)
+            except Exception as exc:  # health: allow BLE001 -- close() must not fail on an observation-only stamp
+                logger.debug("pending session-activity stamp not applied at close: %s", exc)
         # Closed flag first: an in-flight reader then closes its own connection.
         with self._read_conns_lock:
             self._read_conns_closed = True
