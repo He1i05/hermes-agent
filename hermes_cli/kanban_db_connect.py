@@ -1039,6 +1039,18 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     # Build after the legacy event-table rebuild so upgrades keep this index too.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_events_non_heartbeat "
                  "ON task_events(task_id, id) WHERE kind != 'heartbeat'")
+    # Payload-watermark index for kanban_explain._graph_event_id: the explain memo
+    # watermark is MAX(id) over the kinds that can change a payload, and without an
+    # index that MAX(id) walks every trailing heartbeat row on each board read
+    # (5 000 heartbeats = ~55 000 SQLite VM steps). Partial (inert kinds excluded)
+    # so a busy board's index stays small; built from the SAME denylist the query
+    # spells as literals — SQLite matches a partial index only when the query's
+    # WHERE clause is the index's WHERE clause, so neither side may drift.
+    from hermes_cli.kanban_explain import _PAYLOAD_INERT_EVENT_KINDS
+
+    kinds = ", ".join("'" + k.replace("'", "''") + "'" for k in _PAYLOAD_INERT_EVENT_KINDS)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_payload_watermark "
+                 f"ON task_events(id) WHERE kind NOT IN ({kinds})")
 
 
 def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
