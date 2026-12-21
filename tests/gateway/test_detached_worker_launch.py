@@ -116,12 +116,35 @@ def test_scoped_worker_env_adds_only_the_bus_to_the_profile_env(system_service_g
 
 
 @pytest.mark.platforms('linux')
+@pytest.mark.asyncio
+async def test_scoped_worker_without_detached_workers_opt_in_still_gets_its_own_scope(
+        system_service_gateway):
+    """A kanban/managed turn without ``gateway.detached_workers`` still runs in its own transient
+    scope: the unit's CPU accounting then excludes the worker and its test/lint children, and a
+    gateway restart's cgroup kill does not stop work the gateway is no longer running. The hand-off
+    listener stays opt-in: the worker is not detachable without the config."""
+    policy = SimpleNamespace(config=lambda: {'gateway': {}})
+    spawned = await managed._spawn_registered_worker(_owner(), SimpleNamespace(session_id='s'),
+                                                     {'admission_id': 'b' * 32, 'generation': 1}, policy)
+    assert spawned is not None
+    worker, process = spawned[:2]
+    try:
+        hello = await worker.next_frame(30, ack=0)
+        assert hello['type'] == 'hello' and hello['pid'] == process.pid
+        assert system_service_gateway.seen.read_text() == system_service_gateway.bus
+        assert spawned[2:] == (False,)
+    finally:
+        await asyncio.to_thread(worker.close)
+
+
+@pytest.mark.platforms('linux')
 def test_unscoped_worker_keeps_its_env(monkeypatch):
-    """Without opt-in, or outside a supervised gateway (detachable by its own session), the env is ``_worker_env``'s."""
+    """Outside a supervised gateway (or with no opt-in) the env is ``_worker_env``'s; a
+    non-detachable worker still keeps the ordinary argv."""
     monkeypatch.setattr(managed, '_worker_env', lambda authority: None)
+    monkeypatch.delenv('INVOCATION_ID', raising=False)
     assert managed._worker_launch(_owner(), {'admission_id': 'a' * 32}, None) == (
         [managed.sys.executable, '-m', 'agent.managed_worker'], None, False)
-    monkeypatch.delenv('INVOCATION_ID', raising=False)
     assert managed._worker_launch(_owner(), {'admission_id': 'a' * 32}, DETACHED) == (
         [managed.sys.executable, '-m', 'agent.managed_worker'], None, True)
 
@@ -261,7 +284,7 @@ def test_degraded_scope_warning_names_the_managed_worker_consequence(monkeypatch
     with caplog.at_level(logging.WARNING, logger=systemd_scope.logger.name):
         assert managed._worker_launch(_owner(), {'admission_id': 'a' * 32}, DETACHED)[2] is False
     warned = [record.getMessage() for record in caplog.records]
-    assert len(warned) == 1 and 'gateway.detached_workers is off' in warned[0] and 'cron' not in warned[0]
+    assert len(warned) == 1 and 'run inside the gateway unit' in warned[0] and 'cron' not in warned[0]
 
 
 # Reads nothing until told to (a worker that stopped reading its controls), then everything to EOF.
