@@ -2623,7 +2623,8 @@ def _execution_identity_kwargs(job: dict) -> dict:
         from cron.retry_interrupted import dispatch_identity
 
         attempt, retry_of = dispatch_identity(job)
-    except Exception:
+    except Exception:  # a planner bug must not block dispatch
+        logger.debug("Execution identity unavailable", exc_info=True)
         return {}
     return {"attempt": attempt, "retry_of": retry_of} if (attempt > 1 or retry_of) else {}
 
@@ -3324,7 +3325,8 @@ def _run_one_job_body(
                 retry_intent = retry_intent_for(
                     job, execution_id=execution_id, outcome_class="interrupted")
             except Exception as retry_err:  # never let retry planning block the terminal write
-                logger.debug("Retry planning skipped for job %s: %s", job["id"], retry_err)
+                logger.debug("Retry planning skipped for job %s: %s", job["id"], retry_err,
+                             exc_info=True)
         try:
             finish_execution(
                 execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome,

@@ -37,7 +37,7 @@ def finish_interrupted_run(job, execution_id, delivery_error):
 
         retry_intent = retry_intent_for(job, execution_id=execution_id, outcome_class="interrupted")
     except Exception as exc:  # best effort: a retry-planning bug must not block the terminal write
-        logger.debug('Retry planning skipped for interrupted job %s: %s', job['id'], exc)
+        logger.debug('Retry planning skipped for interrupted job %s: %s', job['id'], exc, exc_info=True)
     scheduler.finish_execution(execution_id, success=False,
                                error='Interrupted by gateway shutdown before terminal completion.',
                                outcome_class="interrupted", retry_intent=retry_intent)

@@ -866,7 +866,7 @@ def _rule_infrastructure_parked(task, events, runs, now, cfg) -> list[Diagnostic
     if cfg.get("_abandon_root_of"):
         try:
             root = cfg["_abandon_root_of"](task_id)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- a diagnostic rule must never fail the board read
             root = None
     actions = [
         DiagnosticAction(kind="cli_hint", label="See the full explanation",

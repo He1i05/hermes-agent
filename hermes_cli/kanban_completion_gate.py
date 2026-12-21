@@ -161,7 +161,7 @@ def configured_mode() -> str:
         from hermes_cli.config import load_config_readonly
 
         cfg = load_config_readonly()
-    except Exception:
+    except Exception:  # health: allow BLE001 -- an unreadable config must fall through to off, never refuse a completion
         return DEFAULT_MODE
     kanban = cfg.get("kanban") if isinstance(cfg, Mapping) else None
     if not isinstance(kanban, Mapping):
@@ -176,7 +176,7 @@ def reset_mode_cache() -> None:
 
         _config._LOAD_CONFIG_CACHE.clear()
         _config._RAW_CONFIG_CACHE.clear()
-    except Exception:
+    except (ImportError, AttributeError):
         pass
 
 
@@ -231,7 +231,7 @@ def _git(repo: str, *args: str) -> tuple[int, str]:
             env=_git_env(),
             check=False,
         )
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return 1, ""
     return proc.returncode, proc.stdout.strip()
 
@@ -524,13 +524,13 @@ def gate_completion(
                 metadata=metadata,
                 mode=mode,
             )
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- an evaluation failure is recorded on the decision, never raised
             decision = GateDecision(
                 mode=mode, evaluated=False, error=f"{type(exc).__name__}: {exc}"[:300]
             )
         _record(conn, task_id, decision)
         return decision
-    except Exception:
+    except Exception:  # health: allow BLE001 -- the shadow completion hook must never raise into completion
         return None
 
 
@@ -545,5 +545,5 @@ def _record(conn, task_id: str, decision: GateDecision) -> None:
 
         with _kb.write_txn(conn):
             _kb._append_event(conn, task_id, kind, payload)
-    except Exception:
+    except Exception:  # health: allow BLE001 S110 -- the shadow record must never block a completion
         pass

@@ -156,14 +156,14 @@ def _main_repo_root(path: Optional[Path]) -> Optional[Path]:
         if top is None:
             return None
         common = _git_common_dir(path)
-    except Exception:
+    except (OSError, RuntimeError, ValueError):
         return None
     if common is not None:
         candidate = common.parent if common.name == ".git" else common
         try:
             if (candidate / ".git").exists():
                 return candidate.resolve()
-        except Exception:
+        except (OSError, RuntimeError):
             pass
     return top
 
@@ -182,7 +182,7 @@ def _is_hermes_state_root(path: Path) -> bool:
         from hermes_constants import get_hermes_home
         home = Path(get_hermes_home()).expanduser().resolve(strict=False)
         resolved = Path(path).expanduser().resolve(strict=False)
-    except Exception:
+    except (ImportError, OSError, RuntimeError):
         return False
     return resolved == home or home.is_relative_to(resolved)
 
@@ -197,7 +197,7 @@ def _hermes_code_checkout() -> Optional[Path]:
     try:
         from hermes_constants import get_hermes_home
         home = Path(get_hermes_home()).expanduser()
-    except Exception:
+    except (ImportError, OSError, RuntimeError):
         home = Path.home() / ".hermes"
     candidates = [home / "hermes-agent"]
     if home.parent.name == "profiles":

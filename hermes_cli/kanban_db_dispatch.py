@@ -1649,7 +1649,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             log_text = _kb.read_worker_log(
                 cand.task_id, tail_bytes=_RUN_SEGMENT_TAIL_BYTES, board=board,
             )
-        except Exception:
+        except (OSError, RuntimeError, ValueError):
             log_text = None
         dead = _classify_dead_worker(
             cand.pid, cand.claim_lock, cand.exit_code, task_id=cand.task_id, board=board,

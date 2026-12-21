@@ -386,7 +386,7 @@ def resolve_failure_limit(
             pass
     try:
         from hermes_cli.kanban_db_dispatch import DEFAULT_FAILURE_LIMIT as _default
-    except Exception:  # pragma: no cover - import-order only (circular at load)
+    except ImportError:  # pragma: no cover - import-order only (circular at load)
         _default = 2
     return int(_default), "default"
 
@@ -2935,7 +2935,7 @@ def _gate_completion_evidence(
     """
     try:
         from hermes_cli.kanban_completion_gate import gate_completion
-    except Exception:  # pragma: no cover - a missing module must not wedge a completion
+    except ImportError:  # pragma: no cover - a missing module must not wedge a completion
         return
     gate_completion(conn, task_id, result=result, summary=summary, metadata=metadata)
 

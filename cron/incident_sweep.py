@@ -69,7 +69,7 @@ def _normalized(value: Any) -> str:
         from cron.scheduler_delivery import _normalize_deliver_value
 
         lane = str(_normalize_deliver_value(lane) or "").strip()
-    except Exception:  # a normalization bug must not hide the operator's lane
+    except (ImportError, TypeError, ValueError, AttributeError):  # a normalization bug must not hide the operator's lane
         pass
     return "" if lane.lower() in _UNUSABLE_LANES else lane
 
@@ -82,7 +82,7 @@ def configured_lane() -> str:
         cfg = load_config() or {}
         cron_cfg = cfg.get("cron") if isinstance(cfg, dict) else None
         value = cron_cfg.get(CONFIG_KEY) if isinstance(cron_cfg, dict) else None
-    except Exception:
+    except Exception:  # health: allow BLE001 -- a malformed or unreadable config must fall back to no configured lane, never abort a sweep
         return ""
     return _normalized(value)
 
@@ -113,7 +113,7 @@ def _ledger_missing() -> bool:
         from cron import incidents
 
         return not incidents._db_path().exists()
-    except Exception:
+    except (ImportError, OSError):
         return False
 
 
@@ -153,7 +153,7 @@ def _load_job(job_id: str) -> dict[str, Any]:
 
         return get_job(job_id) or {}
     except Exception as exc:
-        logger.debug("Incident sweep: job %s unavailable: %s", job_id, exc)
+        logger.debug("Incident sweep: job %s unavailable: %s", job_id, exc, exc_info=True)
         return {}
 
 
@@ -175,7 +175,7 @@ def _deliver_via_scheduler(
             synthetic, text, adapters=adapters, loop=loop, for_failure=True
         )
     except Exception as exc:  # a delivery exception is a failed attempt, not a sweep crash
-        logger.warning("Incident sweep delivery raised: %s", exc)
+        logger.warning("Incident sweep delivery raised: %s", exc, exc_info=True)
         return str(exc)
     if not error and synthetic.get("_notification_all_targets_suppressed"):
         # Every target hid the notice (the destination profile mutes warning notifications). That
@@ -250,7 +250,7 @@ def _home_key() -> str:
         from hermes_constants import get_hermes_home, hermes_home_key
 
         return hermes_home_key(get_hermes_home())
-    except Exception:
+    except (ImportError, OSError, RuntimeError, TypeError):
         return ""
 
 
@@ -346,5 +346,5 @@ def run(
                 job_lookup=job_lookup,
             )
         except Exception as exc:
-            logger.warning("Incident sweep failed: %s", exc)
+            logger.warning("Incident sweep failed: %s", exc, exc_info=True)
             return {"error": str(exc)}

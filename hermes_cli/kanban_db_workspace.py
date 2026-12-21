@@ -453,7 +453,7 @@ def worktree_preserve_reason(path: str) -> Optional[str]:
             _worktree_has_unpushed_commits,
             _worktree_is_dirty,
         )
-    except Exception:
+    except ImportError:
         return "CLI safety predicates unavailable"
     try:
         wp = Path(path).expanduser()
@@ -469,7 +469,7 @@ def worktree_preserve_reason(path: str) -> Optional[str]:
             return "dirty tree"
         if _worktree_has_unpushed_commits(str(wp)):
             return "unpushed commits"
-    except Exception:
+    except Exception:  # health: allow BLE001 -- every doubt fails safe toward preserving the worktree
         return "safety predicates failed"
     return None
 

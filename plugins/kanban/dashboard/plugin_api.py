@@ -493,7 +493,7 @@ def _board_watermark(board: Optional[str]) -> Optional[int]:
         with closing(kbc.connect(board=board)) as conn:
             row = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events").fetchone()
     except Exception as exc:
-        log.debug("board watermark probe failed for %r: %s", board, exc)
+        log.debug("board watermark probe failed for %r: %s", board, exc, exc_info=True)
         return None
     return int(row[0]) if row is not None else None
 

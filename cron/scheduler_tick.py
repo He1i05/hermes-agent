@@ -109,7 +109,7 @@ def _plan_pending_retries(_sched) -> None:
             _sched.logger.info(
                 "Scheduled %d interrupted-run retr%s", planned, "y" if planned == 1 else "ies")
     except Exception as exc:  # a planner failure must never break the tick
-        _sched.logger.debug("Interrupted-run retry planning failed: %s", exc)
+        _sched.logger.debug("Interrupted-run retry planning failed: %s", exc, exc_info=True)
 
 
 def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:

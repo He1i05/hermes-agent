@@ -338,7 +338,7 @@ def _status_scope_key() -> str:
     task-local HERMES_HOME override, so each home needs its own cache slot (never cross-served)."""
     try:
         return str(get_hermes_home())
-    except Exception:  # an unreadable home still gets a (shared) slot instead of raising
+    except (OSError, RuntimeError):  # an unreadable home still gets a (shared) slot instead of raising
         return ""
 
 

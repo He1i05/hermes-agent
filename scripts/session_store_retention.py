@@ -79,7 +79,7 @@ def _setup_logging(home: Path) -> None:
         from hermes_logging import setup_logging
 
         setup_logging(hermes_home=home)
-    except Exception:  # health: allow BLE001 -- logging setup is never fatal to a retention run
+    except Exception:  # health: allow BLE001 S110 -- logging setup is never fatal to a retention run
         pass
 
 

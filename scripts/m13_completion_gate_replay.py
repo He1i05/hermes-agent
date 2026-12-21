@@ -104,7 +104,7 @@ def _load(conn, days: int) -> list[dict]:
         summary, raw_metadata = _latest_run(conn, row["id"])
         try:
             metadata = json.loads(raw_metadata) if raw_metadata else {}
-        except Exception:
+        except (TypeError, ValueError):
             metadata = {}
         cards.append(
             {
@@ -205,7 +205,7 @@ def _host_attribution(cards: list[dict], repos: list[str]) -> dict:
             return subprocess.run(
                 ["git", "-C", repo, *args], capture_output=True, text=True, timeout=8, check=False
             )
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             class _Failed:
                 returncode = 1
             return _Failed()  # type: ignore[return-value]

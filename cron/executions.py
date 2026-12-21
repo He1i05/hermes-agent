@@ -409,7 +409,7 @@ def _machine_scope_id() -> str:
                 import socket
 
                 _MACHINE_SCOPE_CACHE = socket.gethostname()
-            except Exception:
+            except (ImportError, OSError):
                 _MACHINE_SCOPE_CACHE = ""
     return _MACHINE_SCOPE_CACHE
 
@@ -994,7 +994,7 @@ def _pid_absent(pid: int) -> bool:
         from gateway.status import _pid_exists
 
         return not _pid_exists(pid)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- an unreadable liveness probe must never be read as pid-absent
         return False
 
 
@@ -1074,7 +1074,8 @@ def recover_interrupted_executions() -> int:
                 )
             except Exception as retry_exc:  # a planner bug must never block the sweep
                 logger.debug(
-                    "Cron execution %s: retry planning skipped (%s)", row["id"], retry_exc)
+                    "Cron execution %s: retry planning skipped (%s)", row["id"], retry_exc,
+                    exc_info=True)
             decisions.append((dict(row), _OWNER_GONE_REASON, "owner_gone", retry_intent))
             continue
         if owner_live:
