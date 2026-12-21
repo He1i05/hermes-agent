@@ -323,6 +323,47 @@ class TestPeriodicCheckpointLeavesTheWriterPath:
             "the periodic checkpoint must not run on the writer connection"
         )
 
+    def test_periodic_checkpoint_gate_never_takes_the_writer_mutex(self, db, monkeypatch):
+        """The periodic gate must not acquire ``_lock`` at all — not even paired.
+
+        Regression for the #37 hand-merge: the gate acquired the writer mutex and returned
+        on three paths (missing WAL sidecar, below the size floor, after the checkpoint)
+        without releasing it, so the 50th write left the mutex held and deadlocked the next
+        writer and ``close()``. A plain try/finally is not the fix either: it would hold the
+        writer mutex for the whole checkpoint — the StoreContention (2026-12-01..04) this
+        dedicated connection exists to remove.
+        """
+        db._execute_write(lambda conn: conn.execute(
+            "INSERT INTO sessions (id, source, started_at) VALUES (?, ?, ?)",
+            ("gate-probe", "test", time.time()),
+        ))
+        monkeypatch.setattr(type(db), "_CHECKPOINT_MIN_WAL_BYTES", 1)
+        db._last_checkpoint_at = 0.0
+        entered, release = threading.Event(), threading.Event()
+        checkpoint_conn = sqlite3.connect(db.db_path, check_same_thread=False)
+        monkeypatch.setattr(
+            db, "_open_checkpoint_conn",
+            lambda: BlockingCheckpointConnection(checkpoint_conn, entered, release),
+            raising=False,
+        )
+
+        gate = threading.Thread(target=db._maybe_wal_checkpoint, daemon=True)
+        gate.start()
+        try:
+            assert entered.wait(10), "the periodic checkpoint never started"
+            acquired = db._lock.acquire(timeout=2.0)
+            try:
+                assert acquired, "the periodic checkpoint gate held the writer mutex"
+            finally:
+                if acquired:
+                    db._lock.release()
+        finally:
+            release.set()
+            gate.join(10)
+            checkpoint_conn.close()
+        assert not gate.is_alive()
+        assert not db._lock.locked(), "the periodic checkpoint gate leaked the writer mutex"
+
     def test_close_waits_for_an_in_flight_checkpoint(self, db, monkeypatch):
         """close() must not unlink the WAL under a checkpoint (#102827)."""
         entered, release = threading.Event(), threading.Event()
