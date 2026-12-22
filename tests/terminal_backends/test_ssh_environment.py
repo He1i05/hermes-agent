@@ -265,6 +265,26 @@ class TestTerminalToolConfig:
         assert manager.sync_back.called is sync
         assert resolver.called is forward
 
+    def test_new_ssh_keys_default_empty(self, monkeypatch):
+        """Stage 2 keys stay off/empty by default so existing profiles are byte-identical."""
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+        from tools.terminal_tool import _get_env_config
+
+        terminal = DEFAULT_CONFIG["terminal"]
+        assert terminal["ssh_sync_files"] is True
+        assert terminal["ssh_passthrough_env"] is True
+        assert terminal["ssh_remote_workspace_root"] == ""
+        assert terminal["ssh_unreachable_fallback"] == ""
+
+        monkeypatch.delenv("TERMINAL_SSH_REMOTE_WORKSPACE_ROOT", raising=False)
+        monkeypatch.delenv("TERMINAL_SSH_UNREACHABLE_FALLBACK", raising=False)
+        monkeypatch.setenv("TERMINAL_ENV", "ssh")
+        monkeypatch.setenv("TERMINAL_SSH_HOST", "example.invalid")
+        monkeypatch.setenv("TERMINAL_SSH_USER", "alice")
+        config = _get_env_config()
+        assert config["ssh_remote_workspace_root"] == ""
+        assert config["ssh_unreachable_fallback"] == ""
+
     def test_ssh_persistent_respects_config(self, monkeypatch):
         """TERMINAL_PERSISTENT_SHELL=false disables SSH persistent by default."""
         monkeypatch.delenv("TERMINAL_SSH_PERSISTENT", raising=False)

@@ -79,6 +79,12 @@ def build_kanban_policy(connection, params, config):
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise AuthorityRefusal('stale_kanban_claim', field='owner_admitted',
                                        detail='marker names another request')
+            # The dispatcher's pre-spawn ssh health check records this run's local-fallback decision
+            # on the attempt itself; the worker client cannot carry it in its env (it strips every
+            # HERMES_KANBAN_* var before the owner RPC), so it rides the policy into bind_worker_context.
+            fallback_backend = 'local' if conn.execute(
+                "SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='ssh_fallback_local' LIMIT 1",
+                (task.id, task.current_run_id)).fetchone() else None
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
@@ -100,6 +106,8 @@ def build_kanban_policy(connection, params, config):
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
     context['db'] = str(path)
+    if fallback_backend:
+        context['fallback_backend'] = fallback_backend
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
     return replace(policy, source='kanban', platform='cli', toolsets=tuple(sorted(set(policy.toolsets) | {'kanban'})),
@@ -236,7 +244,8 @@ def bind_worker_context(frame):
         'HERMES_KANBAN_CLAIM_LOCK': context['claim_lock'], 'HERMES_KANBAN_WORKSPACE': context['workspace'],
         'HERMES_KANBAN_WORKSPACES_ROOT': context['workspaces_root'], 'HERMES_PROFILE': context['profile'],
         'HERMES_SESSION_SOURCE': 'kanban'}
-    for key, value in (('HERMES_KANBAN_BRANCH', context['branch']), ('HERMES_TENANT', context['tenant'])):
+    for key, value in (('HERMES_KANBAN_BRANCH', context['branch']), ('HERMES_TENANT', context['tenant']),
+                       ('HERMES_KANBAN_FALLBACK_BACKEND', context.get('fallback_backend'))):
         if value:
             env[key] = value
     if context['goal_mode']:

@@ -57,7 +57,8 @@ _SUPPORTED_VERCEL_RUNTIMES = ("node24", "node22", "python3.13")
 _SSH_KEYS = (("host", "ssh_host", ""), ("user", "ssh_user", ""), ("port", "ssh_port", 22),
              ("key", "ssh_key", ""), ("persistent", "ssh_persistent", True),
              ("sync_files", "ssh_sync_files", True), ("passthrough_env", "ssh_passthrough_env", True),
-             ("allow_empty_user", "ssh_allow_empty_user", False))
+             ("allow_empty_user", "ssh_allow_empty_user", False),
+             ("remote_workspace_root", "ssh_remote_workspace_root", ""))
 _RESOURCE_KEYS = (("cpu", "container_cpu", 1), ("memory", "container_memory", 5120),
                   ("disk", "container_disk", 51200), ("persistent_filesystem", "container_persistent", True))
 _CONTAINER_KEYS = (
@@ -217,7 +218,8 @@ def _build_ssh_env(*, cwd, timeout, ssh_config, probe_only=False, **_):
                            key_path=ssh_config.get("key", ""), cwd=cwd, timeout=timeout, probe_only=probe_only,
                            sync_files=ssh_config.get("sync_files", True),
                            persistent=ssh_config.get("persistent", True),
-                           passthrough_env=ssh_config.get("passthrough_env", True))
+                           passthrough_env=ssh_config.get("passthrough_env", True),
+                           remote_workspace_root=ssh_config.get("remote_workspace_root", ""))
 
 
 def _stamp_sandbox_home(env_obj, provider, cwd) -> None:
@@ -403,10 +405,22 @@ def _modal_pre(config: dict[str, Any]) -> Optional[bool]:
 
 
 def _ssh_pre(config: dict[str, Any]) -> bool:
-    if config.get("ssh_host") and config.get("ssh_user"):
-        return True
-    return _reject("the SSH host and user are not configured (TERMINAL_SSH_HOST / TERMINAL_SSH_USER); "
-                   "run `hermes setup terminal` to enter them or pick the 'local' backend")
+    if not (config.get("ssh_host") and config.get("ssh_user")):
+        return _reject("the SSH host and user are not configured (TERMINAL_SSH_HOST / TERMINAL_SSH_USER); "
+                       "run `hermes setup terminal` to enter them or pick the 'local' backend")
+    remote_root = str(config.get("ssh_remote_workspace_root") or "").strip()
+    if remote_root:
+        if config.get("ssh_sync_files", True) is not False:
+            return _reject("terminal.ssh_remote_workspace_root requires terminal.ssh_sync_files: false "
+                           "(remote workspace mapping never uploads profile files)")
+        if (not remote_root.startswith("/") or remote_root == "/"
+                or ".." in remote_root.split("/")):
+            return _reject(f"invalid terminal.ssh_remote_workspace_root {remote_root!r}: expected an "
+                           "absolute POSIX path below / without '..'")
+    fallback = str(config.get("ssh_unreachable_fallback") or "").strip().lower()
+    if fallback not in {"", "local"}:
+        return _reject(f"invalid terminal.ssh_unreachable_fallback {fallback!r}: expected '' or 'local'")
+    return True
 
 
 def _daytona_post(config: dict[str, Any]) -> bool:

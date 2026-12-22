@@ -244,6 +244,14 @@ def _check_ssh_backend(issues: list[str]) -> None:
     cmd += [f"{ssh_user}@{ssh_host}" if ssh_user else ssh_host, "echo ok"]
     _require(_run_ok(cmd, timeout=15, text=True, encoding='utf-8', errors='replace'),
              f"SSH connection to {ssh_host}", (f"SSH connection to {ssh_host}", ""), f"Check SSH configuration for {ssh_host}", issues)
+    sync_flag = (os.getenv("TERMINAL_SSH_SYNC_FILES") or "true").strip().lower()
+    if sync_flag != "false":
+        check_warn("SSH file sync enabled",
+                   "(set terminal.ssh_sync_files: false for remote worker profiles)")
+    remote_root = (os.getenv("TERMINAL_SSH_REMOTE_WORKSPACE_ROOT") or "").strip()
+    check_info(f"SSH remote workspace root: {remote_root or '(unset)'}")
+    fallback = (os.getenv("TERMINAL_SSH_UNREACHABLE_FALLBACK") or "").strip()
+    check_info(f"SSH unreachable fallback: {fallback or '(unset)'}")
 
 
 def _require(cond, ok, bad, issue: str, issues: list[str]) -> None:

@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import posixpath
 import shlex
 import shutil
 import stat
@@ -133,7 +134,7 @@ class SSHEnvironment(BaseEnvironment):
     def __init__(self, host: str, user: str, cwd: str = "~",
                  timeout: int = 60, port: int = 22, key_path: str = "",
                  probe_only: bool = False, sync_files: bool = True, persistent: bool = True,
-                 passthrough_env: bool = True):
+                 passthrough_env: bool = True, remote_workspace_root: str = ""):
         from terminal_backends.config import coerce_ssh_remote_cwd
 
         # cwd may be a raw terminal.cwd naming a directory on the machine running Hermes; coercion is
@@ -142,6 +143,15 @@ class SSHEnvironment(BaseEnvironment):
         self._passthrough_env = passthrough_env
         if not passthrough_env:
             self._profile_scoped_passthrough = False
+        self._remote_workspace_root = (remote_workspace_root or "").strip()
+        self._remote_workspace_export = ""
+        if self._remote_workspace_root:
+            root = posixpath.normpath(self._remote_workspace_root)
+            cwd_text = self.cwd if isinstance(self.cwd, str) else ""
+            if root != "/" and posixpath.isabs(cwd_text):
+                norm = posixpath.normpath(cwd_text)
+                if norm == root or norm.startswith(root + "/"):
+                    self._remote_workspace_export = cwd_text
         self.host, self.user, self.port, self.key_path = host, user, port, key_path
         self.control_dir, self._owns_control_dir = _open_control_dir()
         # Short, deterministic socket name: the path must stay under macOS's 104-byte sun_path
@@ -178,6 +188,12 @@ class SSHEnvironment(BaseEnvironment):
                 upload_fn=self._scp_upload, delete_fn=self._ssh_delete,
                 bulk_upload_fn=self._ssh_bulk_upload, bulk_download_fn=self._ssh_bulk_download)
             self._sync_manager.sync(force=True)
+        elif self._remote_workspace_export:
+            result = self._run_ssh(f"mkdir -p -- {shlex.quote(self._remote_workspace_export)}", timeout=10)
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "").strip()
+                raise _sync_error(f"remote workspace mkdir failed: {detail}",
+                                  f"SSH workspace setup on {self.host}")
         self.init_session()
 
     def _control_socket_for(self, send_env: tuple[str, ...]) -> Path:
@@ -390,7 +406,11 @@ class SSHEnvironment(BaseEnvironment):
             if getattr(self, "_passthrough_env", True) else ({}, set())
         )
         pidfile = f"{self.get_temp_dir().rstrip('/')}/.hermes-exec-{uuid.uuid4().hex}.pid"
-        script = record_exec_group(prepend_unset(cmd_string, unset_names), pidfile)
+        cmd_body = cmd_string
+        export = getattr(self, "_remote_workspace_export", "")
+        if export:
+            cmd_body = f"export HERMES_KANBAN_WORKSPACE={shlex.quote(export)}\n{cmd_body}"
+        script = record_exec_group(prepend_unset(cmd_body, unset_names), pidfile)
         cmd = self._build_ssh_command(send_env=values) + bash_argv(shlex.quote(script), login)
         client_env = client_env_with(values)
         proc = _popen_bash(cmd, stdin_data, env=client_env) if client_env is not None else _popen_bash(cmd, stdin_data)

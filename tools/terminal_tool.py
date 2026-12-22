@@ -31,13 +31,6 @@ from typing import Optional, Dict, Any, List
 logger = logging.getLogger(__name__)
 
 
-def _redact_terminal_error_text(value: Any) -> str:
-    """Force-redact text before serializing a terminal error envelope."""
-    from agent.redact import redact_sensitive_text
-
-    return redact_sensitive_text("" if value is None else str(value), force=True)
-
-
 from agent.delegation_context import is_delegated_child_context
 from tools.registry import tool_error
 from tools.user_device.routes import machine_shell_chain
@@ -47,7 +40,8 @@ from terminal_backends.lifecycle import (
 )
 from terminal_backends.config import (
     _is_container_backend, _is_host_cwd, _is_mounted_host_cwd, _is_unusable_container_cwd,
-    _is_windows_drive_path, _parse_env_var, _plugin_env_flag, _quiet, _safe_getcwd, _tenv, _tenv_bool,
+    _is_windows_drive_path, _parse_env_var, _plugin_env_flag, _quiet,
+    _redact_terminal_error_text, _safe_getcwd, _tenv, _tenv_bool,
     _in_sandbox_home, coerce_ssh_remote_cwd, home_profile_name, profile_container_key,
     translate_mounted_host_path,
 )
@@ -979,6 +973,9 @@ def _get_env_config() -> dict[str, Any]:
     from hermes_cli.config_defaults import DEFAULT_SANDBOX_IMAGE as default_image
     _ensure_terminal_env_bridged()
     env_type = _tenv("TERMINAL_ENV", "local")
+    # health: allow HX002 -- task-scoped local-fallback marker for an ssh worker whose pre-spawn health check saw the endpoint unreachable; exported only by gateway.session_kanban.bind_worker_context from the run-scoped ssh_fallback_local event, never user config
+    if os.environ.get("HERMES_KANBAN_FALLBACK_BACKEND") == "local":
+        env_type = "local"
     mount_docker_cwd = _tenv_bool("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE", "false")
 
     # Container/docker-only payloads are parsed only when such a backend is
@@ -1024,6 +1021,8 @@ def _get_env_config() -> dict[str, Any]:
         "ssh_key": _tenv("TERMINAL_SSH_KEY", ""),
         "ssh_sync_files": _tenv_bool("TERMINAL_SSH_SYNC_FILES", "true"),
         "ssh_passthrough_env": _tenv_bool("TERMINAL_SSH_PASSTHROUGH_ENV", "true"),
+        "ssh_remote_workspace_root": _tenv("TERMINAL_SSH_REMOTE_WORKSPACE_ROOT", "").strip(),
+        "ssh_unreachable_fallback": _tenv("TERMINAL_SSH_UNREACHABLE_FALLBACK", "").strip().lower(),
         # Exported env carries across commands (cwd always does). SSH follows
         # terminal.persistent_shell; local has its own knob. Both default on.
         "ssh_persistent": _tenv_bool(
