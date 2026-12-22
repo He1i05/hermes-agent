@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 
 from agent.runtime_cwd import process_cwd
 from agent.runtime_self_protection import split_entry
-from terminal_backends.config import _is_container_backend
+from terminal_backends.config import _is_container_backend, ssh_remote_workspace_from_env
 
 logger = logging.getLogger(__name__)
 
@@ -305,7 +305,11 @@ def _resolve_ssh_path(filepath: str, task_id: str) -> PurePosixPath:
     ``~``-prefixed for the remote shell; ``~user`` always does.
     """
     text = str(filepath or "").strip()
-    if not text.startswith("~") and not posixpath.isabs(text):
+    if posixpath.isabs(text):
+        mapped = ssh_remote_workspace_from_env(text)
+        if mapped is not None:
+            text = mapped
+    elif not text.startswith("~"):
         text = posixpath.join(_ssh_remote_anchor(task_id), text)
     if text == "~" or text.startswith("~/"):
         home = _ssh_remote_home(task_id)

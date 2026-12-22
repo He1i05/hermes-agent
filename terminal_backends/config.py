@@ -19,6 +19,13 @@ from typing import Any, overload
 logger = logging.getLogger("tools.terminal_tool")
 
 
+def _redact_terminal_error_text(value: Any) -> str:
+    """Force-redact text before serializing a terminal error envelope."""
+    from agent.redact import redact_sensitive_text
+
+    return redact_sensitive_text("" if value is None else str(value), force=True)
+
+
 @contextmanager
 def _quiet(label: str, *args, exc=Exception, level: int = logging.DEBUG):
     """Best-effort block: swallow *exc*, log *label* (``%``-formatted with *args*)
@@ -229,6 +236,50 @@ def _is_container_launch_dir(path: str) -> bool:
     return posixpath.normpath(path) in _launch_dirs(home, str(_get_platform_default_hermes_home()))
 
 
+def map_ssh_remote_workspace(path: str, *, remote_root: str, local_root: str) -> str | None:
+    """Map a Pi-local workspace path onto *remote_root* on the SSH target.
+
+    POSIX-only (a Windows host path never names the SSH target's namespace). Both roots must
+    be absolute non-``/`` POSIX paths; *path* must be absolute, at/under *local_root* with a
+    prefix boundary (``workspaces-evil`` is not ``workspaces``) and contain no ``..`` segment.
+    Returns ``None`` for anything unmappable so callers fail closed.
+    """
+    if os.name == "nt":
+        return None
+    if not all(isinstance(value, str) for value in (path, remote_root, local_root)):
+        return None
+    text, remote, local = path.strip(), remote_root.strip(), local_root.strip()
+    if not text or not remote or not local:
+        return None
+    if any(".." in value.split("/") for value in (text, remote, local)):
+        return None
+    expanded = posixpath.expanduser(text)
+    remote_abs = posixpath.normpath(remote)
+    local_abs = posixpath.normpath(posixpath.expanduser(local))
+    if not posixpath.isabs(expanded) or not posixpath.isabs(remote_abs) or not posixpath.isabs(local_abs):
+        return None
+    if remote_abs == "/" or local_abs == "/":
+        return None
+    norm = posixpath.normpath(expanded)
+    if norm == local_abs:
+        return remote_abs
+    prefix = local_abs.rstrip("/") + "/"
+    if not norm.startswith(prefix):
+        return None
+    rel = norm[len(prefix):]
+    return posixpath.join(remote_abs, rel) if rel else remote_abs
+
+
+def ssh_remote_workspace_from_env(path: str) -> str | None:
+    """Map *path* for the active terminal policy: ``TERMINAL_SSH_REMOTE_WORKSPACE_ROOT`` over
+    the ``HERMES_KANBAN_WORKSPACES_ROOT`` pin. ``None`` when either is unset or unmappable."""
+    remote_root = _tenv("TERMINAL_SSH_REMOTE_WORKSPACE_ROOT", "").strip()
+    local_root = os.environ.get("HERMES_KANBAN_WORKSPACES_ROOT", "").strip()
+    if not remote_root or not local_root:
+        return None
+    return map_ssh_remote_workspace(path, remote_root=remote_root, local_root=local_root)
+
+
 @overload
 def coerce_ssh_remote_cwd(cwd: str, env_type: str | None) -> str: ...
 @overload
@@ -255,6 +306,9 @@ def coerce_ssh_remote_cwd(cwd: str | None, env_type: str | None) -> str | None:
         return text or "~"
     if not posixpath.isabs(text):
         return text
+    mapped = ssh_remote_workspace_from_env(text)
+    if mapped is not None:
+        return mapped
     if _is_container_launch_dir(text):
         return "~"
     from hermes_constants import get_real_home, get_subprocess_home

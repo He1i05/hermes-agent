@@ -28,6 +28,7 @@ TERMINAL_CONFIG_ENV_MAP: dict[str, str] = {
             "docker_image", "docker_forward_env", "modal_image",
             "daytona_image", "vercel_runtime", "vercel_image", "ssh_host", "ssh_user", "ssh_port", "ssh_key",
             "ssh_sync_files", "ssh_passthrough_env",
+            "ssh_remote_workspace_root", "ssh_unreachable_fallback",
             "container_cpu", "container_memory", "container_disk", "container_persistent",
             "docker_volumes", "docker_env", "docker_mount_cwd_to_workspace", "docker_network",
             "docker_extra_args", "docker_shm_size", "docker_run_as_host_user", "docker_snap_compat",
