@@ -123,16 +123,13 @@ def classify_ssh_failure(
     return "refused", summary or f"ssh exited with code {returncode}"
 
 
-def spawn_callable(spawn_fn, fallback_local):
-    """Callable ``_dispatch_lane_task`` invokes; ``fallback_local`` rides only default spawns."""
+def spawn_callable(spawn_fn):
+    """Callable ``_dispatch_lane_task`` invokes for the spawn (custom integration or default)."""
     if spawn_fn is not None:
         return spawn_fn
     from hermes_cli.kanban_db_dispatch import _default_spawn
 
-    def _spawn(task, workspace, **kw):
-        return _default_spawn(task, workspace, fallback_local=fallback_local, **kw)
-
-    return _spawn
+    return _default_spawn
 
 
 def ssh_preflight_gate(
@@ -140,13 +137,19 @@ def ssh_preflight_gate(
 ):
     """Dispatcher spawn-time check for an SSH-backend worker profile.
 
-    Returns ``None`` when the spawn must abort (``spawn_failed`` already booked) or the
-    bool ``fallback_local`` to pass to the default spawner. Custom ``spawn_fn``
-    integrations are untouched. Non-ssh profiles and ssh profiles without a remote
-    workspace root return ``False`` without any ssh call.
+    Returns ``None`` when the spawn must abort (``spawn_failed`` already booked) or ``True``
+    when the spawn may proceed. Custom ``spawn_fn`` integrations are untouched. Non-ssh
+    profiles and ssh profiles without a remote workspace root return ``True`` without any
+    ssh call.
+
+    The fallback decision is recorded as a run-scoped ``ssh_fallback_local`` event, never in
+    the worker client's environment: the client strips ``HERMES_KANBAN_*`` before its owner
+    RPC, so the worker turn reads the event through ``build_kanban_policy`` into
+    ``context['fallback_backend']`` and ``bind_worker_context`` exports
+    ``HERMES_KANBAN_FALLBACK_BACKEND=local`` in the worker's own environment.
     """
     if spawn_fn is not None:
-        return False
+        return True
     from hermes_cli import kanban_db as _kb
     from hermes_cli.kanban_db_dispatch import _record_task_failure
     from hermes_cli.profiles import resolve_profile_env
@@ -154,17 +157,17 @@ def ssh_preflight_gate(
     try:
         profile_home = resolve_profile_env(task.assignee or "")
     except (FileNotFoundError, ValueError):
-        return False
+        return True
     preflight = run_ssh_preflight(profile_home, workspace=str(workspace), board=board)
     if preflight is None or preflight.status == "ok":
-        return False
+        return True
     if preflight.status == "unreachable" and preflight.fallback == "local":
         with _kb.write_txn(conn):
             _kb._append_event(conn, task.id, "ssh_fallback_local", {
                 "remote_workspace": preflight.remote_workspace,
                 "reason": preflight.reason,
                 "backend": "local",
-            })
+            }, run_id=task.current_run_id)
         return True
     auto_blocked = _record_task_failure(
         conn, task.id, f"ssh preflight: {preflight.reason}",
@@ -181,12 +184,24 @@ def run_ssh_preflight(
 ) -> Optional[SshPreflightResult]:
     """Run the one-shot preflight for *workspace*.
 
-    ``None`` when the profile is not ssh or sets no remote workspace root (nothing to check).
-    Otherwise an :class:`SshPreflightResult` with status ``ok``, ``unreachable``, ``refused``
-    or ``error`` (configuration problems, missing ssh binary, unmappable workspace).
+    ``None`` when the profile is not ssh or sets no remote workspace root (nothing to check), or
+    when the profile's own config cannot be resolved at all (config-plane outage, unreadable
+    policy: the spawn path owns those errors). Otherwise an :class:`SshPreflightResult` with
+    status ``ok``, ``unreachable``, ``refused`` or ``error`` (configuration problems, missing
+    ssh binary, unmappable workspace).
     """
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from terminal_backends.terminal_scope import TerminalPolicyUnavailable
+
     try:
         settings = ssh_profile_settings(profile_home)
+    except ConfigBackendUnavailable:
+        # Config-plane outage: the spawn path binds the profile scope and defers the card as an
+        # infrastructure failure; preflight must not turn an unavailable config into an ssh refusal.
+        return None
+    except TerminalPolicyUnavailable:
+        # An unreadable profile policy is left to the owner, exactly as model preflight does.
+        return None
     except Exception as exc:  # health: allow BLE001 -- a refused preflight is reported as status=error and never crashes the dispatcher
         return SshPreflightResult(status="error", reason=f"ssh profile settings unavailable: {exc}")
     if settings is None or not settings.remote_workspace_root:

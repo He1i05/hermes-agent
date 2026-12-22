@@ -1934,12 +1934,11 @@ def _dispatch_lane_task(
         # Force-load sdlc-review; the kanban lifecycle is already in every
         # worker's system prompt via KANBAN_GUIDANCE.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
-    fallback_local = ssh_preflight_gate(
+    if ssh_preflight_gate(
         conn, claimed, workspace, result, board=board, failure_limit=failure_limit, spawn_fn=spawn_fn,
-    )
-    if fallback_local is None:
+    ) is None:
         return False
-    spawn = spawn_callable(spawn_fn, fallback_local)
+    spawn = spawn_callable(spawn_fn)
     try:
         pid = spawn(claimed, str(workspace), board=board)
         _set_worker_pid_if_reported(conn, claimed, pid)
@@ -2447,8 +2446,7 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     ).argv
 
 
-def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None,
-                   fallback_local: bool = False) -> Optional[int]:
+def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -> Optional[int]:
     """Fire-and-forget worker client (``-m hermes_cli.kanban_worker_client``) for the claim.
 
     Returns the child's PID so the dispatcher can detect crashes before the
@@ -2456,8 +2454,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None,
     ``complete`` / ``block`` transitions. ``board`` pins the child's
     ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` / workspaces_root to the
     board the task was claimed from, so workers cannot see other boards.
-    ``fallback_local=True`` injects the local-backend override used when an ssh
-    worker's preflight found its endpoint unreachable; the local shadow
+    An unreachable-ssh local fallback is recorded on the task's run event and
+    carried through the owner policy into the worker's own environment
+    (``gateway.session_kanban.bind_worker_context``); the local shadow
     workspace stays the Popen cwd / TERMINAL_CWD / HERMES_KANBAN_WORKSPACE.
     """
     if not task.assignee:
@@ -2517,9 +2516,6 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None,
     # Tag the session `kanban` so session-browsing surfaces filter it out by
     # source instead of rendering one sidebar row per attempt.
     env["HERMES_SESSION_SOURCE"] = "kanban"
-    if fallback_local:
-        env["HERMES_KANBAN_FALLBACK_BACKEND"] = "local"
-        env["HERMES_KANBAN_SSH_FALLBACK"] = "local"
     # TERMINAL_CWD takes precedence over process cwd in file_tools and
     # build_context_files_prompt; without it relative writes land in the gateway
     # user's home and workers load the gateway's AGENTS.md. file_tools rejects
