@@ -973,7 +973,7 @@ def _get_env_config() -> dict[str, Any]:
     from hermes_cli.config_defaults import DEFAULT_SANDBOX_IMAGE as default_image
     _ensure_terminal_env_bridged()
     env_type = _tenv("TERMINAL_ENV", "local")
-    # health: allow HX002 -- task-scoped dispatcher fallback marker for an ssh worker whose preflight saw the endpoint unreachable; set only by kanban_db_dispatch._default_spawn, never user config
+    # health: allow HX002 -- task-scoped local-fallback marker for an ssh worker whose pre-spawn health check saw the endpoint unreachable; exported only by gateway.session_kanban.bind_worker_context from the run-scoped ssh_fallback_local event, never user config
     if os.environ.get("HERMES_KANBAN_FALLBACK_BACKEND") == "local":
         env_type = "local"
     mount_docker_cwd = _tenv_bool("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE", "false")
