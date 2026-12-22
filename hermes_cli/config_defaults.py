@@ -372,6 +372,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "persistent_shell": True,
         "ssh_sync_files": True,
         "ssh_passthrough_env": True,
+        # Stage 2 SSH worker profile: default-empty (off) so existing profiles stay identical.
+        # Absolute POSIX root on the SSH target that maps each kanban scratch workspace; empty = off.
+        "ssh_remote_workspace_root": "",
+        # "local" = spawn the same card locally when preflight finds the SSH endpoint unreachable.
+        "ssh_unreachable_fallback": "",
     },
     "web": {
         "backend": "",           # shared fallback — applies to both search and extract

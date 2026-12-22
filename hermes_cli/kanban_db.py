@@ -2807,6 +2807,7 @@ def complete_task(
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)
+    metadata = fetch_ssh_completion_artifacts(conn, task_id, metadata)
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
     )
@@ -3240,6 +3241,7 @@ def request_review(
     # Declared (metadata["artifacts"]) and prose-referenced files
     # must be durable BEFORE anything can clean the scratch workspace up: for a
     # review-bound card the reviewer's completion is the cleanup trigger.
+    metadata = fetch_ssh_completion_artifacts(conn, task_id, metadata)
     metadata = _merge_completion_prose_artifacts(conn, task_id, metadata, summary=summary, result=None)
     now = int(time.time())
     # Staged copies live outside the txn: a rollback after staging must not
@@ -4135,3 +4137,4 @@ from hermes_cli.kanban_db_completion_artifacts import (
     _stage_completion_artifacts,
     _unique_attachment_path,
 )
+from hermes_cli.kanban_ssh_artifacts import fetch_ssh_completion_artifacts
