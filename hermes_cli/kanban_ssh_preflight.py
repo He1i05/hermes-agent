@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+# Return value of ``ssh_preflight_gate`` when the run-scoped local fallback was recorded.
+SSH_FALLBACK_LOCAL = "fallback_local"
 _UNREACHABLE_STDERR_RE = re.compile(
     r"Connection refused|Connection timed out|Connection reset|Operation timed out|"
     r"No route to host|Network is unreachable|Could not resolve hostname|Connection closed",
@@ -141,10 +143,11 @@ def ssh_preflight_gate(
 ):
     """Dispatcher spawn-time check for an SSH-backend worker profile.
 
-    Returns ``None`` when the spawn must abort (``spawn_failed`` already booked) or ``True``
-    when the spawn may proceed. Custom ``spawn_fn`` integrations are untouched. Non-ssh
-    profiles and ssh profiles without a remote workspace root return ``True`` without any
-    ssh call.
+    Returns ``None`` when the spawn must abort (``spawn_failed`` already booked),
+    ``SSH_FALLBACK_LOCAL`` when the run-scoped local fallback was recorded (the worker runs
+    on the Pi), or ``True`` when the spawn may proceed on the SSH host. Custom ``spawn_fn``
+    integrations are untouched. Non-ssh profiles and ssh profiles without a remote
+    workspace root return ``True`` without any ssh call.
 
     The fallback decision is recorded as a run-scoped ``ssh_fallback_local`` event, never in
     the worker client's environment: the client strips ``HERMES_KANBAN_*`` before its owner
@@ -172,7 +175,7 @@ def ssh_preflight_gate(
                 "reason": preflight.reason,
                 "backend": "local",
             }, run_id=task.current_run_id)
-        return True
+        return SSH_FALLBACK_LOCAL
     auto_blocked = _record_task_failure(
         conn, task.id, f"ssh preflight: {preflight.reason}",
         outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,

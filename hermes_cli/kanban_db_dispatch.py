@@ -28,7 +28,14 @@ from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli import kanban_failure_class as _fc
 from hermes_cli import kanban_worker_reaper as _worker_reaper
-from hermes_cli.kanban_ssh_preflight import spawn_callable, ssh_preflight_gate
+from hermes_cli.kanban_acer_preflight import (
+    ACER_GATE_ABORT,
+    ACER_GATE_FALLBACK_LOCAL,
+    AcerGateDecision,
+    acer_preflight_gate,
+    release_owned_lease,
+)
+from hermes_cli.kanban_ssh_preflight import SSH_FALLBACK_LOCAL, spawn_callable, ssh_preflight_gate
 from hermes_cli import kanban_acer_overflow as _acer
 from hermes_cli import kanban_worker_command as _wcmd
 from hermes_cli.kanban_worker_env import KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS, _worker_terminal_timeout_env
@@ -1865,6 +1872,39 @@ def _fail_claimed_spawn(
     return False
 
 
+def _run_spawn_preflight(
+    conn: sqlite3.Connection,
+    task,
+    workspace,
+    result: DispatchResult,
+    *,
+    board: Optional[str],
+    failure_limit: int,
+    spawn_fn,
+) -> Optional[AcerGateDecision]:
+    """Acer availability preflight, then the SSH spawn preflight for one claimed task.
+
+    ``None`` means the spawn was refused and a failure was already booked; otherwise the
+    returned gate carries any keep-awake lease acquired for the spawn.
+    """
+    acer = acer_preflight_gate(
+        conn, task, workspace, result, board=board, failure_limit=failure_limit, spawn_fn=spawn_fn,
+    )
+    if acer.action == ACER_GATE_ABORT:
+        return None
+    if acer.action == ACER_GATE_FALLBACK_LOCAL:
+        return acer
+    ssh_decision = ssh_preflight_gate(
+        conn, task, workspace, result, board=board, failure_limit=failure_limit, spawn_fn=spawn_fn,
+    )
+    if ssh_decision is None:
+        release_owned_lease(acer.lease)
+        return None
+    if ssh_decision == SSH_FALLBACK_LOCAL:
+        release_owned_lease(acer.lease)
+    return acer
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -1968,9 +2008,10 @@ def _dispatch_lane_task(
         # Force-load sdlc-review; the kanban lifecycle is already in every
         # worker's system prompt via KANBAN_GUIDANCE.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
-    if ssh_preflight_gate(
+    preflight = _run_spawn_preflight(
         conn, claimed, workspace, result, board=board, failure_limit=failure_limit, spawn_fn=spawn_fn,
-    ) is None:
+    )
+    if preflight is None:
         return False
     route.record_spawn(conn, claimed)
     spawn = spawn_callable(spawn_fn)
@@ -1987,6 +2028,7 @@ def _dispatch_lane_task(
         _count_spawn(claimed.assignee)
         return True
     except Exception as exc:
+        release_owned_lease(preflight.lease)
         from hermes_cli.kanban_worker_preflight import ProfileConfigUnavailable
         from gateway.systemd_scope import RestartSafeScopeUnavailable
 
