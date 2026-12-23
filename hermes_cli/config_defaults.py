@@ -2248,6 +2248,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Seconds before a local session with no viewer is ended (resumable) once its turn settles; 0 = never; after a
         # restart also >= 6h idle. Unset: dashboard.ws_orphan_reap_grace_s: 0 / startup_orphan_sweep: false opt out.
         "orphan_end_grace_s": 300.0,
+        # Boot sweep of stale session admissions: a lost turn (unknown, or dangling queued input)
+        # whose owning boot is gone and whose session has been idle at least this many days settles
+        # interrupted at gateway startup — never replayed — so its FIFO is not paused forever.
+        # 0 disables the grace sweep (kanban attempts, unattended deliveries and chat messages
+        # still settle through the unattended-unknown boot recovery).
+        "stale_admission_grace_days": 7,
+        # Retention for terminal session_admissions rows and their stored results: the automatic
+        # maintenance pass (sessions.auto_prune: true / auto_archive: true) deletes settled admission
+        # rows older than this many days in bounded batches, and its VACUUM trigger counts them.
+        # Minimum 8 (the 7-day exact-retry horizon is never pruned); 0 disables admission pruning.
+        "admission_retention_days": 30,
     },
     "onboarding": {
         "seen": {},

@@ -730,6 +730,49 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                WHERE delegation_id=? AND delivery_state='pending'
                  AND delivery_claim=?""", (now, now, delegation_id, claim_id))
 
+    # The lost completions an operator can reconcile: dropped without ever being delivered (the
+    # delivery claim is the single-consumer fence, so a reopened one cannot replay twice).
+    def list_lost_delegation_completions(self) -> tuple[DelegationRecord, ...]:
+        def _read(conn):
+            if not table_exists(conn, "async_delegations"):
+                return ()
+            return conn.execute("""SELECT delegation_id, origin_session, state, dispatched_at, completed_at,
+                          result_json, delivery_state, delivery_attempts, origin_session_id
+                   FROM async_delegations
+                   WHERE state!='running' AND delivery_state='dropped'
+                     AND delivered_at IS NULL AND event_json IS NOT NULL
+                   ORDER BY completed_at, delegation_id""").fetchall()
+        with translated():
+            rows = self._ledger_read(_read)
+        return tuple(DelegationRecord(
+            delegation_id=DelegationId(delegation_id), origin_session=origin_session, state=state,
+            dispatched_at=dispatched_at, completed_at=completed_at,
+            result=json.loads(result_json) if result_json else None,
+            delivery_state=DeliveryState(delivery_state), delivery_attempts=delivery_attempts,
+            origin_session_id=origin_session_id or "")
+            for (delegation_id, origin_session, state, dispatched_at, completed_at, result_json,
+                 delivery_state, delivery_attempts, origin_session_id) in rows)
+
+    def reopen_lost_delegation_completion(self, *, delegation_id: DelegationId) -> Optional[PendingCompletion]:
+        now = time.time()
+        def _do(conn):
+            if not table_exists(conn, "async_delegations"):
+                return None
+            cursor = conn.execute("""UPDATE async_delegations SET delivery_state='pending', delivered_at=NULL,
+                   delivery_claim=NULL, delivery_claimed_at=NULL, delivery_attempts=0, updated_at=?
+                   WHERE delegation_id=? AND state!='running' AND delivery_state='dropped'
+                     AND delivered_at IS NULL AND event_json IS NOT NULL""", (now, delegation_id))
+            if not cursor.rowcount:
+                return None
+            row = conn.execute("SELECT event_json, completed_at, dispatched_at FROM async_delegations "
+                               "WHERE delegation_id=?", (delegation_id,)).fetchone()
+            if row is None or row[0] is None:
+                return None
+            return PendingCompletion(delegation_id=delegation_id, event=json.loads(row[0]),
+                                     completed_at=row[1], dispatched_at=row[2])
+        with translated():
+            return self._ledger_write(_do)
+
     # A delivered completion goes back to pending (dropped once its attempts are spent); the caller offers the
     # returned completion after the commit.
     def reopen_admitted_completion(self, *, delegation_id: DelegationId) -> Optional[PendingCompletion]:

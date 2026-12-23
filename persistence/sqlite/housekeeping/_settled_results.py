@@ -19,10 +19,11 @@ MAX_ROWS = 64
 MAX_CHARS = 16 * 1024 * 1024
 
 
-def _state(conn):
+def _state(conn, state_key=STATE_KEY):
     """``{'marks': [[at, newest seq], ...], 'seq': cursor, 'waiting': {seq: None | settled_at}}``, empty when unset
-    or unreadable."""
-    saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (STATE_KEY,)).fetchone()
+    or unreadable. *state_key* names the ``state_meta`` key the clock lives under (the settled-result compaction
+    and the admission retention each keep their own)."""
+    saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (state_key,)).fetchone()
     try:
         state = json.loads(saved[0])
         if (type(state['seq']) is int and isinstance(state['marks'], list)

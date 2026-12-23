@@ -83,6 +83,14 @@ _STORED_LOST_CHAT_TURN_NOTICE = (
     "not be run again. It may have partly run: check what it did before you send it again. The "
     "conversation is not paused, so your next message runs normally."
 )
+# A local/Desktop/TUI/API turn lost across a restart whose owner nobody acknowledged within
+# sessions.stale_admission_grace_days: the boot stale-admission sweep settles it interrupted (never
+# re-run), so the paused FIFO continues instead of holding the session for good.
+STALE_LOST_TURN_NOTICE = (
+    "A previous turn was lost when Hermes restarted and was never resumed, so it was closed as "
+    "interrupted and will not be run again. It may have partly run: check what it did before you "
+    "send it again."
+)
 
 
 # ---- safety-refused turn, retained for display only -------------------------------------------

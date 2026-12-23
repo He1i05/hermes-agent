@@ -596,6 +596,15 @@ class SQLiteSessionMaintenance(SessionPortability):
                     return 0
             return holder._execute_write(compact_settled_results)
 
+    def prune_settled_admissions(self, retention_days: int = 30) -> int:
+        from ._admission_retention import prune_settled_admissions, pruning_due
+        with translated():
+            holder = self._store.holder()
+            with holder._read_ctx() as conn:
+                if not pruning_due(conn, retention_days):
+                    return 0
+            return holder._execute_write(lambda conn: prune_settled_admissions(conn, retention_days))
+
     # ── selection reads and the idle archive ──────────────────────────────
 
     def list_prune_candidates(self, older_than_days: Optional[float] = None, source: Optional[str] = None, *,

@@ -28,18 +28,31 @@ from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 logger = logging.getLogger(__name__)
 
 
+def is_kanban_attempt(row) -> bool:
+    """True for a Kanban card attempt: the dispatcher's own ``kanban:[board, task, run]`` request
+    id, or the ``kanban_card_v1`` payload marker newer rows carry. Nobody waits on a card attempt
+    to discard it — the dispatcher owns the card's retry and replacement — so a lost attempt
+    settles interrupted instead of pausing its session for good (the 131 legacy rows main minted
+    without the marker are exactly these)."""
+    if str(row.get('request_id') or '').startswith('kanban:['):
+        return True
+    payload = row.get('payload') or {}
+    return 'kanban_card_v1' in payload
+
+
 def is_unattended(row) -> bool:
     """True for an admission no person submitted (so nobody can be asked to resend it)."""
     principal = row.get('principal_id') or ''
     if principal == CRON_PRINCIPAL_ID or principal.startswith('automation:'):
+        return True
+    if is_kanban_attempt(row):
         return True
     payload = row.get('payload') or {}
     native = payload.get('native_text_v1') or {}
     # A webhook delivery: the provider already got its 202 and nobody can be asked to resend it.
     # A Kanban card attempt (#134889 KB-8): the dispatcher's marker, committed only by
     # ``SessionAuthority.submit(_kanban_card=...)``; a card row main minted without it still pauses.
-    return ('local_automation_v1' in payload or 'kanban_card_v1' in payload
-            or 'automation' in native or 'webhook_delivery' in native)
+    return ('local_automation_v1' in payload or 'automation' in native or 'webhook_delivery' in native)
 
 
 def is_chat_message(row) -> bool:

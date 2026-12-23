@@ -1962,6 +1962,15 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     # Calls release_admission_media (file stat/delete), so keep it off the shared store pool.
     from gateway.session_unattended_unknown import settle_recovered_unattended
     await asyncio.to_thread(settle_recovered_unattended, persistence, epoch)
+    # Lost local/Desktop/TUI/API turns nobody acknowledged within the idle grace window still pause
+    # their FIFO: settle them (never replayed) and cancel the queued input stranded behind them.
+    # Fail-open: a sweep failure never blocks the boot.
+    from gateway.session_stale_admissions import settle_stale_admissions, stale_admission_grace_days
+    try:
+        await asyncio.to_thread(settle_stale_admissions, persistence, epoch,
+                                grace_days=await asyncio.to_thread(stale_admission_grace_days))
+    except Exception:
+        logging.getLogger(__name__).warning('Stale admission sweep failed at startup', exc_info=True)
     await persistence.aio.call(backfill_legacy_session_owners, persistence)
     await persistence.aio.call(backfill_compression_created_sources, persistence)
     from gateway.session_local_recovery import release_handed_off_receipts
