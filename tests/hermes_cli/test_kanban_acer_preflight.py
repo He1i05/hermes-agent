@@ -76,6 +76,8 @@ _LEASE_JSON = json.dumps({
 })
 
 _OFF_STDERR = "acer: unreachable (lan:unreachable;tunnel:unreachable)\n"
+_REAL_DISARMED_STDERR = "acer-run: lease failed: disarmed=yes\n"
+_REAL_TRANSPORT_STDERR = "acer-run: lease failed: transport\n"
 
 
 class _AcerStub:
@@ -292,12 +294,52 @@ def test_acquire_lease_disarmed_is_refused(monkeypatch):
     assert "disarmed" in lease.reason
 
 
+def test_acquire_lease_legacy_disarmed_shapes_stay_refused(monkeypatch):
+    _install_acer(
+        monkeypatch,
+        lambda args: (0, json.dumps({"disarmed": True, "endpoint": "tunnel"}), ""),
+    )
+    json_lease = acquire_lease("/usr/bin/acer-run", 180)
+    assert json_lease.acquired is False
+    assert json_lease.refused is True
+    assert "disarmed" in json_lease.reason
+
+    _install_acer(monkeypatch, lambda args: (2, "lease failed: disarmed=yes\n", ""))
+    rc2_lease = acquire_lease("/usr/bin/acer-run", 180)
+    assert rc2_lease.acquired is False
+    assert rc2_lease.refused is True
+    assert "disarmed" in rc2_lease.reason
+
+
+def test_acquire_lease_real_disarmed_cli_shape_is_refused(monkeypatch):
+    # Live acer_run.py cmd_lease: remote echoes disarmed=yes and exits 2; the outer
+    # CLI prints this to stderr, returns rc 1 and leaves stdout empty.
+    _install_acer(monkeypatch, lambda args: (1, "", _REAL_DISARMED_STDERR))
+    lease = acquire_lease("/usr/bin/acer-run", 180)
+    assert lease.acquired is False
+    assert lease.refused is True
+    assert "disarmed" in lease.reason
+
+
 def test_acquire_lease_failure_is_not_refused(monkeypatch):
     _install_acer(monkeypatch, lambda args: (1, "lease_failed=yes\n", ""))
     lease = acquire_lease("/usr/bin/acer-run", 180)
     assert lease.acquired is False
     assert lease.refused is False
     assert "lease failed" in lease.reason
+
+
+def test_acquire_lease_transport_and_lock_timeout_are_not_refused(monkeypatch):
+    _install_acer(monkeypatch, lambda args: (1, "", _REAL_TRANSPORT_STDERR))
+    transport = acquire_lease("/usr/bin/acer-run", 180)
+    assert transport.acquired is False
+    assert transport.refused is False
+    assert "transport" in transport.reason
+
+    _install_acer(monkeypatch, lambda args: (1, "", "acer-run: lease failed: lease_failed=yes\n"))
+    lock_timeout = acquire_lease("/usr/bin/acer-run", 180)
+    assert lock_timeout.acquired is False
+    assert lock_timeout.refused is False
 
 
 def test_release_lease_only_when_our_pid_is_the_sole_holder(monkeypatch):
@@ -486,6 +528,61 @@ def test_dispatch_disarmed_acer_never_falls_back(kanban_home, all_assignees_spaw
         assert _events(conn, tid, "acer_fallback_local") == []
         failed = _events(conn, tid, "spawn_failed")
         assert len(failed) == 1 and "disarmed" in failed[0]["error"]
+
+
+def test_dispatch_real_disarmed_acer_refuses_instead_of_falling_back(
+    kanban_home, all_assignees_spawnable, monkeypatch,
+):
+    _write_profile(kanban_home, "acer-worker", _ssh_terminal())
+    _install_acer(
+        monkeypatch,
+        lambda args: (1, "", _REAL_DISARMED_STDERR)
+        if args[0] == "lease" else (0, _AVAILABLE_JSON, ""),
+    )
+    spawned = _record_spawn(monkeypatch)
+    monkeypatch.setattr(
+        kbd, "ssh_preflight_gate",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not run SSH preflight")),
+    )
+    with kbc.connect_closing() as conn:
+        tid = _task_for_assignee(conn, "acer-worker")
+        kbd.dispatch_once(conn)
+
+        assert spawned == []
+        assert _events(conn, tid, "acer_fallback_local") == []
+        failed = _events(conn, tid, "spawn_failed")
+        assert len(failed) == 1
+        assert failed[0]["error"] == (
+            "acer preflight: Acer is disarmed (loaner mode); refusing Acer work"
+        )
+
+
+def test_dispatch_transport_lease_failure_still_falls_back(
+    kanban_home, all_assignees_spawnable, monkeypatch,
+):
+    def handler(args):
+        if args[0] == "lease":
+            return 1, "", _REAL_TRANSPORT_STDERR
+        return 0, _AVAILABLE_JSON, ""
+
+    _write_profile(kanban_home, "acer-worker", _ssh_terminal())
+    _install_acer(monkeypatch, handler)
+    monkeypatch.setattr(
+        kbd, "ssh_preflight_gate",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not run SSH preflight")),
+    )
+    spawned = _record_spawn(monkeypatch)
+    with kbc.connect_closing() as conn:
+        tid = _task_for_assignee(conn, "acer-worker")
+        kbd.dispatch_once(conn)
+
+        assert spawned == [(tid, str(kb.workspaces_root() / tid))]
+        assert _events(conn, tid, "spawn_failed") == []
+        payload = _events(conn, tid, "acer_fallback_local")[0]
+        assert payload["state"] == STATE_UNAVAILABLE
+        assert "transport" in payload["fallback_reason"]
+        assert payload["lease"]["acquired"] is False
+        assert payload["lease"]["refused"] is False
 
 
 def test_dispatch_lease_failure_falls_back_to_pi(kanban_home, all_assignees_spawnable, monkeypatch):
