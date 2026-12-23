@@ -85,6 +85,12 @@ def build_kanban_policy(connection, params, config):
             fallback_backend = 'local' if conn.execute(
                 "SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='ssh_fallback_local' LIMIT 1",
                 (task.id, task.current_run_id)).fetchone() else None
+            # Stage 3 dynamic Acer overflow: the dispatcher wrote this run's `acer_overflow_spawn`
+            # routing proof before the spawn. Its presence replaces the terminal policy wholesale.
+            overflow_row = conn.execute(
+                "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='acer_overflow_spawn' "
+                "ORDER BY id DESC LIMIT 1", (task.id, task.current_run_id)).fetchone()
+            overflow_event = json.loads(overflow_row[0]) if overflow_row and overflow_row[0] else None
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
@@ -100,6 +106,23 @@ def build_kanban_policy(connection, params, config):
     cwd = task.workspace_path
     private = {}
     policy = kanban_launch_policy(task, cwd, config, private)
+    overflow_override = False
+    if overflow_event is not None and task.assignee in ('builder', 'scout'):
+        # Fail-closed: every acer-worker scope guard must hold before the policy is replaced.
+        # `terminal_json` is replaced WHOLESALE (never merged with the assignee's terminal keys);
+        # worker identity (HERMES_PROFILE/HERMES_HOME, SOUL, skills, model, toolsets, Pi `.env`)
+        # stays the assignee's. No sync, no SendEnv, no ~/.hermes on the Acer. Roles outside the
+        # hard allowlist (wiki-keeper) are never overridden, whatever the event stream holds.
+        from hermes_cli.kanban_acer_overflow import validate_acer_worker_scope
+        profile_name = (overflow_event.get('ssh_profile') if isinstance(overflow_event, dict) else None) or 'acer-worker'
+        validation = validate_acer_worker_scope(profile_name)
+        if not validation.ok or validation.scope is None:
+            raise AuthorityRefusal('invalid_params', field='acer_overflow',
+                                   detail=f'acer-worker scope invalid: {validation.reason}')
+        terminal = dict(validation.scope)
+        terminal['TERMINAL_CWD'] = policy.cwd
+        policy = replace(policy, terminal_json=json.dumps(terminal))
+        overflow_override = True
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
@@ -108,6 +131,8 @@ def build_kanban_policy(connection, params, config):
     context['db'] = str(path)
     if fallback_backend:
         context['fallback_backend'] = fallback_backend
+    if overflow_override:
+        context['acer_overflow'] = True
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
     return replace(policy, source='kanban', platform='cli', toolsets=tuple(sorted(set(policy.toolsets) | {'kanban'})),
