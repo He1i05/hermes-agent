@@ -130,8 +130,8 @@ def _write_ssh_profile(home: Path, name: str = "acer-worker") -> Path:
 def _claim_and_build_gateway_policy(monkeypatch, profile: Path):
     """Claim an ``acer-worker`` card through the dispatcher, then build the owner's real policy
     under that profile's runtime scope (as the multiplexed gateway's RPC dispatch does)."""
+    from agent.runtime_scope import bind_profile_scope
     from gateway import session_kanban
-    from gateway.run import _profile_runtime_scope
     from gateway.session_contract import SessionActor
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
@@ -153,7 +153,7 @@ def _claim_and_build_gateway_policy(monkeypatch, profile: Path):
     params = dict(board=board, task_id=tid, run_id=task.current_run_id, claim_lock=task.claim_lock)
     config = {"model": {"default": "loop-model", "provider": "custom"},
               "platform_toolsets": {"cli": ["terminal"]}}
-    with _profile_runtime_scope(profile, hydrate_secrets=False):
+    with bind_profile_scope(profile, hydrate_secrets=False):
         policy, _ = session_kanban.build_kanban_policy(connection, params, config)
     return tid, policy
 
