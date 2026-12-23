@@ -76,6 +76,14 @@ def _event_run_ids(conn, task_id: str, kind: str) -> list:
     ).fetchall()]
 
 
+@pytest.fixture(autouse=True)
+def _no_acer_run_binary(monkeypatch):
+    """This file exercises the Stage-2 SSH path only; keep the Acer preflight out of it."""
+    from hermes_cli import kanban_acer_preflight as acer
+
+    monkeypatch.setattr(acer, "find_acer_run", lambda: None)
+
+
 @pytest.fixture
 def fake_ssh_binary(monkeypatch):
     monkeypatch.setattr(preflight.shutil, "which", lambda _name: "/usr/bin/ssh")

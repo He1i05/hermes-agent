@@ -79,11 +79,12 @@ def build_kanban_policy(connection, params, config):
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise AuthorityRefusal('stale_kanban_claim', field='owner_admitted',
                                        detail='marker names another request')
-            # The dispatcher's pre-spawn ssh health check records this run's local-fallback decision
+            # The dispatcher's pre-spawn ssh/Acer preflight records this run's local-fallback decision
             # on the attempt itself; the worker client cannot carry it in its env (it strips every
             # HERMES_KANBAN_* var before the owner RPC), so it rides the policy into bind_worker_context.
             fallback_backend = 'local' if conn.execute(
-                "SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='ssh_fallback_local' LIMIT 1",
+                "SELECT 1 FROM task_events WHERE task_id=? AND run_id=? "
+                "AND kind IN ('ssh_fallback_local','acer_fallback_local') LIMIT 1",
                 (task.id, task.current_run_id)).fetchone() else None
             # Stage 3 dynamic Acer overflow: the dispatcher wrote this run's `acer_overflow_spawn`
             # routing proof before the spawn. Its presence replaces the terminal policy wholesale.
