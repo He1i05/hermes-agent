@@ -495,10 +495,17 @@ def test_plan_budget_global_overflow_and_ineligible_never_consumes(
         assert spawns == [(eligible, str(kb.workspaces_root() / eligible))]
         assert res.acer_overflow_routed == [eligible]
         assert res.acer_overflow_deferred == []
-        assert _events(conn, eligible, "acer_overflow_spawn") == _events(
-            conn, eligible, "acer_overflow_spawn",
-        )
-        assert len(_events(conn, eligible, "acer_overflow_spawn")) == 1
+        spawn_events = _events(conn, eligible, "acer_overflow_spawn")
+        assert spawn_events == [{
+            "remote_workspace": f"{_REMOTE_ROOT}/{eligible}",
+            "host": "127.0.0.1",
+            "port": 22222,
+            "user": "hermes-runner",
+            "ssh_profile": "acer-worker",
+        }]
+        assert _event_run_ids(conn, eligible, "acer_overflow_spawn") == [
+            kb.get_task(conn, eligible).current_run_id
+        ]
         assert _events(conn, ineligible, "acer_overflow_spawn") == []
         assert _events(conn, ineligible, "acer_overflow_deferred") == []
         assert kb.get_task(conn, ineligible).status == "ready"
