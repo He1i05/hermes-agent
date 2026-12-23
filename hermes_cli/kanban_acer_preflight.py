@@ -13,8 +13,11 @@ Only an *available* Acer runs the card: the preflight acquires a bounded keep-aw
 the 180-minute idle-poweroff cannot kill it mid-run.  A leased, unavailable or off Acer
 spawns on the Pi instead when the profile sets ``ssh_unreachable_fallback: local`` (the
 existing run-scoped local-fallback worker-env seam); without that setting the spawn is
-refused.  A disarmed (loaned) Acer is a refusal, never a fallback.  A lease acquired here is
-released only when every current holder is ours; another holder's lease is left to expire.
+refused.  A disarmed (loaned) Acer is a refusal, never a fallback: the live ``acer-run``
+CLI reports it as ``acer-run: lease failed: disarmed=yes`` on stderr with rc 1 and empty
+stdout (a JSON ``disarmed: true`` flag or rc 2 stdout form is also recognised).  A lease
+acquired here is released only when every current holder is ours; another holder's lease
+is left to expire.
 """
 
 from __future__ import annotations
@@ -423,7 +426,17 @@ def acquire_lease(
     disarmed = _flag(data.get("disarmed")) is True
     failed = _flag(data.get("lease_failed")) is True
     if proc.returncode != 0 or disarmed or failed or not pid:
-        if disarmed or (proc.returncode == 2 and "disarmed" in out):
+        # The live CLI shape on a disarmed host: the remote echoes ``disarmed=yes`` and
+        # exits 2, and the outer ``acer-run`` prints ``acer-run: lease failed:
+        # disarmed=yes`` to stderr with rc 1 and empty stdout.  Keep the JSON
+        # ``disarmed: true`` flag and rc 2 stdout shapes.  Ordinary lease failures
+        # (lock timeout, transport/SSH error) never mention ``disarmed``.
+        disarmed_lease = (
+            disarmed
+            or (proc.returncode == 2 and "disarmed" in out)
+            or (proc.returncode != 0 and "disarmed" in err.lower())
+        )
+        if disarmed_lease:
             reason = "Acer is disarmed (loaner mode); refusing Acer work"
             refused = True
         else:
