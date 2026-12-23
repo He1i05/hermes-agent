@@ -1845,12 +1845,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # cap. Set an explicit value to override the derived default in either direction.
         "max_in_progress": None,
         # Per-profile cap: positive int = no single profile runs more than N workers even if the
-        # global caps allow; blocked tasks defer to the next tick. None = no per-profile cap. Useful
-        # when fan-out would saturate one profile's model/API quota/browser pool.
-        # Unset (None) means "no per-profile cap" — backward-compatible with existing installs. Useful for
-        # fan-out workflows that would otherwise saturate one profile's local model / API quota / browser
-        # pool while leaving other profiles idle. See #21582.
+        # global caps allow; blocked tasks defer to the next tick. None = no per-profile cap.
+        # Useful when fan-out would saturate one profile's model/API quota/browser pool (#21582).
         "max_in_progress_per_profile": None,
+        # Per-profile overrides for the cap above, e.g. {builder: 3}; unlisted profiles keep the base
+        # cap. Live/reversible; default {} (cap-only, no card is ever rerouted to another profile).
+        "max_in_progress_per_profile_overrides": {},
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing
         # profile is claimable. Set = fail-closed (an empty list claims nothing). Every home has a
