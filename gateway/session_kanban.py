@@ -120,7 +120,11 @@ def kanban_launch_policy(task, cwd, config, private=None):
     can name one, before a receipt or a worker exists."""
     from gateway.session_policy import build_policy
     from hermes_cli.kanban_worker_preflight import missing_model_detail, task_model
-    params = {'source': 'cli', 'cwd': cwd}
+    # The card workspace is this session's explicit host folder: pass cwd_explicit so the
+    # frozen terminal policy also carries TERMINAL_CWD=workspace for ssh/remote backends. Without
+    # it the managed worker's terminal scope falls back to the backend default ("~" for ssh) and
+    # ignores any TERMINAL_CWD in os.environ during the turn.
+    params = {'source': 'cli', 'cwd': cwd, 'cwd_explicit': True}
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
         if value:
             params[name] = value
@@ -244,6 +248,11 @@ def bind_worker_context(frame):
         'HERMES_KANBAN_CLAIM_LOCK': context['claim_lock'], 'HERMES_KANBAN_WORKSPACE': context['workspace'],
         'HERMES_KANBAN_WORKSPACES_ROOT': context['workspaces_root'], 'HERMES_PROFILE': context['profile'],
         'HERMES_SESSION_SOURCE': 'kanban'}
+    # Pin the shadow workspace as TERMINAL_CWD, as the dispatcher-spawned worker's env is
+    # (``_default_spawn``). A valid absolute directory only: file_tools rejects relative values.
+    workspace = context['workspace']
+    if workspace and os.path.isabs(workspace) and os.path.isdir(workspace):
+        env['TERMINAL_CWD'] = workspace
     for key, value in (('HERMES_KANBAN_BRANCH', context['branch']), ('HERMES_TENANT', context['tenant']),
                        ('HERMES_KANBAN_FALLBACK_BACKEND', context.get('fallback_backend'))):
         if value:
