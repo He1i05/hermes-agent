@@ -87,7 +87,7 @@ def run_preflight_gate(
             f"{_last_preflight_pressure:,}",
             f"{request_pressure_tokens:,}",
         )
-    return run_preflight_compression(
+    _v = run_preflight_compression(
         agent, v, compressor=_compressor, request_pressure_tokens=request_pressure_tokens,
         provider_overflow_preflight=_provider_overflow_preflight,
         # An anchored figure is real usage + delta: never deferred. Only a whole-context rough
@@ -99,4 +99,13 @@ def run_preflight_gate(
         moa_prepared_request=_moa_prepared_request, system_message=system_message,
         user_message=user_message, max_compression_attempts=max_compression_attempts,
         effective_task_id=effective_task_id,
+    )
+    if _v.action != "fallthrough":
+        return _v
+    # Hard worker context ceiling: a dispatcher-owned worker compacts through the same
+    # compressor seam, or checkpoints and stops BEFORE sending an over-ceiling request.
+    from agent.worker_guardrails import enforce_worker_context_ceiling
+    return enforce_worker_context_ceiling(
+        agent, _v, request_pressure_tokens=request_pressure_tokens,
+        system_message=system_message, effective_task_id=effective_task_id,
     )

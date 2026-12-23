@@ -73,6 +73,16 @@ Rules:
   - A task that verifies, reviews or lands another task's output is not
     parallel work: say so, so the graph serialises it behind the producer.
   - Never add invented requirements the user didn't hint at.
+  - Do NOT include Step-0 knowledge-lookup blocks, the kanban lifecycle
+    protocol, or other worker boilerplate in the body — the worker prelude
+    supplies the canonical Step-0 wording once (for wiki-owning cards) plus
+    the execution rules. Keep the body task-specific.
+  - Keep the card bounded to one worker run; a mega-card is sliced into
+    dependent children instead of crammed into one body.
+  - For cards touching existing or protected files require implementer
+    handoff preservation/backup-diff evidence (backup path + sha256, diff
+    summary) in the acceptance criteria; reviews are capped at 2 rounds
+    before triage/escalation.
   - No preamble, no closing remarks, no code fences around the JSON.
   - Output only the JSON object and nothing else.
 """

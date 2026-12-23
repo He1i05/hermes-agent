@@ -1840,6 +1840,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # early failure evidence from long-running workers.
         "worker_log_rotate_bytes": 2 * 1024 * 1024,
         "worker_log_backup_count": 1,
+        # Hard per-run caps for dispatched Kanban workers (0 disables one cap). Checked
+        # before every model call; at a cap the worker writes a resume checkpoint (board
+        # comment + run event) and stops gracefully instead of silently truncating.
+        "worker_budget": {
+            "max_tokens": 8_000_000,
+            "max_api_calls": 120,
+            "max_tool_calls": 400,
+            "max_wall_seconds": 3600,
+        },
+        # Hard context ceiling (tokens) enforced on worker requests. Over the ceiling the
+        # worker compacts through the existing compressor; if it still does not fit it
+        # checkpoints and stops instead of resending a growing prompt. 0 disables.
+        "worker_context_ceiling_tokens": 160_000,
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
         # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",

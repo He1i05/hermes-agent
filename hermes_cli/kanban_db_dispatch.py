@@ -1318,6 +1318,11 @@ def _record_task_failure(
                 detail = {"failures": failures, "retry_status": retry_status}
                 if infrastructure:
                     detail["infrastructure"] = True
+                if event_payload_extra:
+                    # Keep caller evidence (e.g. a worker resume checkpoint) on the closed run and
+                    # its terminal event even when the failure limit is not tripped yet, so
+                    # build_worker_context surfaces it to the next attempt.
+                    detail.update(event_payload_extra)
                 run_id = _kb._end_run(
                     conn, task_id, outcome=outcome, status=outcome, error=error, metadata=detail,
                 )
@@ -2541,6 +2546,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         env["HERMES_KANBAN_GOAL_MODE"] = "1"
         if task.goal_max_turns is not None:
             env["HERMES_KANBAN_GOAL_MAX_TURNS"] = str(int(task.goal_max_turns))
+    if task.max_runtime_seconds is not None:
+        env["HERMES_KANBAN_MAX_RUNTIME_SECONDS"] = str(int(task.max_runtime_seconds))
     for var in ("TERMINAL_TIMEOUT", "TERMINAL_MAX_FOREGROUND_TIMEOUT"):
         override = _worker_terminal_timeout_env(task.max_runtime_seconds, env.get(var))
         if override is not None:

@@ -224,6 +224,11 @@ def prepare_iteration(
     # Appended to the newest tool result; never a synthetic user/system row.
     _maybe_inject_iteration_budget_warning(agent, messages)
 
+    # Worker guardrail soft cap (80% of any per-run token/API/tool/wall cap): one-time
+    # wrap-up notice appended to the newest tool result, cache-safe.
+    from agent.worker_guardrails import maybe_inject_worker_budget_wrapup
+    maybe_inject_worker_budget_wrapup(agent, messages)
+
     request_logger = getattr(agent, "logger", None) or logger  # same name as the origin module
     # Per-agent validation cursor skips re-parsing tool_call args already validated.
     # Identity-keyed; a rewritten list breaks the prefix match and forces a re-scan.
@@ -455,6 +460,19 @@ def begin_iteration(
             )
         return _verdict("break")
 
+    # Hard per-run worker budget (token / API / tool / wall caps). Checked BEFORE the next
+    # model call so the cap stops the turn gracefully with a checkpoint instead of truncating.
+    from agent.worker_guardrails import check_worker_budget_for_iteration, note_worker_api_call
+    _worker_budget_stop = check_worker_budget_for_iteration(agent)
+    if _worker_budget_stop:
+        _turn_exit_reason = _worker_budget_stop
+        if not agent.quiet_mode:
+            agent._safe_print(
+                f"\n⏹️  Worker budget exhausted ({_worker_budget_stop}) — writing resume checkpoint...",
+                diagnostic=True,
+            )
+        return _verdict("break")
+
     api_call_count += 1
     agent._api_call_count = api_call_count
     agent._touch_activity(f"starting API call #{api_call_count}")
@@ -470,6 +488,7 @@ def begin_iteration(
         if not agent.quiet_mode:
             agent._safe_print(f"\n⚠️  Iteration budget exhausted ({agent.iteration_budget.used}/{agent.iteration_budget.max_total} iterations used)", diagnostic=True)
         return _verdict("break")
+    note_worker_api_call(agent)
     return _verdict("fallthrough")
 
 

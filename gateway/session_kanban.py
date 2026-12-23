@@ -311,6 +311,8 @@ def bind_worker_context(frame):
             env[key] = value
     if context['goal_mode']:
         env['HERMES_KANBAN_GOAL_MODE'] = '1'
+    if context.get('max_runtime_seconds') is not None:
+        env['HERMES_KANBAN_MAX_RUNTIME_SECONDS'] = str(int(context['max_runtime_seconds']))
     from hermes_cli.kanban_db_dispatch import _worker_terminal_timeout_env
     for key in ('TERMINAL_TIMEOUT', 'TERMINAL_MAX_FOREGROUND_TIMEOUT'):
         value = _worker_terminal_timeout_env(context['max_runtime_seconds'], os.environ.get(key))

@@ -176,6 +176,8 @@ def run_tool_round(
     maybe_prepare(agent, messages, origin="tool-batch")
 
     from agent.tool_attempts import record_tool_attempts
+    from agent.worker_guardrails import record_worker_tool_calls
+    record_worker_tool_calls(agent, len(assistant_message.tool_calls))
     with record_tool_attempts(agent, assistant_msg):
         agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round

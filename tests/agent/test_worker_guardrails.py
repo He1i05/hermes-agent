@@ -1,0 +1,411 @@
+"""Worker guardrails: per-run budgets, graceful checkpoint stop, and context ceiling.
+
+Behaviour contracts, not source-shape checks: every assertion drives the public helpers
+and observes the board/row state or returned handoff.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent import worker_guardrails as wg
+
+
+def _agent(**attrs):
+    base = {
+        "session_prompt_tokens": 0,
+        "session_completion_tokens": 0,
+        "session_id": "session-1",
+        "quiet_mode": True,
+        "session_cwd": None,
+        "_interrupt_requested": False,
+        "context_compressor": SimpleNamespace(context_length=None, threshold_tokens=10_000),
+        "compression_enabled": False,
+    }
+    base.update(attrs)
+    return SimpleNamespace(**base)
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    """Isolated board + pinned worker env (never the operator's ~/.hermes)."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    from hermes_cli import kanban_db as kb
+
+    db_path = home / "kanban.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db(db_path=db_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(
+            conn, title="guardrail task", assignee="builder", workspace_kind="scratch",
+        )
+        kb.claim_task(conn, tid, claimer="test-claim-lock")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    return {"db": db_path, "task_id": tid, "workspace": workspace, "home": home}
+
+
+# ── budget resolution and accounting ─────────────────────────────────────────
+
+def test_defaults_are_safe_and_overridable():
+    b = wg.resolve_worker_budget(config={}, env={})
+    assert b.max_tokens == wg.DEFAULT_MAX_TOKENS > 0
+    assert b.max_api_calls == wg.DEFAULT_MAX_API_CALLS > 0
+    assert b.max_tool_calls == wg.DEFAULT_MAX_TOOL_CALLS > 0
+    assert b.max_wall_seconds == wg.DEFAULT_MAX_WALL_SECONDS > 0
+
+    env = {
+        "HERMES_WORKER_MAX_TOKENS": "12345",
+        "HERMES_WORKER_MAX_API_CALLS": "7",
+        "HERMES_WORKER_MAX_TOOL_CALLS": "0",  # explicit off disables this cap
+        "HERMES_WORKER_MAX_WALL_SECONDS": "90.5",
+    }
+    b2 = wg.resolve_worker_budget(config={}, env=env)
+    assert (b2.max_tokens, b2.max_api_calls, b2.max_tool_calls, b2.max_wall_seconds) == (
+        12345, 7, None, 90.5,
+    )
+
+    cfg = {"kanban": {"worker_budget": {"max_tokens": 999, "max_api_calls": 3}}}
+    b3 = wg.resolve_worker_budget(config=cfg, env={})
+    assert b3.max_tokens == 999 and b3.max_api_calls == 3
+
+    # Task runtime tightens wall-clock (both explicit arg and env pin).
+    assert wg.resolve_worker_budget(config={}, env={}, task_max_runtime=45).max_wall_seconds == 45
+    assert wg.resolve_worker_budget(
+        config={"kanban": {"worker_budget": {"max_wall_seconds": 30}}}, env={}, task_max_runtime=600
+    ).max_wall_seconds == 30
+    assert wg.resolve_worker_budget(
+        config={}, env={"HERMES_KANBAN_MAX_RUNTIME_SECONDS": "120"}
+    ).max_wall_seconds == 120
+
+    c = wg.resolve_worker_context_ceiling(config={}, env={})
+    assert c == wg.DEFAULT_CONTEXT_CEILING_TOKENS
+    assert wg.resolve_worker_context_ceiling(config={"kanban": {"worker_context_ceiling_tokens": 0}}, env={}) is None
+    assert wg.resolve_worker_context_ceiling(config={}, env={"HERMES_WORKER_CONTEXT_CEILING_TOKENS": "64000"}) == 64000
+
+
+def test_budget_exhaustion_caps_and_soft_threshold():
+    b = wg.WorkerBudget(max_tokens=1000, max_api_calls=10, max_tool_calls=5, max_wall_seconds=100)
+    b.start(now=100.0)
+    b.observe_tokens(799)
+    assert b.exceeded(now=110.0) is None
+    assert b.soft_hit(now=110.0) is None
+    b.observe_tokens(800)
+    assert b.soft_hit(now=110.0) == "tokens"
+    assert b.exceeded(now=110.0) is None
+    b.observe_tokens(1000)
+    assert b.exceeded(now=110.0) == "tokens"
+
+    b2 = wg.WorkerBudget(max_tokens=None, max_api_calls=2, max_tool_calls=None, max_wall_seconds=None)
+    b2.start(now=0.0)
+    b2.record_api_call()
+    b2.record_api_call()
+    assert b2.exceeded(now=1.0) == "api_calls"
+
+    b3 = wg.WorkerBudget(max_tokens=None, max_api_calls=None, max_tool_calls=3, max_wall_seconds=None)
+    b3.record_tool_calls(2)
+    assert b3.exceeded() is None
+    b3.record_tool_calls(1)
+    assert b3.exceeded() == "tool_calls"
+
+    b4 = wg.WorkerBudget(max_tokens=None, max_api_calls=None, max_tool_calls=None, max_wall_seconds=10)
+    b4.start(now=50.0)
+    assert b4.exceeded(now=59.0) is None
+    assert b4.exceeded(now=60.0) == "wall_seconds"
+
+
+def test_iteration_helpers_arm_only_for_owned_worker(monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    plain = _agent()
+    assert wg.init_worker_guardrails(plain, {}) is None
+    assert not hasattr(plain, "worker_budget")
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
+    worker = _agent()
+    budget = wg.init_worker_guardrails(worker, {"kanban": {"worker_budget": {"max_api_calls": 1}}})
+    assert isinstance(budget, wg.WorkerBudget) and budget.max_api_calls == 1
+    # Idempotent on the same agent (gateway caches agents across turns).
+    assert wg.init_worker_guardrails(worker, {}) is budget
+    assert worker.worker_budget.max_api_calls == 1
+
+    assert wg.check_worker_budget_for_iteration(worker) is None
+    wg.note_worker_api_call(worker)
+    assert wg.check_worker_budget_for_iteration(worker) == "worker_budget_exhausted(api_calls)"
+
+
+def test_wrapup_notice_injected_once_into_tool_tail(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_wrap")
+    agent = _agent()
+    wg.init_worker_guardrails(agent, {"kanban": {"worker_budget": {"max_tokens": 1000}}})
+    agent.session_prompt_tokens = 900  # >= 80%
+    messages = [
+        {"role": "user", "content": "do the task"},
+        {"role": "assistant", "content": "working"},
+        {"role": "tool", "name": "terminal", "content": "tool output"},
+    ]
+    assert wg.maybe_inject_worker_budget_wrapup(agent, messages) is True
+    assert "worker budget wrap-up" in messages[-1]["content"]
+    assert "kanban_comment" in messages[-1]["content"]
+    assert messages[1]["content"] == "working"  # never mutates an older cached row
+    assert len(messages) == 3  # never a synthetic user/system row
+
+    before = messages[-1]["content"]
+    assert wg.maybe_inject_worker_budget_wrapup(agent, messages) is False
+    assert messages[-1]["content"] == before
+
+    # A persisted tool row is cached: no in-place rewrite.
+    agent2 = _agent()
+    wg.init_worker_guardrails(agent2, {"kanban": {"worker_budget": {"max_tokens": 1000}}})
+    agent2.session_prompt_tokens = 950
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+
+    persisted = [{"role": "tool", "content": "old", _DB_PERSISTED_MARKER: True}]
+    assert wg.maybe_inject_worker_budget_wrapup(agent2, persisted) is False
+    assert persisted[0]["content"] == "old"
+
+
+# ── graceful stop / resume handoff ───────────────────────────────────────────
+
+def test_graceful_budget_stop_preserves_deliverables_and_board_resume(board):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    workspace = board["workspace"]
+    deliverable = workspace / "report.md"
+    deliverable.write_text("the deliverable survives\n", encoding="utf-8")
+    messages = [
+        {"role": "user", "content": "produce report.md"},
+        {"role": "assistant", "content": "writing", "tool_calls": [
+            {"id": "1", "type": "function", "function": {
+                "name": "write_file",
+                "arguments": json.dumps({"path": "report.md", "content": "the deliverable survives\n"}),
+            }},
+        ]},
+        {"role": "tool", "name": "write_file", "content": '{"success": true}'},
+    ]
+    agent = _agent(
+        worker_budget=wg.WorkerBudget(max_tokens=10, max_api_calls=2, max_tool_calls=5, max_wall_seconds=600),
+        session_prompt_tokens=12,
+        session_completion_tokens=3,
+    )
+    agent._turn_file_mutation_paths = {str(deliverable)}
+
+    handoff = wg.finish_worker_budget_stop(
+        agent, messages=messages, reason="worker_budget_exhausted(tokens)"
+    )
+    assert "Worker guardrail stop" in handoff and "worker_budget" in handoff
+    assert str(workspace) in handoff
+    assert str(deliverable.resolve()) in handoff
+    assert "resume checkpoint" in handoff.lower()
+    assert deliverable.read_text(encoding="utf-8") == "the deliverable survives\n"
+
+    meta = agent._worker_guardrail_stop
+    assert meta["kind"] == "worker_budget" and meta["persisted"] is True
+    assert str(deliverable.resolve()) in meta["deliverables"]
+
+    with kbc.connect_closing(board["db"]) as conn:
+        comments = kb.list_comments(conn, board["task_id"])
+        assert any("Worker guardrail stop" in c.body and "Resume state" in c.body for c in comments)
+        assert any("report.md" in c.body for c in comments)
+        run = conn.execute(
+            "SELECT outcome, status, error, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (board["task_id"],),
+        ).fetchone()
+        assert run["outcome"] == "timed_out" and run["status"] == "timed_out"
+        assert "Worker guardrail stop" in (run["error"] or "")
+        run_meta = json.loads(run["metadata"])
+        assert run_meta["guardrail"] == "worker_budget"
+        assert run_meta["resume_state"]["session_id"] == "session-1"
+        assert str(deliverable.resolve()) in run_meta["resume_state"]["deliverables"]
+        task = kb.get_task(conn, board["task_id"])
+        assert task.status == "ready"  # requeued for a resumed attempt below failure_limit
+        assert task.consecutive_failures == 1
+
+    # The next attempt's worker context carries the resume checkpoint.
+    with kbc.connect_closing(board["db"]) as conn:
+        ctx = kb.build_worker_context(conn, board["task_id"])
+    assert "Worker guardrail stop" in ctx and "report.md" in ctx
+
+    # Idempotent: a second finalize path never writes a duplicate checkpoint.
+    assert wg.finish_worker_budget_stop(agent, messages=messages, reason=agent._worker_guardrail_stop["reason"])
+    with kbc.connect_closing(board["db"]) as conn:
+        assert len([c for c in kb.list_comments(conn, board["task_id"]) if "Worker guardrail stop" in c.body]) == 1
+
+
+def test_budget_stop_via_finalizer_resolver(board):
+    from agent.turn_finalizer import _resolve_budget_fallback
+
+    messages = [{"role": "user", "content": "work"}, {"role": "assistant", "content": "partial note"}]
+    agent = _agent(worker_budget=wg.WorkerBudget(max_tokens=1), session_prompt_tokens=5)
+    final_response, reason, preserved, interrupted = _resolve_budget_fallback(
+        agent, final_response=None, api_call_count=3, interrupted=False, failed=False,
+        messages=messages, _turn_exit_reason="worker_budget_exhausted(tokens)",
+        _pending_verification_response=None, _pending_verification_response_previewed=False,
+        logger=logging.getLogger(__name__),
+    )
+    assert reason == "worker_budget_exhausted(tokens)"
+    assert preserved is False and interrupted is False
+    assert "Worker guardrail stop" in final_response
+    assert agent._worker_guardrail_stop["persisted"] is True
+
+
+# ── enforced context ceiling + checkpoint/resume ─────────────────────────────
+
+class _FakeVerdict:
+    def __init__(self, messages, *, pressure_attempts=0):
+        self.action = "fallthrough"
+        self.result = None
+        self.pending_moa_prepared_request = None
+        self.messages = messages
+        self.active_system_prompt = "sys"
+        self.conversation_history = None
+        self.api_call_count = 2
+        self.compression_attempts = pressure_attempts
+        self.max_compression_attempts = 3
+        self.final_response = None
+        self.failed = False
+        self._turn_exit_reason = "unknown"
+        self._compression_timeout_exhausted = False
+        self._preflight_compression_blocked = False
+        self._provider_overflow_recovery_pending = False
+        self._last_preflight_pressure = None
+
+
+def test_context_ceiling_passes_under_ceiling_and_compacts_over_it(monkeypatch):
+    from agent import conversation_compression
+
+    monkeypatch.setattr(
+        conversation_compression, "conversation_history_after_compression",
+        lambda agent, messages, history: history,
+    )
+    messages = [{"role": "user", "content": "x" * 500}, {"role": "assistant", "content": "y"}]
+    compressed = [{"role": "user", "content": "summary"}]
+    calls = []
+
+    def fake_compress(msgs, system_message, **kwargs):
+        calls.append(kwargs["trigger"])
+        return compressed, "compact-sys"
+
+    agent = _agent(
+        worker_context_ceiling_tokens=1000,
+        compression_enabled=True,
+        _compress_context=fake_compress,
+        iteration_budget=SimpleNamespace(refund=lambda: None),
+        _worker_ceiling_compactions=0,
+    )
+    under = _FakeVerdict(messages)
+    assert wg.enforce_worker_context_ceiling(
+        agent, under, request_pressure_tokens=999, system_message="sys", effective_task_id="t"
+    ) is under
+    assert under.action == "fallthrough" and calls == []
+
+    over = _FakeVerdict(messages)
+    out = wg.enforce_worker_context_ceiling(
+        agent, over, request_pressure_tokens=1500, system_message="sys", effective_task_id="t"
+    )
+    assert out.action == "continue"
+    assert out.messages is compressed and out.active_system_prompt == "compact-sys"
+    assert calls == ["worker_ceiling"]
+    assert out.api_call_count == 1  # the unspent pre-API iteration was refunded
+    assert agent._worker_ceiling_compactions == 1
+
+
+def test_context_ceiling_stops_with_checkpoint_when_compaction_cannot_shrink(board, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    deliverable = board["workspace"] / "notes.md"
+    deliverable.write_text("saved before ceiling stop\n", encoding="utf-8")
+    messages = [
+        {"role": "user", "content": "long task"},
+        {"role": "assistant", "content": "partial", "tool_calls": [
+            {"id": "1", "type": "function", "function": {
+                "name": "write_file", "arguments": json.dumps({"path": "notes.md"}),
+            }},
+        ]},
+        {"role": "tool", "name": "write_file", "content": "ok"},
+    ]
+    agent = _agent(
+        worker_context_ceiling_tokens=500,
+        compression_enabled=True,
+        _compress_context=lambda msgs, sysmsg, **kw: (msgs, "sys"),  # no progress
+        iteration_budget=SimpleNamespace(refund=lambda: None),
+        _worker_ceiling_compactions=2,  # compaction budget already spent
+    )
+    v = _FakeVerdict(messages)
+    out = wg.enforce_worker_context_ceiling(
+        agent, v, request_pressure_tokens=900, system_message="sys", effective_task_id="t"
+    )
+    assert out.action == "break" and out.failed is True
+    assert out._turn_exit_reason == "worker_context_ceiling(500)"
+    assert "Worker guardrail stop" in out.final_response
+    assert "worker_context_ceiling" in out.final_response
+    assert deliverable.read_text(encoding="utf-8") == "saved before ceiling stop\n"
+    assert out.api_call_count == 1
+    meta = agent._worker_guardrail_stop
+    assert meta["kind"] == "worker_context_ceiling" and meta["persisted"] is True
+    assert str(deliverable.resolve()) in meta["deliverables"]
+    with kbc.connect_closing(board["db"]) as conn:
+        comments = kb.list_comments(conn, board["task_id"])
+        assert any("worker_context_ceiling" in c.body for c in comments)
+        run = conn.execute(
+            "SELECT outcome FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (board["task_id"],),
+        ).fetchone()
+        assert run["outcome"] == "timed_out"
+
+
+def test_context_ceiling_disabled_or_window_bounded():
+    agent = _agent(worker_context_ceiling_tokens=100_000,
+                   context_compressor=SimpleNamespace(context_length=80_000))
+    # 75% of an 80k window = 60k, tighter than the configured ceiling.
+    assert wg.effective_worker_context_ceiling(agent) == 60_000
+    agent2 = _agent(worker_context_ceiling_tokens=0,
+                    context_compressor=SimpleNamespace(context_length=None))
+    assert wg.effective_worker_context_ceiling(agent2) is None
+    # Non-worker agents (no armed guardrails) are never subject to a ceiling.
+    plain = _agent(context_compressor=SimpleNamespace(context_length=200_000))
+    assert wg.effective_worker_context_ceiling(plain) is None
+
+
+def test_worker_no_execute_code_path_uses_scriptfile(tmp_path):
+    """The worker's permitted Python path (a script file) runs with no execute_code tool."""
+    import contextlib
+    import io
+    import runpy
+
+    from hermes_cli.kanban_worker_prelude import build_worker_prelude
+
+    prelude = build_worker_prelude(title="Fix gateway timeout", body="Adjust the retry timer.")
+    assert "python3 <scriptfile>" in prelude
+    assert "`execute_code`" in prelude and "auto-denied" in prelude
+    assert "`python3 <scriptfile>` (permitted)" in prelude
+    script = tmp_path / "probe.py"
+    script.write_text("print('scriptfile-ok')\n", encoding="utf-8")
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        runpy.run_path(str(script), run_name="__main__")
+    assert buffer.getvalue().strip() == "scriptfile-ok"
+
+
+def test_config_defaults_declare_worker_guardrail_keys():
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    kanban = DEFAULT_CONFIG["kanban"]
+    assert kanban["worker_budget"]["max_tokens"] > 0
+    assert kanban["worker_budget"]["max_api_calls"] > 0
+    assert kanban["worker_budget"]["max_tool_calls"] > 0
+    assert kanban["worker_budget"]["max_wall_seconds"] > 0
+    assert kanban["worker_context_ceiling_tokens"] > 0

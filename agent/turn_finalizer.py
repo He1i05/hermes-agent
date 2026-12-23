@@ -142,6 +142,15 @@ def _resolve_budget_fallback(
 ) -> tuple[Any, Any, bool, Any]:
     """Iteration-budget exhaustion. Returns ``(final_response, _turn_exit_reason,
     preserved_verification_fallback, interrupted)``."""
+    if str(_turn_exit_reason or "").startswith("worker_budget_exhausted(") and not interrupted:
+        # Per-run worker budget cap: stop gracefully with a resume checkpoint instead of
+        # silently truncating; the board write + deliverables preservation live in
+        # agent/worker_guardrails.py.
+        if final_response is None:
+            from agent.worker_guardrails import finish_worker_budget_stop
+
+            final_response = finish_worker_budget_stop(agent, messages=messages, reason=_turn_exit_reason)
+        return final_response, _turn_exit_reason, False, interrupted
     budget_exhausted = (
         api_call_count >= agent.max_iterations or agent.iteration_budget.remaining <= 0
     )
@@ -914,6 +923,9 @@ def finalize_turn(
     }
     if agent._tool_guardrail_halt_decision is not None:
         result["guardrail"] = agent._tool_guardrail_halt_decision.to_metadata()
+    _worker_guardrail_stop = getattr(agent, "_worker_guardrail_stop", None)
+    if isinstance(_worker_guardrail_stop, dict):
+        result["worker_guardrail_stop"] = _worker_guardrail_stop
     # Persistence failures already set failed=True; also stamp `error` so the gateway
     # surfaces status="error" (desktop can toast) instead of a quiet complete frame, plus
     # the machine-readable cause 'session_persistence_failed:<locked|compression|...>'.

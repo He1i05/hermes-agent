@@ -81,6 +81,19 @@ Rules:
     context — be specific about goal, approach, and acceptance criteria.
     Never assert a machine fact the worker cannot re-check (a commit SHA,
     "the tree is clean"): name the command that reads it instead.
+  - Do NOT paste Step-0 knowledge-lookup blocks, the kanban lifecycle
+    protocol, or other worker boilerplate into card bodies. The worker
+    prelude renders the canonical Step-0 wording once (for wiki-owning
+    cards) plus the execution rules; bodies carry only task-specific spec.
+  - Slice mega-cards into bounded children: each child should fit one
+    worker run (clear deliverable, verifiable acceptance). If a body would
+    need several independent deliverables, split it into multiple children
+    with `parents` expressing order.
+  - For any card touching existing or protected files, require the
+    implementer handoff to include preservation/backup-diff evidence
+    (backup path + sha256, diff summary). Cap review at 2 rounds; an
+    unresolved second-round defect escalates to triage instead of another
+    rework loop.
 
 Repo work is worktree-only — apply this to EVERY child that changes files
 in the Hermes repo:

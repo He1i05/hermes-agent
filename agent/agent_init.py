@@ -1256,6 +1256,11 @@ def _apply_agent_section(agent, _agent_cfg):
     except (TypeError, ValueError):
         agent._auto_recovery_cycles = 5
 
+    # Per-run guardrails (budget + context ceiling) arm only for dispatcher-owned kanban
+    # workers; every other execution leaves them unset (agent/worker_guardrails.py).
+    from agent.worker_guardrails import init_worker_guardrails
+    init_worker_guardrails(agent, _agent_cfg)
+
 
 def _positive_int(raw: Any) -> Optional[int]:
     """``int(raw)`` when positive, else None."""

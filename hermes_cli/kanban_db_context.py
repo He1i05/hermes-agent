@@ -106,9 +106,16 @@ def _ctx_header(lines: list[str], task: Task, capped: bool) -> None:
     if task.branch_name:
         lines.append(f"Branch:   {task.branch_name}")
     lines.append("")
-    if task.body and task.body.strip():
+    # Shared worker prelude: canonical Step-0 (once) + execution rules. Repeated Step-0 /
+    # lifecycle boilerplate is stripped from the card body so it never multiplies per card.
+    from hermes_cli.kanban_worker_prelude import build_worker_prelude, strip_worker_boilerplate
+
+    lines.append(build_worker_prelude(title=task.title, body=task.body).rstrip())
+    lines.append("")
+    clean_body = strip_worker_boilerplate(task.body)
+    if clean_body:
         lines.append("## Body")
-        lines.append(_ctx_cap(task.body, task.id, capped, _CTX_MAX_BODY_BYTES))
+        lines.append(_ctx_cap(clean_body, task.id, capped, _CTX_MAX_BODY_BYTES))
         lines.append("")
 
 

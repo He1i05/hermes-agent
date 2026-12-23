@@ -26,6 +26,56 @@ This is a reporting opportunity, not a guarantee that a model will heed the noti
 Ordinary conversations and delegated children do not inherit the automatic Kanban
 checkpoint; their iteration warning remains opt-in.
 
+### Worker budgets, context ceiling, and shared prelude
+
+Dispatcher-owned workers arm hard **per-run guardrails** (ordinary chat, cron and
+`delegate_task` children do not). Defaults are safe and overridable:
+
+| Key / env override | Default | Cap |
+|---|---|---|
+| `kanban.worker_budget.max_tokens` / `HERMES_WORKER_MAX_TOKENS` | `8000000` | cumulative prompt + completion tokens |
+| `kanban.worker_budget.max_api_calls` / `HERMES_WORKER_MAX_API_CALLS` | `120` | model API calls |
+| `kanban.worker_budget.max_tool_calls` / `HERMES_WORKER_MAX_TOOL_CALLS` | `400` | tool calls |
+| `kanban.worker_budget.max_wall_seconds` / `HERMES_WORKER_MAX_WALL_SECONDS` | `3600` | wall-clock seconds (tightened by a card's `max_runtime_seconds`) |
+| `kanban.worker_context_ceiling_tokens` / `HERMES_WORKER_CONTEXT_CEILING_TOKENS` | `160000` | hard request-token ceiling (also capped at 75% of the model window) |
+
+Setting any cap to `0` (or an off value) disables that individual cap. At 80% of a cap
+the worker gets one cache-safe wrap-up notice appended to the newest tool result; at 100%
+the turn stops **before** the next model call. `kanban.worker_context_ceiling_tokens`
+reuses the normal context compressor to compact an over-ceiling request; if the request
+still does not fit (or compression is disabled/exhausted), the worker stops instead of
+resending a growing prompt.
+
+A guardrail stop is graceful, never a silent truncation. The worker writes a resume
+checkpoint to its board card — a `kanban_comment` with the reason, usage, session id,
+workspace, **deliverables preserved on disk**, last step and resume hint, plus a
+`worker_guardrail_stop` payload on the run's terminal `timed_out` record — and returns
+that handoff as the final response. The workspace and written files are left untouched;
+the card is requeued (or blocked after `failure_limit`) and the next attempt reads the
+checkpoint from `build_worker_context()` and continues instead of starting over.
+
+Rollback: set individual caps or `kanban.worker_context_ceiling_tokens` to `0` via
+`hermes config set`, unset the `HERMES_WORKER_*` env overrides, or restore
+`kanban.worker_budget` defaults; no code change or restart of finished work is needed.
+The checkpoint/compaction path never deletes files, so rollback cannot lose deliverables.
+
+**Shared worker prelude.** The repeated Step-0 knowledge-lookup block and kanban-lifecycle
+boilerplate are rendered once by the worker prelude instead of being copied into every card
+body. Card bodies that still carry the canonical `## Step 0 — KNOWLEDGE LOOKUP` block (or
+the condensed `Step 0 (mandatory): …` paragraph) are stripped before rendering and the
+canonical wording appears exactly once in the worker context, only when the card is
+wiki-owning. The prelude also states the worker execution rule: run Python as
+`python3 <scriptfile>` — `execute_code`, `python3 -c`, and `python3 - <<'PY'` heredocs are
+auto-denied in worker sessions. Decomposers/specifiers are instructed not to paste this
+boilerplate into new card bodies.
+
+**Review evidence, 2-round cap, and mega-card slicing.** Implementer handoffs must include
+preservation/backup-diff evidence (backup path + sha256, diff summary) for any change to
+protected or existing files; review is capped at **2 rounds** — an unresolved second-round
+defect goes to triage/escalation instead of another rework loop. Cards that outgrow one
+bounded worker run must be sliced into dependent child cards (`kanban_create(...,
+parents=[...])`) instead of being crammed into one mega-card.
+
 ### Two surfaces: the model talks through tools, you talk through the CLI
 
 The board has two front doors, both backed by the same `~/.hermes/kanban.db`:
@@ -647,6 +697,13 @@ Keep secrets, raw logs, tokens, OAuth material, and unrelated transcripts out of
 `metadata`. Store pointers and summaries instead. If a task has no files or
 tests, say so explicitly in `summary` and use `metadata` for the evidence that
 does exist, such as source URLs, issue ids, or manual review steps.
+
+**Preservation / backup-diff evidence (required for existing or protected files).**
+An implementer handoff that modifies a protected file or an existing file must include
+preservation evidence: the backup path + sha256 of the pre-change file (or a cited
+VCS-verified base) and the diff summary. A handoff without that evidence is incomplete
+and should be returned for changes; review is capped at **2 rounds**, after which an
+unresolved defect is escalated to triage rather than looping another rework round.
 
 ### The worker lifecycle
 

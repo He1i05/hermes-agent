@@ -47,6 +47,11 @@ The second command changes the number of saved output files per job. Use `hermes
 | `delegation.max_summary_chars` | `24000` | Static limit on returned summary characters. Zero removes this limit, not the parent's context budget. |
 | `delegation.subagent_auto_approve` | `false` | Let the noninteractive worker callback approve commands without asking. Leave off for untrusted work. |
 | `kanban.notify_in_gateway` | `true` | Poll and deliver board subscriptions. This is separate from dispatching work. |
+| `kanban.worker_budget.max_api_calls` | `120` | Per-run API-call cap for a dispatched worker; `0` disables it. |
+| `kanban.worker_budget.max_tokens` | `8000000` | Per-run cumulative prompt + completion token cap for a worker; `0` disables it. |
+| `kanban.worker_budget.max_tool_calls` | `400` | Per-run tool-call cap for a dispatched worker; `0` disables it. |
+| `kanban.worker_budget.max_wall_seconds` | `3600` | Per-run wall-clock cap for a dispatched worker; `0` disables it. |
+| `kanban.worker_context_ceiling_tokens` | `160000` | Hard request-token ceiling for worker sessions; over it the worker compacts or checkpoints and stops. `0` disables it. |
 | `kanban.worker_log_backup_count` | `1` | Rotated log copies per worker. Zero keeps no previous copy. |
 | `kanban.worker_log_rotate_bytes` | `2097152` | Rotate a worker log above this size in bytes (2 MiB by default). |
 | `bot_mode.turn_wait_seconds` | `120` | Seconds a delivery can wait for the receiving agent's current turn before reporting `target_busy`. |
