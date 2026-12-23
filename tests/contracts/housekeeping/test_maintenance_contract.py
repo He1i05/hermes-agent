@@ -501,6 +501,16 @@ def test_compact_settled_results_compacts_nothing_before_the_retry_horizon(backe
     assert backend.open(scope_a).maintenance.compact_settled_results() == 0
 
 
+def test_prune_settled_admissions_prunes_nothing_without_settled_rows_or_a_valid_window(backend, scope_a):
+    _live(backend, scope_a, "pa-one")
+    store_a = backend.open(scope_a)
+    # CONTRACT: nothing settled past a legal retention window, and 0 / a horizon-short window disables the pass.
+    assert store_a.maintenance.prune_settled_admissions() == 0
+    assert store_a.maintenance.prune_settled_admissions(0) == 0
+    assert store_a.maintenance.prune_settled_admissions(7) == 0
+    assert store_a.sessions.get(SessionId("pa-one")) is not None
+
+
 def test_retained_tree_is_live_reads_sessions_inside_the_tree(backend, scope_a, tmp_path):
     store_a = backend.open(scope_a)
     tree = tmp_path / "wt"

@@ -453,6 +453,33 @@ def test_delegation_ledger_two_profile_isolation(backend, scope_a, scope_b, cloc
     assert coord_a.complete_delivery(delegation_id=did, claim_id="b") is False
 
 
+def test_a_dropped_undelivered_completion_is_lost_listed_and_reconciled_without_double_replay(backend, scope_a, clock):
+    coord = backend.open(scope_a).coordination
+    spent, delivered, live = (dispatch(coord, f"d-{name}") for name in ("spent", "delivered", "live"))
+    for did in (spent, delivered):
+        complete(coord, did)
+    assert coord.claim_delivery(delegation_id=delivered, claim_id="c") is True
+    assert coord.complete_delivery(delegation_id=delivered, claim_id="c") is True
+    assert coord.claim_delivery(delegation_id=spent, claim_id="drop") is True
+    assert coord.drop_delivery(delegation_id=spent, claim_id="drop") is True
+    lost = coord.list_lost_delegation_completions()
+    assert [row.delegation_id for row in lost] == [spent]
+    assert (lost[0].state, lost[0].delivery_state, lost[0].result) == ("completed", DeliveryState.DROPPED, {"status": "completed"})
+    # CONTRACT: only a dropped, never-delivered completion is lost; a delivered or running row is not and cannot be reopened.
+    for did in (delivered, live, DelegationId("missing")):
+        assert coord.reopen_lost_delegation_completion(delegation_id=did) is None
+    reopened = coord.reopen_lost_delegation_completion(delegation_id=spent)
+    assert reopened == PendingCompletion(delegation_id=spent, event={"delegation_id": str(spent), "status": "completed"},
+                                         completed_at=NOW, dispatched_at=NOW)
+    row = coord.get_delegation(delegation_id=spent)
+    assert (row.state, row.delivery_state, row.delivery_attempts) == ("completed", DeliveryState.PENDING, 0)
+    assert coord.list_lost_delegation_completions() == ()
+    # CONTRACT: reconciling twice is refused and the delivery claim still admits one consumer.
+    assert coord.reopen_lost_delegation_completion(delegation_id=spent) is None
+    assert coord.claim_delivery(delegation_id=spent, claim_id="one") is True
+    assert coord.claim_delivery(delegation_id=spent, claim_id="two") is False
+
+
 def test_live_delegation_owners_are_the_active_rows_stamps(backend, scope_a, scope_b, clock):
     coord = backend.open(scope_a).coordination
     assert coord.list_active_delegation_owners() == ()

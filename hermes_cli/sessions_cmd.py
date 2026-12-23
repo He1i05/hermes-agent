@@ -1431,6 +1431,42 @@ def _cmd_stats(args, *, persistence=None):
         print(f"Database size: {_size_mb(db_path):.1f} MB")
 
 
+def _cmd_lost_completions(args, *, persistence=None):
+    """Report (and with --reconcile, requeue) async delegation completions whose delivery was dropped
+    without reaching their parent. Requeueing clears only the claim and the attempt budget on a row
+    that was never delivered; the next delivery claim stays the single-consumer fence."""
+    from persistence.core.identity import DelegationId
+    lost = persistence.coordination.list_lost_delegation_completions()
+    reconcile = list(getattr(args, "reconcile", None) or [])
+    if not reconcile:
+        if getattr(args, "json", False):
+            print(json.dumps([{"delegation_id": str(row.delegation_id), "state": row.state,
+                               "completed_at": row.completed_at, "delivery_attempts": row.delivery_attempts,
+                               "origin_session": row.origin_session} for row in lost], indent=2))
+        elif not lost:
+            print("No lost async delegation completions.")
+        else:
+            print(f"{len(lost)} lost async delegation completion(s) (dropped without reaching their parent):")
+            for row in lost:
+                when = _relative_time(row.completed_at) if row.completed_at else "unknown time"
+                print(f"  {row.delegation_id}  {row.state}  {when}  {row.delivery_attempts} delivery attempt(s)")
+            print("Requeue one with: hermes sessions lost-completions --reconcile <delegation_id>")
+        return 0
+    outcomes = []
+    for delegation_id in reconcile:
+        offer = persistence.coordination.reopen_lost_delegation_completion(
+            delegation_id=DelegationId(delegation_id))
+        outcomes.append((delegation_id, offer is not None))
+    if getattr(args, "json", False):
+        print(json.dumps({"reconciled": [did for did, ok in outcomes if ok],
+                          "refused": [did for did, ok in outcomes if not ok]}, indent=2))
+    else:
+        for did, ok in outcomes:
+            print(f"Requeued {did} (pending; the owning process offers it once)" if ok
+                  else f"Refused {did}: not a lost (dropped, undelivered) completion")
+    return 0 if any(ok for _did, ok in outcomes) else 1
+
+
 # -- dispatch -----------------------------------------------------------------
 
 def _cmd_repair_profiles(args):
@@ -1468,7 +1504,7 @@ _DB_HANDLERS = {
     "retitle-skills": _cmd_retitle_skills, "browse": _cmd_browse, "optimize": _cmd_optimize,
     "clean-markers": _cmd_clean_markers, "optimize-storage": _cmd_optimize_storage,
     "repair-routing": _cmd_repair_routing, "repair-prompts": _cmd_repair_prompts, "stats": _cmd_stats,
-    "refresh-prompts": _cmd_refresh_prompts,
+    "refresh-prompts": _cmd_refresh_prompts, "lost-completions": _cmd_lost_completions,
 }
 
 
@@ -1478,6 +1514,8 @@ def _print_empty_store(action: str, args) -> None:
         print("Total sessions: 0\nTotal messages: 0")
     elif action == "pinned":
         print("[]" if getattr(args, "json", False) else "No pinned sessions. Pin one with: hermes sessions pin <session_id>")
+    elif action == "lost-completions":
+        print("[]" if getattr(args, "json", False) else "No lost async delegation completions.")
     else:
         print("No sessions found.")
 
@@ -1501,7 +1539,9 @@ def cmd_sessions(args, sessions_parser=None):
         and getattr(args, "yes", False) and getattr(args, "session_id", None)
         and getattr(args, "format", None) in ("md", "qmd")
     )
-    observational = action in _OBSERVATIONAL_DB_ACTIONS or (action == "export" and not deleting_export)
+    observational = (action in _OBSERVATIONAL_DB_ACTIONS
+                     or (action == "lost-completions" and not getattr(args, "reconcile", None))
+                     or (action == "export" and not deleting_export))
     if action == "prune":
         # The always-on gateway owns the store: this process only reads the preview, the owner
         # deletes. No gateway: the local prune below, behind the holder scan, as before.

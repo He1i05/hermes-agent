@@ -474,6 +474,10 @@ class InMemoryMaintenance:
         """Reference limit: stored results are kept whole (session retirement does not compact them here either)."""
         return 0
 
+    def prune_settled_admissions(self, retention_days: int = 30) -> int:
+        """Reference limit: admission history is kept whole (the reference backend keeps no stored results either)."""
+        return 0
+
     def auto_archive_lineage(self, session_id: SessionId) -> bool:
         table = self._rows()
         if session_id not in table:

@@ -614,6 +614,14 @@ class CoordinationRepository(SubagentLedger, Protocol):
         """One write: a delivered row with a spent budget becomes ``dropped`` (None); a delivered row with an event returns to ``pending`` and is returned, or dropped when older than 48 h (None)."""
         ...
 
+    def list_lost_delegation_completions(self) -> tuple[DelegationRecord, ...]:
+        """One read: every terminal completion whose delivery was dropped without reaching its parent (``state != 'running' AND delivery_state='dropped' AND delivered_at IS NULL AND event_json IS NOT NULL``), ordered by completion time then delegation id. Its result stays queryable on the record."""
+        ...
+
+    def reopen_lost_delegation_completion(self, *, delegation_id: DelegationId) -> Optional[PendingCompletion]:
+        """One write: reconcile one lost completion (the row :meth:`list_lost_delegation_completions` returns that was NEVER delivered: ``delivered_at IS NULL``, ``event_json`` present, not running) by putting it back to ``pending`` with its claim cleared and its attempt budget reset, and return it as an offer to replay; ``None`` when the row is not such a lost completion (already delivered, pending, running or missing). The delivery claim stays the single-consumer fence (a concurrent claimant gets ``claim_delivery`` on the same row), so a reconciled completion never replays twice."""
+        ...
+
     def delete_unscheduled_delegation(self, *, delegation_id: DelegationId, registration_id: str) -> None:
         """Retract only the local running dispatch of that registration, and only while it has no results."""
         ...

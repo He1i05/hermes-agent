@@ -1338,6 +1338,59 @@ and the scope it was measured against (`across its lineage` or
 `hermes sessions export` still works for such sessions; its JSON/JSONL
 backup needs each session to stay under `max_export_messages`.
 
+### Stale Admission Sweep and Admission Retention
+
+Every session input is a durable `session_admissions` row: `queued` → `started` → `terminal`, and
+`unknown` when a turn was lost across a restart (never replayed, because its side effects are
+unknown). Two maintenance paths keep that ledger from piling up; both are bounded, transactional and
+log their counts by profile and reason.
+
+**Startup sweep of stale admissions** (`sessions.stale_admission_grace_days`, default `7`, `0`
+disables) runs at gateway startup after boot recovery:
+
+- Kanban card attempts (`kanban:[...]` request ids), cron runs, webhook deliveries, process
+  completions and chat messages lost across a restart settle interrupted through the normal
+  unattended-unknown boot recovery — nobody is left to `/discard` them.
+- A lost local/Desktop/TUI/API turn that nobody acknowledged on a session idle at least
+  `stale_admission_grace_days` settles through the same fenced resolution as `/discard`: terminal
+  `interrupted`, a notice committed to the transcript, never re-run. Queued input stranded behind
+  that turn on the same session is cancelled (terminal `cancelled`) so a week-old queued turn is
+  not replayed when the session is resumed. A row admitted by the current boot, a row of a live
+  (started) turn, a detached-worker-held execution and anything inside the grace window are never
+  touched; the sweep is idempotent (a second pass finds nothing).
+- A Desktop/TUI/API client still keeps Retry/Discard on a recent lost turn; the grace window only
+  closes turns nobody came back for.
+
+**Admission-row retention** (`sessions.admission_retention_days`, default `30`, minimum `8`, `0`
+disables) runs on the automatic-maintenance pass (`sessions.auto_prune: true` or
+`sessions.auto_archive: true`): one bounded batch (at most 200 rows per pass) of terminal
+`session_admissions` rows settled longer than the window ago is deleted together with their stored
+results (`gateway.admission.result.v1.*` `state_meta` keys, the largest part of a settled turn's
+bytes) and recorded waits, and the pass's `VACUUM` trigger counts the freed rows. Unsettled rows
+(`queued`/`started`/`unknown`) and in-flight `steering` results are never pruned, and the 7-day
+exact-retry horizon is never cut: `admission_retention_days` below `8` is refused. The session
+transcript stays — it is the audit history; admission rows are delivery machinery.
+
+**Lost async-completion replays.** A delegated background child's completion whose delivery was
+dropped before it reached its parent (attempt budget spent, or past the 48 h startup replay window)
+is still in the ledger with its result. Gateway startup logs a warning naming how many were lost, and
+the list is available to script:
+
+```bash
+hermes sessions lost-completions                 # list lost completions (JSON with --json)
+hermes sessions lost-completions --reconcile <DELEGATION_ID>
+```
+
+`--reconcile` puts a dropped, never-delivered completion back to `pending` with its claim and attempt
+budget cleared, so the owning process offers it once. A delivered row is refused, and the delivery
+claim remains the single-consumer fence — nothing replays twice.
+
+**Back up before pruning.** Pruning deletes rows in place; to roll back, take a copy first (for
+example `cp ~/.hermes/state.db ~/.hermes/state.db.pre-prune` with the gateway stopped, or
+`hermes sessions export` for a logical backup) and restore that copy to undo. Setting
+`admission_retention_days: 0` (or `auto_prune: false`) stops automatic admission pruning;
+`stale_admission_grace_days: 0` stops the startup sweep.
+
 ### Manual Cleanup
 
 ```bash
