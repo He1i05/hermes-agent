@@ -10,6 +10,7 @@ from hermes_cli.config_defaults_acer_overflow import ACER_OVERFLOW_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_defaults_curator import CURATOR_DEFAULTS
 from hermes_cli.config_defaults_retention import RETENTION_DEFAULTS
+from hermes_cli.config_defaults_session_admissions import SESSION_ADMISSION_DEFAULTS
 from hermes_cli.config_schema import (
     AttachmentsSection,
     DatabaseSection,
@@ -1841,11 +1842,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # cap. Set an explicit value to override the derived default in either direction.
         "max_in_progress": None,
         # Per-profile cap: positive int = no single profile runs more than N workers even if the
-        # global caps allow; blocked tasks defer to the next tick. None = no per-profile cap.
-        # Useful when fan-out would saturate one profile's model/API quota/browser pool (#21582).
+        # global caps allow; blocked tasks defer; None = no cap (#21582).
         "max_in_progress_per_profile": None,
-        # Per-profile overrides for the cap above, e.g. {builder: 3}; unlisted profiles keep the base
-        # cap. Live/reversible; default {} (cap-only, no card is ever rerouted to another profile).
+        # Per-profile overrides for the cap above (e.g. {builder: 3}); live/reversible; default {}.
         "max_in_progress_per_profile_overrides": {},
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing
@@ -2248,17 +2247,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Seconds before a local session with no viewer is ended (resumable) once its turn settles; 0 = never; after a
         # restart also >= 6h idle. Unset: dashboard.ws_orphan_reap_grace_s: 0 / startup_orphan_sweep: false opt out.
         "orphan_end_grace_s": 300.0,
-        # Boot sweep of stale session admissions: a lost turn (unknown, or dangling queued input)
-        # whose owning boot is gone and whose session has been idle at least this many days settles
-        # interrupted at gateway startup — never replayed — so its FIFO is not paused forever.
-        # 0 disables the grace sweep (kanban attempts, unattended deliveries and chat messages
-        # still settle through the unattended-unknown boot recovery).
-        "stale_admission_grace_days": 7,
-        # Retention for terminal session_admissions rows and their stored results: the automatic
-        # maintenance pass (sessions.auto_prune: true / auto_archive: true) deletes settled admission
-        # rows older than this many days in bounded batches, and its VACUUM trigger counts them.
-        # Minimum 8 (the 7-day exact-retry horizon is never pruned); 0 disables admission pruning.
-        "admission_retention_days": 30,
+        **SESSION_ADMISSION_DEFAULTS,
     },
     "onboarding": {
         "seen": {},

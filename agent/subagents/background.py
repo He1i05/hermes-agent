@@ -30,8 +30,7 @@ from hermes_constants import get_hermes_home, hermes_home_key
 from persistence import AuthorityRefusal
 from persistence.authority.coordination import (
     DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_ORPHAN_STALE_SECONDS,
-    DELEGATION_REPLAY_MAX_AGE_SECONDS, DELEGATION_TASK_FIELDS, OwnerStamp,
-)
+    DELEGATION_REPLAY_MAX_AGE_SECONDS, DELEGATION_TASK_FIELDS, OwnerStamp)
 from agent.daemon_pool import DaemonThreadPoolExecutor
 from storage_user_copy import error_type_name
 from tools.context import propagate_context_to_thread
@@ -420,13 +419,9 @@ def restore_undelivered_completions(target_queue) -> int:
         return 0  # nothing to replay; a replay must not create (or migrate) the ledger (#123265)
     recover_abandoned_delegations()
     with _ledger_reader() as reader:
-        lost = reader.coordination.list_lost_delegation_completions()
-        if lost:
-            logger.warning(
-                "Async delegation ledger: %d completion(s) were dropped without reaching their parent (%s); "
-                "each result stays queryable and a lost one can be reconciled with "
-                "reopen_lost_delegation_completion (the delivery claim keeps it from replaying twice)",
-                len(lost), ", ".join(str(record.delegation_id) for record in lost[:5]))
+        if lost := reader.coordination.list_lost_delegation_completions():
+            logger.warning("Async delegation ledger: %d completion(s) dropped without reaching parent (%s)",
+                           len(lost), ", ".join(str(r.delegation_id) for r in lost[:5]))
         if not reader.coordination.has_replayable_completions():
             return 0
     with _DB_LOCK, _ledger() as store:
