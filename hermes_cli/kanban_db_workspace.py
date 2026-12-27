@@ -514,6 +514,7 @@ def _cleanup_worktree_workspace(
             return
         # Git's dirty guard ignores ignored paths: a stopped subagent's nested worktree under
         # ``.worktrees/`` (or any embedded repository) would be deleted with this tree.
+        from hermes_cli.worktree_ops import removal_blocked
         blocked = removal_blocked(str(wp))
         if blocked:
             _kb._log.info("Preserving worktree for task %s at %s: %s", task_id, wp, blocked[1])

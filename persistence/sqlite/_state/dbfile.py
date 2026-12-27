@@ -831,3 +831,36 @@ def _concrete_state_db_holder_pids(db_path: Path, holders: list[tuple[int, str]]
     watched = {canonical_db, canonical_db + "-wal", canonical_db + "-shm"}
     return list(dict.fromkeys(
         pid for pid, path in holders if pid > 0 and canonical_sqlite_path(path) in watched))
+
+
+def wal_header_damage(db_path: Path) -> Optional[str]:
+    """Why the -wal header is not one SQLite wrote, or None (absent or empty WAL is fine).
+
+    A handle that never read the damage still trusts its -shm index, so a checkpoint copies whatever
+    now sits at those -wal offsets over the main file (#146297 scenario B). O(1): magic, version,
+    page size and header checksum. SQLite holds no POSIX locks on -wal (they live on the main file
+    and -shm), so this plain open/close cancels none of the process's locks."""
+    wal_path = os.fspath(db_path) + "-wal"
+    try:
+        with open(wal_path, "rb") as fh:
+            head = fh.read(32)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"an unreadable WAL header ({exc})"
+    if not head:
+        return None
+    if len(head) < 32:
+        return f"a truncated WAL header ({len(head)} bytes)"
+    magic, version, page_size = struct.unpack(">III", head[:12])
+    if (magic not in (0x377F0682, 0x377F0683) or version != 3007000
+            or page_size & (page_size - 1) or not 512 <= page_size <= 65536):
+        return "a WAL header SQLite did not write"
+    words = struct.unpack(("<", ">")[magic & 1] + "6I", head[:24])
+    s0 = s1 = 0
+    for i in range(0, 6, 2):
+        s0 = (s0 + words[i] + s1) & 0xFFFFFFFF
+        s1 = (s1 + words[i + 1] + s0) & 0xFFFFFFFF
+    if (s0, s1) != struct.unpack(">II", head[24:32]):
+        return "a WAL header with a bad checksum"
+    return None
