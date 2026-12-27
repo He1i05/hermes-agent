@@ -35,6 +35,39 @@ def _refresh_claim_lease(conn, task_id, claim_lock):
     return expires
 
 
+def _overflow_terminal_scope(overflow_event, config):
+    """Validated + endpoint-pinned terminal scope for an ``acer_overflow_spawn`` run (design §2.3).
+
+    Fail-closed: ``terminal_json`` is replaced WHOLESALE (never merged with the assignee's terminal
+    keys) and the worker's ``TERMINAL_SSH_HOST``/``TERMINAL_SSH_PORT`` must name either the
+    ``acer-worker`` profile's own tunnel or the configured ``lan_host``:``lan_port``.
+    """
+    from hermes_cli.kanban_acer_overflow import load_acer_overflow_config, validate_acer_worker_scope
+    if not isinstance(overflow_event, dict):
+        raise AuthorityRefusal('invalid_params', field='acer_overflow',
+                               detail='acer_overflow_spawn payload is not an object')
+    profile_name = overflow_event.get('ssh_profile') or 'acer-worker'
+    validation = validate_acer_worker_scope(profile_name)
+    if not validation.ok or validation.scope is None or validation.settings is None:
+        raise AuthorityRefusal('invalid_params', field='acer_overflow',
+                               detail=f'acer-worker scope invalid: {validation.reason}')
+    terminal = dict(validation.scope)
+    kanban_section = config.get('kanban') if isinstance(config, dict) else None
+    acer_cfg = load_acer_overflow_config(kanban_section if isinstance(kanban_section, dict) else None)
+    payload_host = overflow_event.get('host')
+    payload_port = overflow_event.get('port')
+    if isinstance(payload_host, str) and payload_host and type(payload_port) is int:
+        allowed = {(validation.settings.host, validation.settings.port)}
+        if acer_cfg.lan_host:
+            allowed.add((acer_cfg.lan_host, acer_cfg.lan_port))
+        if (payload_host, payload_port) not in allowed:
+            raise AuthorityRefusal('invalid_params', field='acer_overflow',
+                                   detail=f'endpoint not allowed: {payload_host}:{payload_port}')
+        terminal['TERMINAL_SSH_HOST'] = payload_host
+        terminal['TERMINAL_SSH_PORT'] = str(payload_port)
+    return terminal
+
+
 def build_kanban_policy(connection, params, config):
     from hermes_cli import kanban_db as kb
     from hermes_cli.profiles import resolve_profile_env
@@ -109,38 +142,11 @@ def build_kanban_policy(connection, params, config):
     policy = kanban_launch_policy(task, cwd, config, private)
     overflow_override = False
     if overflow_event is not None and task.assignee in ('builder', 'scout'):
-        # Fail-closed: every acer-worker scope guard must hold before the policy is replaced.
-        # `terminal_json` is replaced WHOLESALE (never merged with the assignee's terminal keys);
-        # worker identity (HERMES_PROFILE/HERMES_HOME, SOUL, skills, model, toolsets, Pi `.env`)
-        # stays the assignee's. No sync, no SendEnv, no ~/.hermes on the Acer. Roles outside the
-        # hard allowlist (wiki-keeper) are never overridden, whatever the event stream holds.
-        from hermes_cli.kanban_acer_overflow import load_acer_overflow_config, validate_acer_worker_scope
-        if not isinstance(overflow_event, dict):
-            raise AuthorityRefusal('invalid_params', field='acer_overflow', detail='acer_overflow_spawn payload is not an object')
-        profile_name = overflow_event.get('ssh_profile') or 'acer-worker'
-        validation = validate_acer_worker_scope(profile_name)
-        if not validation.ok or validation.scope is None or validation.settings is None:
-            raise AuthorityRefusal('invalid_params', field='acer_overflow',
-                                   detail=f'acer-worker scope invalid: {validation.reason}')
-        terminal = dict(validation.scope)
-        # Stage 4: pin the worker to the endpoint the dispatcher's probe/preflight actually used
-        # (LAN or tunnel). Only the profile's own host:port or the configured lan_host:lan_port
-        # are accepted, so a forged or stale payload can never redirect the worker (design §2.3).
-        kanban_section = config.get('kanban') if isinstance(config, dict) else None
-        acer_cfg = load_acer_overflow_config(kanban_section if isinstance(kanban_section, dict) else None)
-        payload_host = overflow_event.get('host')
-        payload_port = overflow_event.get('port')
-        if isinstance(payload_host, str) and payload_host and type(payload_port) is int:
-            allowed = {(validation.settings.host, validation.settings.port)}
-            if acer_cfg.lan_host:
-                allowed.add((acer_cfg.lan_host, acer_cfg.lan_port))
-            if (payload_host, payload_port) not in allowed:
-                raise AuthorityRefusal(
-                    'invalid_params', field='acer_overflow',
-                    detail=f'endpoint not allowed: {payload_host}:{payload_port}',
-                )
-            terminal['TERMINAL_SSH_HOST'] = payload_host
-            terminal['TERMINAL_SSH_PORT'] = str(payload_port)
+        # Fail-closed: every acer-worker scope guard must hold before the policy is replaced, and
+        # the endpoint must be the profile's tunnel or the configured lan_host. Worker identity
+        # (HERMES_PROFILE/HERMES_HOME, SOUL, skills, model, toolsets, Pi `.env`) stays the
+        # assignee's. Roles outside the hard allowlist (wiki-keeper) are never overridden.
+        terminal = _overflow_terminal_scope(overflow_event, config)
         terminal['TERMINAL_CWD'] = policy.cwd
         policy = replace(policy, terminal_json=json.dumps(terminal))
         overflow_override = True

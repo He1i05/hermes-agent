@@ -21,7 +21,7 @@ import re
 import subprocess
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -941,6 +941,87 @@ def capacity_gate_reason(cfg: AcerOverflowConfig, avail: AcerAvailability) -> st
     if cfg.acer_ssh_slice and not avail.bus_present:
         return "bus-missing"
     return ""
+
+
+@dataclass(frozen=True)
+class AcerRowRoute:
+    """Per-row routing decision for one ready/review candidate (design §1.2)."""
+
+    route: bool = False
+    profile_local_run: int = 0
+    pin_defer_reason: str = ""
+
+
+@dataclass
+class AcerOverflowTick:
+    """Per-tick dynamic Acer overflow state (``None`` for dry-run/custom spawn)."""
+
+    cfg: AcerOverflowConfig
+    explicit_base: bool = False
+    plan: Optional[AcerOverflowPlan] = None
+    base_left: Optional[int] = None
+    routed_left: int = 0
+    routed_by_assignee: dict[str, int] = field(default_factory=dict)
+
+
+def overflow_workspace_path(conn: Any, task_id: str, board: Optional[str] = None) -> Path:
+    """Pi-local shadow path a scratch card will use (same rule as ``resolve_workspace``)."""
+    from hermes_cli import kanban_db as _kb
+
+    row = conn.execute(
+        "SELECT workspace_path FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if row is not None and isinstance(row["workspace_path"], str) and row["workspace_path"].strip():
+        return Path(row["workspace_path"]).expanduser()
+    return _kb.workspaces_root(board=board) / task_id
+
+
+def decide_row_route(
+    *,
+    cfg: AcerOverflowConfig,
+    plan: Optional[AcerOverflowPlan],
+    routed_left: int,
+    routed_by_assignee: Mapping[str, int],
+    base_left: Optional[int],
+    per_profile_cap: Optional[int],
+    profile_running: Mapping[str, int],
+    assignee: str,
+    eligible: bool,
+    pinned: bool,
+) -> AcerRowRoute:
+    """Pure pi-first routing decision; the dispatcher performs every side effect.
+
+    A pinned row keeps the Stage 3 "Acer-only, else defer" rule.  A candidate row routes only
+    when a routed slot is free globally AND for its assignee, and under ``pi_first`` only when it
+    has no local room (Pi base full or its assignee's Pi-local count at the per-profile cap).
+    ``profile_local_run`` is the Pi-local count: routed cards are subtracted from the DB count.
+    """
+    active = bool(plan is not None and plan.available)
+    routed_here = routed_by_assignee.get(assignee, 0)
+    local_run = max(0, profile_running.get(assignee, 0) - routed_here) if cfg.pi_first else int(
+        profile_running.get(assignee, 0)
+    )
+    routed_left_for_profile = max(0, cfg.per_profile_slots - routed_here)
+    decision = AcerRowRoute(profile_local_run=local_run)
+    if pinned:
+        if eligible and active and routed_left > 0:
+            return replace(decision, route=True)
+        if not cfg.enabled:
+            reason = "overflow-disabled"
+        elif not eligible:
+            reason = "ineligible"
+        elif not active:
+            reason = plan.reason if plan is not None and plan.reason in GATE_REASONS else "unavailable"
+        else:
+            reason = "routed-cap"
+        return replace(decision, pin_defer_reason=reason)
+    if not (eligible and active and routed_left > 0 and routed_left_for_profile > 0):
+        return decision
+    local_room = bool(
+        base_left is not None and base_left > 0
+        and (per_profile_cap is None or local_run < per_profile_cap)
+    )
+    return replace(decision, route=(not cfg.pi_first) or (not local_room))
 
 
 def plan_acer_overflow(
