@@ -842,9 +842,7 @@ class OverflowGate:
 _NO_GATE = OverflowGate()
 
 
-def _overflow_defer_reason(*, cfg_enabled: bool, eligible: bool, active: bool) -> str:
-    if not cfg_enabled:
-        return "overflow-disabled"
+def _overflow_defer_reason(*, eligible: bool, active: bool) -> str:
     if not eligible:
         return "ineligible"
     if not active:
@@ -869,15 +867,17 @@ def overflow_gate(
         overflow.cfg.enabled and row is not None
         and acer_overflow_eligible(row, cfg=overflow.cfg, board=board)
     )
+    # Pin only while overflow is enabled: the documented rollback switch
+    # (`kanban.acer_overflow.enabled: false`) releases a previously routed card
+    # back to normal local dispatch instead of deferring it forever.
     pinned = bool(
-        row is not None and has_prior_overflow_spawn(conn, task_id)
+        overflow.cfg.enabled and row is not None
+        and has_prior_overflow_spawn(conn, task_id)
         and not body_has_local_marker(body)
     )
     room = bool(active and overflow.routed_left > 0)
     if pinned and not (eligible and room):
-        reason = _overflow_defer_reason(
-            cfg_enabled=overflow.cfg.enabled, eligible=eligible, active=active,
-        )
+        reason = _overflow_defer_reason(eligible=eligible, active=active)
         record_overflow_deferred(conn, task_id, reason=reason)
         return OverflowGate(eligible=eligible, pinned=True, deferred_reason=reason)
     return OverflowGate(

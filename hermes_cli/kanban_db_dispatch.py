@@ -1893,9 +1893,10 @@ def _dispatch_lane_task(
     task_id = row["id"]
     if _skip_unknown_profile(conn, task_id, assignee, result, dry_run=dry_run):
         return False
-    # Stage 3 dynamic Acer overflow: eligibility, pin rule and routing decision for this row.
-    # With overflow None (dry_run / custom spawn_fn) or disabled, only the pin rule can act, and
-    # only for a card that already holds an `acer_overflow_spawn` event.
+    # Dynamic Acer overflow: eligibility, pin rule and routing decision for this row.
+    # With overflow None (dry_run / custom spawn_fn) or disabled the pin rule cannot act: the pin
+    # is active only while overflow is enabled, so a disabled rollback releases a card that already
+    # holds an `acer_overflow_spawn` event back to normal local dispatch.
     gate = _acer.overflow_gate(conn, overflow, task_id, board=board)
     if gate.deferred_reason is not None:
         result.acer_overflow_deferred.append(task_id)
