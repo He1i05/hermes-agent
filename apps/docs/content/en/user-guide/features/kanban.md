@@ -36,7 +36,7 @@ Dispatcher-owned workers arm hard **per-run guardrails** (ordinary chat, cron an
 | `kanban.worker_budget.max_tokens` / `HERMES_WORKER_MAX_TOKENS` | `8000000` | cumulative prompt + completion tokens |
 | `kanban.worker_budget.max_api_calls` / `HERMES_WORKER_MAX_API_CALLS` | `120` | model API calls |
 | `kanban.worker_budget.max_tool_calls` / `HERMES_WORKER_MAX_TOOL_CALLS` | `400` | tool calls |
-| `kanban.worker_budget.max_wall_seconds` / `HERMES_WORKER_MAX_WALL_SECONDS` | `3600` | wall-clock seconds (tightened by a card's `max_runtime_seconds`) |
+| `kanban.worker_budget.max_wall_seconds` / `HERMES_WORKER_MAX_WALL_SECONDS` | `3600` | wall-clock seconds; a card's `max_runtime_seconds` tightens it to `max_runtime_seconds − checkpoint headroom`, anchored to the run's `started_at` |
 | `kanban.worker_context_ceiling_tokens` / `HERMES_WORKER_CONTEXT_CEILING_TOKENS` | `160000` | hard request-token ceiling (also capped at 75% of the model window) |
 
 Setting any cap to `0` (or an off value) disables that individual cap. At 80% of a cap
@@ -53,6 +53,13 @@ workspace, **deliverables preserved on disk**, last step and resume hint, plus a
 that handoff as the final response. The workspace and written files are left untouched;
 the card is requeued (or blocked after `failure_limit`) and the next attempt reads the
 checkpoint from `build_worker_context()` and continues instead of starting over.
+
+When a card pins `max_runtime_seconds`, the dispatcher's `enforce_max_runtime` SIGTERMs the
+worker at `task_runs.started_at + max_runtime_seconds`. The worker's wall cap is anchored to
+that same `started_at` (exported as `HERMES_KANBAN_RUN_STARTED_AT`) and reserves a
+graceful-checkpoint headroom — 5% of the runtime, minimum 15 s, capped at 180 s and half the
+runtime — plus any spawn-to-init lag, so the graceful stop and its resume checkpoint land
+strictly before the dispatcher's SIGTERM.
 
 Rollback: set individual caps or `kanban.worker_context_ceiling_tokens` to `0` via
 `hermes config set`, unset the `HERMES_WORKER_*` env overrides, or restore

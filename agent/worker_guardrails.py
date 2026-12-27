@@ -11,7 +11,9 @@ in ``config.yaml`` or per-run ``HERMES_WORKER_*`` env vars; ``0`` disables one c
 * ``max_tokens`` 8_000_000 (cumulative prompt + completion tokens)
 * ``max_api_calls`` 120
 * ``max_tool_calls`` 400
-* ``max_wall_seconds`` 3600 (tightened to the task's ``max_runtime_seconds`` when pinned)
+* ``max_wall_seconds`` 3600 (tightened when a task pins ``max_runtime_seconds``: the worker
+  stops a checkpoint headroom — plus any spawn-to-init lag measured from
+  ``task_runs.started_at`` — BEFORE the dispatcher's ``enforce_max_runtime`` SIGTERM deadline)
 * ``worker_context_ceiling_tokens`` 160_000 (further capped at 75% of the model window)
 
 At 80% of any cap a one-time wrap-up notice is appended to the newest tool result (cache
@@ -47,6 +49,29 @@ DEFAULT_CONTEXT_CEILING_TOKENS = 160_000
 SOFT_LIMIT_RATIO = 0.8
 MAX_WORKER_CEILING_COMPACTIONS = 2
 MAX_RESUME_DELIVERABLES = 20
+
+# Graceful wall-clock checkpoint headroom. The dispatcher's ``enforce_max_runtime`` SIGTERMs a
+# worker at ``task_runs.started_at + max_runtime_seconds``. The worker's own wall cap is anchored
+# to that same instant (``HERMES_KANBAN_RUN_STARTED_AT``) and rolls off this margin, so its
+# iteration-boundary checkpoint fires strictly before the dispatcher kills it.
+GRACEFUL_CHECKPOINT_HEADROOM_MIN_SECONDS = 15.0
+GRACEFUL_CHECKPOINT_HEADROOM_RATIO = 0.05
+GRACEFUL_CHECKPOINT_HEADROOM_MAX_SECONDS = 180.0
+
+
+def graceful_checkpoint_headroom(runtime_seconds: Any) -> float:
+    """Seconds reserved before a card's ``max_runtime_seconds`` for the graceful stop."""
+    try:
+        runtime = float(runtime_seconds)
+    except (TypeError, ValueError):
+        return 0.0
+    if runtime <= 0:
+        return 0.0
+    headroom = max(
+        GRACEFUL_CHECKPOINT_HEADROOM_MIN_SECONDS,
+        runtime * GRACEFUL_CHECKPOINT_HEADROOM_RATIO,
+    )
+    return max(0.0, min(headroom, GRACEFUL_CHECKPOINT_HEADROOM_MAX_SECONDS, runtime * 0.5))
 
 # Cap name -> (config key under kanban.worker_budget, env override).
 _BUDGET_KEYS: dict[str, tuple[str, str]] = {
@@ -188,11 +213,17 @@ def resolve_worker_budget(
     config: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
     task_max_runtime: Any = None,
+    run_started_at: Any = None,
+    now_epoch: Optional[float] = None,
 ) -> WorkerBudget:
     """Build the per-run caps from defaults < config ``kanban.worker_budget`` < env overrides.
 
     ``HERMES_WORKER_*`` env values override config; an explicit off/0 disables that cap.
-    ``task_max_runtime`` (or ``HERMES_KANBAN_MAX_RUNTIME_SECONDS``) tightens wall-clock.
+    ``task_max_runtime`` (or ``HERMES_KANBAN_MAX_RUNTIME_SECONDS``) tightens wall-clock: the
+    worker stops ``graceful_checkpoint_headroom(runtime)`` plus any spawn-to-init lag (measured
+    from ``run_started_at`` / ``HERMES_KANBAN_RUN_STARTED_AT``) BEFORE the dispatcher's
+    ``enforce_max_runtime`` SIGTERM at ``task_runs.started_at + max_runtime_seconds``. An
+    explicitly disabled wall cap (``0``/off) stays disabled.
     """
     environ = os.environ if env is None else env
     section = _config_section(config)
@@ -218,8 +249,16 @@ def resolve_worker_budget(
     runtime_raw = environ.get("HERMES_KANBAN_MAX_RUNTIME_SECONDS") if task_max_runtime is None else task_max_runtime
     runtime = _positive_number(runtime_raw, as_int=False)
     wall = values["max_wall_seconds"]
-    if runtime is not None:
-        wall = min(float(wall), float(runtime)) if wall is not None else float(runtime)
+    if runtime is not None and wall is not None:
+        runtime_limit = float(runtime) - graceful_checkpoint_headroom(runtime)
+        anchor = _positive_number(
+            environ.get("HERMES_KANBAN_RUN_STARTED_AT") if run_started_at is None else run_started_at,
+            as_int=False,
+        )
+        if anchor is not None:
+            current = time.time() if now_epoch is None else float(now_epoch)
+            runtime_limit -= max(0.0, current - float(anchor))
+        wall = min(float(wall), max(0.1, runtime_limit))
     values["max_wall_seconds"] = wall
     return WorkerBudget(**values)
 
@@ -713,6 +752,9 @@ __all__ = [
     "DEFAULT_MAX_TOKENS",
     "DEFAULT_MAX_TOOL_CALLS",
     "DEFAULT_MAX_WALL_SECONDS",
+    "GRACEFUL_CHECKPOINT_HEADROOM_MAX_SECONDS",
+    "GRACEFUL_CHECKPOINT_HEADROOM_MIN_SECONDS",
+    "GRACEFUL_CHECKPOINT_HEADROOM_RATIO",
     "SOFT_LIMIT_RATIO",
     "WorkerBudget",
     "build_worker_budget_wrapup_notice",
@@ -723,6 +765,7 @@ __all__ = [
     "enforce_worker_context_ceiling",
     "finish_worker_budget_stop",
     "finish_worker_context_ceiling_stop",
+    "graceful_checkpoint_headroom",
     "init_worker_guardrails",
     "maybe_inject_worker_budget_wrapup",
     "note_worker_api_call",

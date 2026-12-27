@@ -42,6 +42,49 @@ def test_strip_worker_boilerplate_removes_step0_and_lifecycle_only():
     assert empty == ""
 
 
+def test_strip_step0_heading_keeps_following_unheaded_task_prose():
+    """Scout defect D1: a Step-0 heading block followed by unheaded task prose keeps that prose."""
+    body = (
+        prelude.STEP0_BLOCK
+        + "\n"
+        + "CRITICAL requirement: keep every backup under /srv/backups intact.\n"
+    )
+    cleaned = prelude.strip_worker_boilerplate(body)
+    assert "Step 0" not in cleaned
+    assert "wiki_index.py search" not in cleaned
+    assert "CRITICAL requirement" in cleaned
+    assert "keep every backup under /srv/backups intact." in cleaned
+
+    # Variant Step-0 heading + boilerplate wording (not the exact STEP0_BLOCK) + unheaded prose
+    # after a blank line.
+    variant = (
+        "## Step 0 — KNOWLEDGE LOOKUP (manual)\n"
+        "- <=2 BM25 phrasing retries\n"
+        "- Do NOT use `execute_code`; python3 <scriptfile> is permitted.\n"
+        "Then record `wiki_lookup` in completion metadata.\n\n"
+        "IMPORTANT: also update the CHANGELOG.\n"
+    )
+    cleaned_variant = prelude.strip_worker_boilerplate(variant)
+    assert "Step 0" not in cleaned_variant
+    assert "BM25" not in cleaned_variant
+    assert "IMPORTANT: also update the CHANGELOG." in cleaned_variant
+
+    # A Step-0 heading immediately followed by prose drops only the heading line.
+    heading_only = "## Step 0 — NOTES\nKeep this unheaded paragraph.\n"
+    assert prelude.strip_worker_boilerplate(heading_only) == "Keep this unheaded paragraph."
+
+    # Same class for a lifecycle heading: protocol lines go, the prose after them stays.
+    lifecycle = (
+        "## Kanban task execution protocol\n"
+        "1. **Orient.** Call kanban_show() first.\n\n"
+        "UNHEADED task note: never push to a remote.\n"
+    )
+    cleaned_lifecycle = prelude.strip_worker_boilerplate(lifecycle)
+    assert "Kanban task execution protocol" not in cleaned_lifecycle
+    assert "Orient" not in cleaned_lifecycle
+    assert "UNHEADED task note: never push to a remote." in cleaned_lifecycle
+
+
 def test_build_worker_prelude_canonical_once_and_rules():
     wiki_body = prelude.STEP0_BLOCK + "\n## Goal\nWrite the wiki page.\n"
     out = prelude.build_worker_prelude(title="Update wiki page", body=wiki_body)
@@ -117,3 +160,25 @@ def test_build_worker_context_renders_prelude_once_and_strips_body_boilerplate(b
     body_section = ctx.split("## Body", 1)[1]
     assert "Step 0" not in body_section
     assert "## Goal" in body_section
+
+
+def test_build_worker_context_keeps_unheaded_prose_after_step0_heading(board):
+    """Scout defect D1 end-to-end: build_worker_context keeps unheaded task prose after Step-0."""
+    kb, kbc = board["kb"], board["kbc"]
+    body = (
+        prelude.STEP0_BLOCK
+        + "\n"
+        + "CRITICAL requirement: keep every backup under /srv/backups intact.\n"
+    )
+    with kbc.connect_closing(board["db"]) as conn:
+        tid = kb.create_task(
+            conn, title="Restore the backup set", body=body, assignee="builder",
+            workspace_kind="scratch",
+        )
+        ctx = kb.build_worker_context(conn, tid)
+    assert ctx.count("## Step 0 — KNOWLEDGE LOOKUP") == 1
+    assert "## Body" in ctx, "unheaded task prose must not vanish from the worker context"
+    body_section = ctx.split("## Body", 1)[1]
+    assert "Step 0" not in body_section
+    assert "CRITICAL requirement" in body_section
+    assert "keep every backup under /srv/backups intact." in body_section

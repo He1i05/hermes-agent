@@ -61,32 +61,121 @@ WORKER_EXECUTION_RULE = (
 _WIKI_TOKENS = ("knowledge/wiki", "~/knowledge/wiki", "wiki", "index", "verb", "provenance", "doctrine", "ground")
 
 _STEP0_HEADING_RE = re.compile(r"^#{1,3}\s*Step\s*0\b.*$", re.IGNORECASE | re.MULTILINE)
-_STEP0_PARA_RE = re.compile(r"^(?:\*\*|__)?Step\s*0\b[^\n]*(?:\n(?!\s*(?:\n|#))[^\n]*)*", re.IGNORECASE | re.MULTILINE)
+_STEP0_PARA_RE = re.compile(r"^(?:\*\*|__)?Step\s*0\b", re.IGNORECASE | re.MULTILINE)
 _LIFECYCLE_HEADING_RE = re.compile(
     r"^#{1,3}\s*Kanban\s+(?:task\s+execution\s+protocol|lifecycle|worker\s+(?:protocol|lifecycle))\b.*$",
     re.IGNORECASE | re.MULTILINE,
 )
-_HEADING_RE = re.compile(r"^#{1,6}\s+\S", re.MULTILINE)
 _BLANK_LINES_RE = re.compile(r"\n{3,}")
 
+# Known boilerplate lines of the canonical Step-0 knowledge-lookup block. Only lines matching
+# this vocabulary are dropped after a Step-0 heading/paragraph: everything else — task prose,
+# an unheaded `CRITICAL requirement:` line, a whole paragraph — is preserved.
+_STEP0_BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:"
+    r"this card touches the knowledge wiki\b"
+    r"|python3\s+\S*wiki_index\.py\s+search\b"
+    r"|\(verbs:\s*search\b"
+    r"|[-*]?\s*(?:<=|<|≤)\s*2\s+bm25\b"
+    r"|[-*]?\s*grep/search_files/read_file\s+over\b.*knowledge/wiki\b"
+    r"|attempts and with a concrete file target\b"
+    r"|[-*]?\s*structure questions:\s*`?outline\b"
+    r"|[-*]?\s*provenance\b.*backlinks\b"
+    r"|[-*]?\s*do not use\s+`?execute_code\b"
+    r"|auto-denied in a worker session\b"
+    r"|then record\s+`?wiki_lookup\b"
+    r")",
+    re.IGNORECASE,
+)
 
-def _drop_section_to_next_heading(text: str, match: re.Match[str]) -> str:
-    """Remove from ``match`` start up to the next markdown heading (or end)."""
-    start = match.start()
-    rest = text[match.end():]
-    next_heading = _HEADING_RE.search(rest)
-    end = match.end() + (next_heading.start() if next_heading else len(rest))
-    return text[:start] + text[end:]
+# Known lines of a pasted kanban-lifecycle protocol. The canonical KANBAN_GUIDANCE paste is
+# removed wholesale before this table runs; these shapes cover abbreviated repeats.
+_LIFECYCLE_BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:"
+    r"#{2,6}\s*(?:lifecycle|orchestrator mode|reference details that change outcomes|do not)\b"
+    r"|you have been assigned one task from the shared board\b"
+    r"|\d+[.)]\s*(?:\*\*)?(?:orient|work inside the workspace|heartbeat|block on genuine ambiguity"
+    r"|finish with the review model|if follow-up work appears|flag collision hotspots)\b"
+    r"|[-*]\s*(?:\*\*)?(?:workspace|deliverables|attachments|created cards)\b"
+    r"|\*\*when spawned with\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _normalized_line(line: str) -> str:
+    return line.strip().strip("*_").strip()
+
+
+def _is_step0_boilerplate_line(line: str) -> bool:
+    text = _normalized_line(line)
+    return bool(text) and bool(_STEP0_BOILERPLATE_LINE_RE.match(text))
+
+
+def _is_lifecycle_boilerplate_line(line: str) -> bool:
+    text = _normalized_line(line)
+    return bool(text) and bool(_LIFECYCLE_BOILERPLATE_LINE_RE.match(text))
+
+
+def _skip_boilerplate_lines(lines: list[str], index: int, predicate) -> int:
+    """Advance past contiguous known-boilerplate lines.
+
+    Blank lines are skipped only when another boilerplate line follows: the scan stops at the
+    first non-boilerplate line (task prose) or at a blank line that ends the boilerplate block.
+    """
+    total = len(lines)
+    while index < total:
+        if predicate(lines[index]):
+            index += 1
+            continue
+        if not lines[index].strip():
+            nxt = index
+            while nxt < total and not lines[nxt].strip():
+                nxt += 1
+            if nxt < total and predicate(lines[nxt]):
+                index = nxt
+                continue
+        break
+    return index
+
+
+def _strip_known_blocks(text: str) -> str:
+    """Drop only known Step-0 / kanban-lifecycle boilerplate; preserve all other lines."""
+    lines = text.splitlines()
+    kept: list[str] = []
+    index = 0
+    total = len(lines)
+    while index < total:
+        line = lines[index]
+        if _STEP0_HEADING_RE.match(line):
+            index = _skip_boilerplate_lines(lines, index + 1, _is_step0_boilerplate_line)
+            continue
+        if _LIFECYCLE_HEADING_RE.match(line):
+            index = _skip_boilerplate_lines(lines, index + 1, _is_lifecycle_boilerplate_line)
+            continue
+        if _STEP0_PARA_RE.match(line):
+            index = _skip_boilerplate_lines(lines, index + 1, _is_step0_boilerplate_line)
+            continue
+        kept.append(line)
+        index += 1
+    return "\n".join(kept)
 
 
 def strip_worker_boilerplate(body: Optional[str]) -> str:
     """Remove repeated Step-0 / kanban-lifecycle boilerplate from a card body.
 
-    Only the known boilerplate shapes are removed; the author's spec prose is untouched.
+    Only the known boilerplate shapes are removed: the exact canonical ``STEP0_BLOCK`` /
+    ``KANBAN_GUIDANCE`` text, a Step-0 heading or paragraph followed by lines matching the
+    known Step-0 boilerplate vocabulary, and a lifecycle heading followed by known protocol
+    lines. Any following task-specific prose — headed or unheaded, including paragraph
+    breaks — is preserved.
     """
     if not body:
         return ""
     text = str(body)
+    canonical_step0 = STEP0_BLOCK.strip()
+    if canonical_step0 and canonical_step0 in text:
+        text = text.replace(canonical_step0, "")
     # Embedded canonical protocol block (full KANBAN_GUIDANCE paste) is stripped wholesale.
     try:
         from agent.prompt_builder import KANBAN_GUIDANCE
@@ -95,17 +184,7 @@ def strip_worker_boilerplate(body: Optional[str]) -> str:
             text = text.replace(KANBAN_GUIDANCE, "")
     except Exception:  # health: allow BLE001 -- prompt_builder is optional for pure rendering
         pass
-    while True:
-        match = _STEP0_HEADING_RE.search(text)
-        if not match:
-            break
-        text = _drop_section_to_next_heading(text, match)
-    while True:
-        match = _LIFECYCLE_HEADING_RE.search(text)
-        if not match:
-            break
-        text = _drop_section_to_next_heading(text, match)
-    text = _STEP0_PARA_RE.sub("", text)
+    text = _strip_known_blocks(text)
     lines = [line.rstrip() for line in text.splitlines()]
     cleaned = "\n".join(lines)
     cleaned = _BLANK_LINES_RE.sub("\n\n", cleaned)

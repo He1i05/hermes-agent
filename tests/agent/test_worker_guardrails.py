@@ -81,14 +81,24 @@ def test_defaults_are_safe_and_overridable():
     b3 = wg.resolve_worker_budget(config=cfg, env={})
     assert b3.max_tokens == 999 and b3.max_api_calls == 3
 
-    # Task runtime tightens wall-clock (both explicit arg and env pin).
-    assert wg.resolve_worker_budget(config={}, env={}, task_max_runtime=45).max_wall_seconds == 45
+    # Task runtime tightens wall-clock (both explicit arg and env pin), reserving the graceful
+    # checkpoint headroom before the dispatcher's max-runtime SIGTERM deadline.
+    tight = wg.resolve_worker_budget(config={}, env={}, task_max_runtime=45)
+    assert 0 < tight.max_wall_seconds < 45
+    assert tight.max_wall_seconds == pytest.approx(45 - wg.graceful_checkpoint_headroom(45))
     assert wg.resolve_worker_budget(
         config={"kanban": {"worker_budget": {"max_wall_seconds": 30}}}, env={}, task_max_runtime=600
     ).max_wall_seconds == 30
-    assert wg.resolve_worker_budget(
+    pinned_env = wg.resolve_worker_budget(
         config={}, env={"HERMES_KANBAN_MAX_RUNTIME_SECONDS": "120"}
-    ).max_wall_seconds == 120
+    )
+    assert 0 < pinned_env.max_wall_seconds < 120
+    assert pinned_env.max_wall_seconds == pytest.approx(120 - wg.graceful_checkpoint_headroom(120))
+    # An explicitly disabled wall cap stays disabled even when the card pins a runtime.
+    assert wg.resolve_worker_budget(
+        config={"kanban": {"worker_budget": {"max_wall_seconds": 0}}},
+        env={}, task_max_runtime=600,
+    ).max_wall_seconds is None
 
     c = wg.resolve_worker_context_ceiling(config={}, env={})
     assert c == wg.DEFAULT_CONTEXT_CEILING_TOKENS
@@ -124,6 +134,87 @@ def test_budget_exhaustion_caps_and_soft_threshold():
     b4.start(now=50.0)
     assert b4.exceeded(now=59.0) is None
     assert b4.exceeded(now=60.0) == "wall_seconds"
+
+
+def test_graceful_wall_checkpoint_fires_before_dispatcher_kill_deadline():
+    """Scout defect D2: the worker's wall stop precedes enforce_max_runtime's SIGTERM.
+
+    The dispatcher kills at ``task_runs.started_at + max_runtime_seconds``; the worker anchors
+    its budget to that same instant (``HERMES_KANBAN_RUN_STARTED_AT``) and reserves a checkpoint
+    headroom plus the spawn-to-init lag already elapsed.
+    """
+    run_started = 1_700_000_000.0
+    runtime = 600
+    init_lag = 12.0
+    env = {
+        "HERMES_KANBAN_MAX_RUNTIME_SECONDS": str(runtime),
+        "HERMES_KANBAN_RUN_STARTED_AT": str(int(run_started)),
+    }
+    headroom = wg.graceful_checkpoint_headroom(runtime)
+    assert headroom > 0
+    budget = wg.resolve_worker_budget(config={}, env=env, now_epoch=run_started + init_lag)
+    assert 0 < budget.max_wall_seconds < runtime - init_lag
+
+    # Worker-init anchored budget: the graceful stop lands strictly before the kill deadline,
+    # and exactly one headroom before it.
+    checkpoint_epoch = run_started + init_lag + budget.max_wall_seconds
+    kill_epoch = run_started + runtime
+    assert checkpoint_epoch == pytest.approx(kill_epoch - headroom)
+    assert checkpoint_epoch < kill_epoch
+    # The iteration-boundary check does not fire early and fires at the aligned deadline.
+    budget.start(now=0.0)
+    assert budget.exceeded(now=budget.max_wall_seconds - 0.5) is None
+    assert budget.exceeded(now=budget.max_wall_seconds) == "wall_seconds"
+
+    # Without the run-start anchor (older worker env) the headroom alone still stops earlier.
+    unanchored = wg.resolve_worker_budget(
+        config={}, env={"HERMES_KANBAN_MAX_RUNTIME_SECONDS": str(runtime)}
+    )
+    assert 0 < unanchored.max_wall_seconds < runtime
+
+    # A card pinning a very short runtime still gets a positive checkpoint window.
+    tiny = wg.resolve_worker_budget(
+        config={}, env={"HERMES_KANBAN_MAX_RUNTIME_SECONDS": "30"}
+    )
+    assert 0 < tiny.max_wall_seconds < 30
+
+    # A worker that initialises past its aligned budget keeps a minimal positive cap (never
+    # re-enables as 0 = disabled); the next iteration boundary checkpoints immediately.
+    late = wg.resolve_worker_budget(
+        config={},
+        env={"HERMES_KANBAN_MAX_RUNTIME_SECONDS": "60", "HERMES_KANBAN_RUN_STARTED_AT": "1699999900"},
+        now_epoch=1_700_000_000.0,
+    )
+    assert late.max_wall_seconds == pytest.approx(0.1)
+
+
+def test_guardrail_checkpoint_metadata_survives_failure_limit_gave_up(board):
+    """Scout defect D3: a guardrail stop that trips failure_limit keeps metadata on the run row."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_constants import DEFAULT_FAILURE_LIMIT
+
+    with kbc.connect_closing(board["db"]) as conn, kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET consecutive_failures = ? WHERE id = ?",
+            (DEFAULT_FAILURE_LIMIT - 1, board["task_id"]),
+        )
+    agent = _agent(worker_budget=wg.WorkerBudget(max_tokens=10, max_wall_seconds=600))
+    messages = [{"role": "user", "content": "work"}]
+    wg.finish_worker_budget_stop(
+        agent, messages=messages, reason="worker_budget_exhausted(tokens)"
+    )
+    with kbc.connect_closing(board["db"]) as conn:
+        run = conn.execute(
+            "SELECT outcome, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (board["task_id"],),
+        ).fetchone()
+        task = kb.get_task(conn, board["task_id"])
+    assert run["outcome"] == "gave_up"
+    run_meta = json.loads(run["metadata"])
+    assert run_meta["guardrail"] == "worker_budget"
+    assert run_meta["resume_state"]["session_id"] == "session-1"
+    assert task.status == "blocked"
 
 
 def test_iteration_helpers_arm_only_for_owned_worker(monkeypatch):

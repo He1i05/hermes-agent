@@ -276,6 +276,28 @@ def test_bind_rebinds_a_lapsed_but_still_ours_claim(owned_card, monkeypatch):
     assert 'worker_bound' in kinds
 
 
+def test_bind_worker_context_exports_active_run_started_at(owned_card, monkeypatch):
+    """Scout defect D2: the gateway-bound worker learns the dispatcher's run start anchor."""
+    import os
+    from contextlib import closing
+    from unittest.mock import patch
+    from gateway import session_kanban
+    from hermes_cli.kanban_db_connect import connect
+
+    task, params = owned_card.task, owned_card.params
+    with closing(connect(board='owned')) as conn:
+        run_started = conn.execute('SELECT started_at FROM task_runs WHERE id = ?',
+                                   (params['run_id'],)).fetchone()[0]
+    monkeypatch.setattr(session_kanban, '_watch_submitter', lambda *a, **k: None)
+    monkeypatch.chdir(owned_card.workspace)
+    with patch.dict(os.environ):
+        os.environ.pop('HERMES_KANBAN_RUN_STARTED_AT', None)
+        session_kanban.bind_worker_context(_binding_frame(owned_card))
+        assert os.environ['HERMES_KANBAN_RUN_STARTED_AT'] == str(int(run_started))
+        assert os.environ['HERMES_KANBAN_RUN_ID'] == str(params['run_id'])
+    assert task.id == params['task_id']
+
+
 def test_bind_refuses_only_after_a_real_takeover(owned_card, monkeypatch):
     """Same run id, different claim lock is a successor's takeover: the late interpreter refuses,
     and the refusal names the predicate instead of reporting a bare code."""

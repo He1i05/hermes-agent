@@ -339,6 +339,15 @@ def bind_worker_context(frame):
             # that expired between admission and this bind cannot be reclaimed underneath a
             # running interpreter.
             _refresh_claim_lease(conn, task.id, context['claim_lock'])
+            # Anchor the worker's graceful wall-clock checkpoint to the dispatcher's kill clock
+            # (``enforce_max_runtime``: task_runs.started_at + max_runtime_seconds).
+            run_row = conn.execute(
+                "SELECT started_at FROM task_runs WHERE id = ? AND task_id = ?",
+                (context['run_id'], task.id),
+            ).fetchone()
+            run_started_at = kb._to_epoch(run_row['started_at']) if run_row is not None else None
+            if run_started_at is not None:
+                env['HERMES_KANBAN_RUN_STARTED_AT'] = str(int(run_started_at))
             # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
             # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound
             # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.

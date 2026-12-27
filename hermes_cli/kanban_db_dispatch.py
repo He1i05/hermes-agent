@@ -1350,15 +1350,20 @@ def _record_task_failure(
         run_id = None
         if end_run:
             # Only the spawn path has an open run to close.
+            gave_up_detail = {
+                "failures": failures,
+                "trigger_outcome": outcome,
+                "effective_limit": effective_limit,
+                "limit_source": limit_source,
+                "retry_status": retry_status,
+            }
+            if event_payload_extra:
+                # Keep caller evidence (e.g. a worker resume checkpoint) on the gave_up run row
+                # too, matching the requeue path and the ``gave_up`` event payload below.
+                gave_up_detail.update(event_payload_extra)
             run_id = _kb._end_run(
                 conn, task_id, outcome="gave_up", status="gave_up", error=error,
-                metadata={
-                    "failures": failures,
-                    "trigger_outcome": outcome,
-                    "effective_limit": effective_limit,
-                    "limit_source": limit_source,
-                    "retry_status": retry_status,
-                },
+                metadata=gave_up_detail,
             )
         if force_trip:
             # The caller applied its own bounded policy, so the counter cannot
@@ -2451,6 +2456,31 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     ).argv
 
 
+def _active_run_started_at(task: Task, *, board: Optional[str] = None) -> Optional[int]:
+    """Epoch start of the task's active run — the clock ``enforce_max_runtime`` kills on.
+
+    Exported as ``HERMES_KANBAN_RUN_STARTED_AT`` so the worker's graceful wall-clock checkpoint
+    deadline is measured from the same instant as the dispatcher's SIGTERM deadline
+    (``agent/worker_guardrails.py``). Read-only and fail-open: an unreadable board leaves the
+    worker anchored at agent init (the checkpoint headroom still applies).
+    """
+    run_id = getattr(task, "current_run_id", None)
+    if not run_id:
+        return None
+    try:
+        db_path = Path(_kb.kanban_db_path(board=board))
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
+            row = conn.execute(
+                "SELECT started_at FROM task_runs WHERE id = ? AND task_id = ?",
+                (int(run_id), task.id),
+            ).fetchone()
+    except Exception as exc:  # health: allow BLE001 -- fail-open env export, headroom still applies
+        _kb._log.debug("kanban worker: could not read active run start for %s (%s)", task.id, exc)
+        return None
+    return _kb._to_epoch(row[0]) if row is not None else None
+
+
 def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -> Optional[int]:
     """Fire-and-forget worker client (``-m hermes_cli.kanban_worker_client``) for the claim.
 
@@ -2538,6 +2568,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         env["HERMES_KANBAN_BRANCH"] = task.branch_name
     if task.current_run_id is not None:
         env["HERMES_KANBAN_RUN_ID"] = str(task.current_run_id)
+        run_started_at = _active_run_started_at(task, board=board)
+        if run_started_at is not None:
+            env["HERMES_KANBAN_RUN_STARTED_AT"] = str(int(run_started_at))
     if task.claim_lock:
         env["HERMES_KANBAN_CLAIM_LOCK"] = task.claim_lock
     # Goal-loop mode (Ralph-style /goal judge loop in cli.py quiet-mode path).
