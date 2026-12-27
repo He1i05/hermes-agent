@@ -20,7 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 _LOG = logging.getLogger(__name__)
 
@@ -203,7 +203,7 @@ def acer_overflow_eligible(task: Any, *, cfg: AcerOverflowConfig, board: Optiona
             from hermes_cli import kanban_db as _kb
 
             allowed.add(posixpath.normpath(str(_kb.workspaces_root(board=board) / task_id)))
-        except Exception:  # health: allow BLE001 -- an unresolvable root just narrows the allow set
+        except Exception:  # health: allow BLE001 S110 -- an unresolvable root just narrows the allow set
             pass
     ws_path = _task_field(task, "workspace_path")
     if isinstance(ws_path, str) and ws_path.strip():
@@ -263,7 +263,7 @@ def _lock_path(cfg: AcerOverflowConfig) -> Path:
 
 def _read_json(path: Path) -> Any:
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8-sig")
     except OSError:
         return None
     try:
@@ -751,3 +751,267 @@ def record_overflow_deferred(conn: Any, task_id: str, *, reason: str) -> bool:
                 return False
         _kb._append_event(conn, task_id, "acer_overflow_deferred", payload, run_id=None)
     return True
+
+
+# ---------------------------------------------------------------------------
+# Dispatcher glue (the dispatcher keeps only the seam calls)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class OverflowTick:
+    """Per-tick Stage 3 overflow state (``None`` for dry-run/custom spawn)."""
+
+    cfg: AcerOverflowConfig
+    explicit_base: bool = False
+    plan: Optional[AcerOverflowPlan] = None
+    base_left: Optional[int] = None
+    routed_left: int = 0
+
+
+def build_overflow_tick(kanban_cfg: Mapping[str, Any], *, max_in_progress: Optional[int]) -> OverflowTick:
+    """Overflow state for one real dispatcher tick (``max_in_progress`` is the tick's cap)."""
+    raw_mip = kanban_cfg.get("max_in_progress")
+    explicit_base = bool(
+        type(raw_mip) is int and raw_mip > 0
+        and max_in_progress is not None and max_in_progress == raw_mip
+    )
+    return OverflowTick(cfg=load_acer_overflow_config(kanban_cfg), explicit_base=explicit_base)
+
+
+def apply_tick_budget(
+    conn: Any,
+    overflow: OverflowTick,
+    *,
+    max_in_progress: Optional[int],
+    base_capped: bool,
+    running_count: int,
+    total_running: Optional[int],
+    pressure: str,
+    sample_fn: Callable[[], Mapping[str, Any]],
+    spawn_budget: Optional[int],
+    max_spawn: Optional[int],
+) -> tuple[bool, Optional[int]]:
+    """Fold this tick's overflow plan into ``(may_spawn, spawn_budget)``.
+
+    Disabled/guard-failed/unguarded plans are all zeros (no probe, no extra slot), so the base
+    caps the caller computed stay exactly as shipped.
+    """
+    overflow.plan = None
+    overflow.base_left = None
+    overflow.routed_left = 0
+    if max_in_progress is None:
+        return True, spawn_budget
+    plan = plan_acer_overflow(
+        conn, cfg=overflow.cfg, base_global=max_in_progress,
+        explicit_base=overflow.explicit_base, running_total=total_running or 0,
+        pressure=pressure, sample=sample_fn(),
+    )
+    overflow.plan = plan
+    if plan.enabled:
+        overflow.base_left = plan.base_remaining
+    overflow_room = plan.overflow_room if plan.available else 0
+    if overflow_room > 0:
+        overflow.routed_left = overflow_room
+        budget = overflow_room if spawn_budget is None else spawn_budget + overflow_room
+        if max_spawn is not None:
+            budget = min(budget, max_spawn - running_count)
+        return True, budget
+    if base_capped:
+        return False, None
+    return True, spawn_budget
+
+
+@dataclass(frozen=True)
+class OverflowGate:
+    """Per-row pin/eligibility decision taken before the per-profile cap."""
+
+    eligible: bool = False
+    pinned: bool = False
+    routed: bool = False
+    profile_extra: int = 0
+    deferred_reason: Optional[str] = None
+
+    def extended_cap(self, per_profile_cap: Optional[int]) -> Optional[int]:
+        """Per-profile cap with this row's overflow headroom added (``None`` = uncapped)."""
+        if per_profile_cap is None:
+            return None
+        return per_profile_cap + self.profile_extra
+
+
+_NO_GATE = OverflowGate()
+
+
+def _overflow_defer_reason(*, cfg_enabled: bool, eligible: bool, active: bool) -> str:
+    if not cfg_enabled:
+        return "overflow-disabled"
+    if not eligible:
+        return "ineligible"
+    if not active:
+        return "unavailable"
+    return "routed-cap"
+
+
+def overflow_gate(
+    conn: Any, overflow: Optional[OverflowTick], task_id: str, *, board: Optional[str],
+) -> OverflowGate:
+    """Eligibility, pin rule and routing decision for one row (``_NO_GATE`` without Stage 3)."""
+    if overflow is None:
+        return _NO_GATE
+    plan = overflow.plan
+    active = bool(plan is not None and plan.available)
+    row = conn.execute(
+        "SELECT id, assignee, workspace_kind, workspace_path, body FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    body = row["body"] if row is not None else ""
+    eligible = bool(
+        overflow.cfg.enabled and row is not None
+        and acer_overflow_eligible(row, cfg=overflow.cfg, board=board)
+    )
+    pinned = bool(
+        row is not None and has_prior_overflow_spawn(conn, task_id)
+        and not body_has_local_marker(body)
+    )
+    room = bool(active and overflow.routed_left > 0)
+    if pinned and not (eligible and room):
+        reason = _overflow_defer_reason(
+            cfg_enabled=overflow.cfg.enabled, eligible=eligible, active=active,
+        )
+        record_overflow_deferred(conn, task_id, reason=reason)
+        return OverflowGate(eligible=eligible, pinned=True, deferred_reason=reason)
+    return OverflowGate(
+        eligible=eligible, pinned=pinned, routed=bool(eligible and room),
+        profile_extra=plan.per_profile_extra if (active and eligible) else 0,
+    )
+
+
+@dataclass
+class OverflowRoute:
+    """Routed spawn decision for one row across the claim and post-claim gates."""
+
+    routed: bool = False
+    halted: bool = False
+    deferred_ids: tuple[str, ...] = ()
+    failure: Optional[str] = None
+    remote_workspace: str = ""
+    host: str = ""
+    port: int = 0
+    user: str = ""
+    ssh_profile: str = ""
+    tick: Optional[OverflowTick] = None
+
+    def record_spawn(self, conn: Any, claimed: Any) -> None:
+        """Write the run-scoped ``acer_overflow_spawn`` proof before the spawn (routed only)."""
+        if not self.routed:
+            return
+        record_overflow_spawn(
+            conn, claimed.id, run_id=claimed.current_run_id,
+            remote_workspace=self.remote_workspace, host=self.host, port=self.port,
+            user=self.user, ssh_profile=self.ssh_profile,
+        )
+
+    def spawned(self, task_id: str, result: Any) -> None:
+        """Consume one slot after a successful spawn (routed slot first, else the base slot)."""
+        if self.routed:
+            if self.tick is not None:
+                self.tick.routed_left = max(0, self.tick.routed_left - 1)
+            result.acer_overflow_routed.append(task_id)
+        elif self.tick is not None and self.tick.base_left is not None:
+            self.tick.base_left = max(0, self.tick.base_left - 1)
+
+
+def _overflow_workspace_path(conn: Any, task_id: str, board: Optional[str]) -> Path:
+    """Pi-local shadow path a scratch card will use (same rule as ``resolve_workspace``)."""
+    row = conn.execute(
+        "SELECT workspace_path FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is not None and isinstance(row["workspace_path"], str) and row["workspace_path"].strip():
+        return Path(row["workspace_path"]).expanduser()
+    from hermes_cli import kanban_db as _kb
+
+    return _kb.workspaces_root(board=board) / task_id
+
+
+def overflow_route_decision(
+    conn: Any, overflow: Optional[OverflowTick], gate: OverflowGate, task_id: str, *,
+    board: Optional[str], dry_run: bool,
+) -> OverflowRoute:
+    """Per-card preflight and the routed-only/base-left rule (spec §12.7)."""
+    if overflow is None:
+        return OverflowRoute()
+    routed = gate.routed
+    failure: Optional[str] = None
+    route_result = route_settings = None
+    if routed:
+        preflight_ws = _overflow_workspace_path(conn, task_id, board)
+        route_result, route_settings = run_overflow_preflight(
+            overflow.cfg, workspace=str(preflight_ws), board=board,
+        )
+        status = route_result.status if route_result is not None else "error"
+        if status == "ok" and route_result is not None and route_result.remote_workspace:
+            if route_settings is None:  # pragma: no cover - validation.ok implies settings
+                failure = "acer overflow preflight: missing remote workspace"
+                routed = False
+        elif status == "unreachable":
+            # Per-card preflight is authoritative: never write a spawn event. A pinned retry
+            # never spawns local; a first attempt falls back to a base slot only when one is free.
+            if gate.pinned or (overflow.base_left is not None and overflow.base_left <= 0):
+                record_overflow_deferred(conn, task_id, reason="unreachable")
+                return OverflowRoute(halted=True, deferred_ids=(task_id,))
+            routed = False
+        else:
+            # refused / error: never fall back local (spec §12.7).
+            reason = route_result.reason if route_result is not None else "no preflight result"
+            failure = f"acer overflow preflight: {reason}"
+            routed = False
+    if (
+        not routed and failure is None
+        and overflow.base_left is not None and overflow.base_left <= 0
+        and not dry_run
+    ):
+        # Overflow slots are routed-only: an ineligible (or locally-fallen-back) row cannot use one.
+        return OverflowRoute(halted=True)
+    if not routed:
+        return OverflowRoute(failure=failure)
+    return OverflowRoute(
+        routed=True,
+        remote_workspace=str(route_result.remote_workspace),
+        host=str(route_settings.host), port=int(route_settings.port),
+        user=str(route_settings.user), ssh_profile=overflow.cfg.ssh_profile, tick=overflow,
+    )
+
+
+@dataclass(frozen=True)
+class ReviewReservation:
+    """Whether one review row may hold the shared ready-lane reservation this tick."""
+
+    reserve: bool = True
+    profile_cap: Optional[int] = None
+
+
+def review_row_reservation(
+    conn: Any, overflow: Optional[OverflowTick], task_id: str, per_profile_cap: Optional[int], *,
+    board: Optional[str],
+) -> ReviewReservation:
+    """Effective per-profile cap for a review row, or ``reserve=False`` when it cannot take a slot."""
+    if overflow is None:
+        return ReviewReservation(profile_cap=per_profile_cap)
+    plan = overflow.plan
+    active = bool(plan is not None and plan.available)
+    only_routed = overflow.base_left is not None and overflow.base_left <= 0
+    eligible = False
+    if overflow.cfg.enabled:
+        row = conn.execute(
+            "SELECT id, assignee, workspace_kind, workspace_path, body FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        eligible = bool(
+            row is not None and acer_overflow_eligible(row, cfg=overflow.cfg, board=board)
+        )
+    if only_routed and not (active and eligible and overflow.routed_left > 0):
+        return ReviewReservation(reserve=False)
+    cap = per_profile_cap
+    if per_profile_cap is not None and active and eligible and plan is not None:
+        cap = per_profile_cap + plan.per_profile_extra
+    return ReviewReservation(profile_cap=cap)

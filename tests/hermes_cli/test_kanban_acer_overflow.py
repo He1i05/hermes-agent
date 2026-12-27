@@ -1056,7 +1056,7 @@ def test_artifacts_under_overflow_policy(overflow_home, tmp_path, monkeypatch):
         assert seen, "artifact fetch must run over ssh under the overflow policy"
         assert seen[0][-1] == f"tar -cf - -C {_REMOTE_ROOT}/{tid} -- out/report.md"
         assert seen[0][seen[0].index("-i") + 1] == "127.0.0.1" or "--" in seen[0]
-        assert f"hermes-runner@127.0.0.1" in seen[0]
+        assert "hermes-runner@127.0.0.1" in seen[0]
         # Without the override scope there is no ssh artifact fetch at all.
         monkeypatch.setattr(
             artifacts.subprocess, "Popen",
