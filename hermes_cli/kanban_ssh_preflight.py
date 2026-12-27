@@ -118,6 +118,10 @@ def classify_ssh_failure(
     summary = (lines[-1] if lines else "")[:300]
     if timed_out:
         return "unreachable", summary or "ssh preflight timed out"
+    # Stage 3: the acer-hermes-ssh-shell shim exits 69 when /etc/acer-hermes.disabled exists;
+    # a disarmed endpoint is a refusal, never an unreachable fallback (spec §12.7).
+    if returncode == 69 or "disarmed" in (stderr or stdout or "").lower():
+        return "refused", "disarmed"
     if returncode == 255 and _UNREACHABLE_STDERR_RE.search(text):
         return "unreachable", summary or "ssh endpoint unreachable"
     return "refused", summary or f"ssh exited with code {returncode}"

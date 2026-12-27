@@ -1885,6 +1885,28 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Read per completion from the worker profile's config home, so it is per-profile and
         # hot: `hermes config set kanban.completion_gate off` takes effect on the next card.
         "completion_gate": "off",
+        # Stage 3 dynamic Acer overflow (hermes-acer-bridge spec §12). DEFAULT OFF: absent/false
+        # leaves every dispatcher tick, cap, spawn and worker policy byte-identical to v1.0.8
+        # (no availability probe, no extra slot, no acer_overflow_* event). The operator gate sets
+        # enabled: true; overflow also requires an explicit kanban.max_in_progress and a passing
+        # Pi memory guard. `roles` is hard-clamped to {builder, scout}; wiki-keeper is never routed.
+        "acer_overflow": {
+            "enabled": False,
+            "roles": ["builder", "scout"],
+            # Extra global slots (clamp 0..2); effective extra = min(global_slots, max_concurrent_acer_cards).
+            "global_slots": 1,
+            # Extra per-profile headroom for eligible roles only (clamp 0..1).
+            "per_profile_slots": 1,
+            # Routed cards allowed at once, counted from running `acer_overflow_spawn` events (clamp 0..2).
+            "max_concurrent_acer_cards": 1,
+            "probe_ttl_seconds": 60,
+            "probe_backoff_max_seconds": 600,
+            "probe_timeout_seconds": 4,
+            "min_mem_available_mb": 1024,
+            # Single source of the Acer SSH settings (host/port/user/key/remote root).
+            "ssh_profile": "acer-worker",
+            "state_file": "~/.hermes/state/acer-overflow/availability.json",
+        },
     },
     # Bot Mode cross-connection relay (bots/relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
