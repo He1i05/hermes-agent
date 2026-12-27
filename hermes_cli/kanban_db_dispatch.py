@@ -29,28 +29,40 @@ from hermes_cli._startup_fast import project_root_str
 from hermes_cli import kanban_failure_class as _fc
 from hermes_cli import kanban_worker_reaper as _worker_reaper
 from hermes_cli.kanban_acer_preflight import (
-    ACER_GATE_ABORT,
-    ACER_GATE_FALLBACK_LOCAL,
-    AcerGateDecision,
     acer_preflight_gate,
     release_owned_lease,
+    run_spawn_preflight,
 )
 from hermes_cli.kanban_ssh_preflight import SSH_FALLBACK_LOCAL, spawn_callable, ssh_preflight_gate
 from hermes_cli.kanban_acer_overflow import (
+    GATE_REASONS,
     AcerOverflowConfig,
     AcerOverflowPlan,
+    AcerOverflowTick,
     acer_overflow_eligible,
+    acquire_acer_lease,
     body_has_local_marker,
+    count_routed_by_assignee,
+    decide_row_route,
     has_prior_overflow_spawn,
     load_acer_overflow_config,
+    overflow_workspace_path,
     plan_acer_overflow,
+    record_lease_run,
     record_overflow_deferred,
     record_overflow_spawn,
+    release_acer_lease,
     run_overflow_preflight,
+    sweep_acer_leases,
+)
+from hermes_cli.kanban_dispatch_summary import (
+    lane_rows as _lane_rows,
+    resolve_default_assignee,
 )
 from hermes_cli.kanban_worker_env import KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS, _worker_terminal_timeout_env
 from hermes_cli.kanban_dispatch_health import (
     base_per_profile_cap as _base_per_profile_cap,
+    describe_suppression,
     effective_per_profile_cap as _effective_per_profile_cap,
     parse_per_profile_overrides_config as _parse_per_profile_overrides,
 )
@@ -168,17 +180,6 @@ class DispatchResult:
     """Per-profile caps in force for ``skipped_per_profile_capped`` assignees."""
     ready_queued: int = 0
     """Ready cards waiting when the tick ran (including declared deferrals)."""
-
-
-@dataclass
-class _OverflowTick:
-    """Per-tick Stage 3 dynamic Acer overflow state (``None`` for dry-run/custom spawn)."""
-
-    cfg: AcerOverflowConfig
-    explicit_base: bool = False
-    plan: Optional[AcerOverflowPlan] = None
-    base_left: Optional[int] = None
-    routed_left: int = 0
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -1848,49 +1849,6 @@ def _apply_deploy_tree_gate(
     return False
 
 
-def _overflow_workspace_path(conn: sqlite3.Connection, task_id: str, board: Optional[str]) -> Path:
-    """Pi-local shadow path a scratch card will use (same rule as ``resolve_workspace``)."""
-    row = conn.execute(
-        "SELECT workspace_path FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
-    if row is not None and isinstance(row["workspace_path"], str) and row["workspace_path"].strip():
-        return Path(row["workspace_path"]).expanduser()
-    return _kb.workspaces_root(board=board) / task_id
-
-
-def _run_spawn_preflight(
-    conn: sqlite3.Connection,
-    task,
-    workspace,
-    result: DispatchResult,
-    *,
-    board: Optional[str],
-    failure_limit: int,
-    spawn_fn,
-) -> Optional[AcerGateDecision]:
-    """Acer availability preflight, then the SSH spawn preflight for one claimed task.
-
-    ``None`` means the spawn was refused and a failure was already booked; otherwise the
-    returned gate carries any keep-awake lease acquired for the spawn.
-    """
-    acer = acer_preflight_gate(
-        conn, task, workspace, result, board=board, failure_limit=failure_limit, spawn_fn=spawn_fn,
-    )
-    if acer.action == ACER_GATE_ABORT:
-        return None
-    if acer.action == ACER_GATE_FALLBACK_LOCAL:
-        return acer
-    ssh_decision = ssh_preflight_gate(
-        conn, task, workspace, result, board=board, failure_limit=failure_limit, spawn_fn=spawn_fn,
-    )
-    if ssh_decision is None:
-        release_owned_lease(acer.lease)
-        return None
-    if ssh_decision == SSH_FALLBACK_LOCAL:
-        release_owned_lease(acer.lease)
-    return acer
-
-
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -1906,7 +1864,7 @@ def _dispatch_lane_task(
     per_profile_cap: Optional[int],
     per_profile_overrides: Optional[Mapping[str, int]],
     per_profile_running: dict[str, int],
-    overflow: Optional[_OverflowTick] = None,
+    overflow: Optional[AcerOverflowTick] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -1934,7 +1892,7 @@ def _dispatch_lane_task(
                         or last["payload"] != _kb._json_or_null({"assignee": assignee})):
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
         return False
-    # Stage 3 dynamic Acer overflow: eligibility, pin rule and routing decision for this row.
+    # Dynamic Acer overflow: eligibility, pin rule and routing decision for this row.
     # With overflow None (dry_run / custom spawn_fn) or disabled, only the pin rule can act, and
     # only for a card that already holds an `acer_overflow_spawn` event.
     overflow_route = False
@@ -1942,6 +1900,8 @@ def _dispatch_lane_task(
     pinned = False
     plan = overflow.plan if overflow is not None else None
     overflow_active = bool(overflow is not None and plan is not None and plan.available)
+    pi_first = overflow.cfg.pi_first if overflow is not None else True
+    profile_local_run = per_profile_running.get(assignee, 0)
     if overflow is not None:
         task_row = conn.execute(
             "SELECT id, assignee, workspace_kind, workspace_path, body FROM tasks WHERE id = ?",
@@ -1956,35 +1916,31 @@ def _dispatch_lane_task(
             task_row is not None and has_prior_overflow_spawn(conn, task_id)
             and not body_has_local_marker(body)
         )
-        if pinned:
-            if eligible and overflow_active and overflow.routed_left > 0:
-                overflow_route = True
-            else:
-                if not overflow.cfg.enabled:
-                    defer_reason = "overflow-disabled"
-                elif not eligible:
-                    defer_reason = "ineligible"
-                elif not overflow_active:
-                    defer_reason = "unavailable"
-                else:
-                    defer_reason = "routed-cap"
-                record_overflow_deferred(conn, task_id, reason=defer_reason)
-                result.acer_overflow_deferred.append(task_id)
-                return False
-        elif eligible and overflow_active and overflow.routed_left > 0:
-            overflow_route = True
+        row_route = decide_row_route(
+            cfg=overflow.cfg, plan=plan, routed_left=overflow.routed_left,
+            routed_by_assignee=overflow.routed_by_assignee, base_left=overflow.base_left,
+            per_profile_cap=per_profile_cap, profile_running=per_profile_running,
+            assignee=assignee, eligible=eligible, pinned=pinned,
+        )
+        profile_local_run = row_route.profile_local_run
+        if row_route.pin_defer_reason:
+            record_overflow_deferred(conn, task_id, reason=row_route.pin_defer_reason)
+            result.acer_overflow_deferred.append(task_id)
+            return False
+        overflow_route = row_route.route
 
-    # Per-profile cap: one profile's local model / API quota / browser pool
-    # must not be overwhelmed by a fan-out even with global headroom. Eligible
-    # overflow rows may use the overflow per-profile headroom while available.
-    cap = _effective_per_profile_cap(per_profile_cap, per_profile_overrides, assignee)
-    if cap is not None and overflow_active and eligible and plan is not None:
-        cap = cap + plan.per_profile_extra
-    if cap is not None:
-        current = per_profile_running.get(assignee, 0)
-        if current >= cap:
-            result.skipped_per_profile_capped.append((task_id, assignee, current))
-            result.skipped_per_profile_limits.setdefault(assignee, cap)
+    # Per-profile cap: one profile's local model / API quota / browser pool must not be
+    # overwhelmed by a fan-out even with global headroom. pi_first keeps it a Pi-local cap
+    # (routed cards never inflate it) and gates local spawns only; pi_first false restores the
+    # Stage 3 per-profile gate with overflow headroom for eligible rows.
+    effective_profile_cap = _effective_per_profile_cap(per_profile_cap, per_profile_overrides, assignee)
+    current_profile_run = profile_local_run if pi_first else per_profile_running.get(assignee, 0)
+    if not pi_first and effective_profile_cap is not None and overflow_active and eligible and plan is not None:
+        effective_profile_cap = effective_profile_cap + plan.per_profile_extra
+    if effective_profile_cap is not None and (not overflow_route or not pi_first):
+        if current_profile_run >= effective_profile_cap:
+            result.skipped_per_profile_capped.append((task_id, assignee, current_profile_run))
+            result.skipped_per_profile_limits.setdefault(assignee, effective_profile_cap)
             return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
@@ -2003,15 +1959,31 @@ def _dispatch_lane_task(
 
     route_failure: Optional[str] = None
     route_result = None
-    route_settings = None
+    route_endpoint = None
+    lease_token = ""
+
+    def _drop_lease() -> None:
+        nonlocal lease_token
+        if lease_token and overflow is not None:
+            release_acer_lease(overflow.cfg, task_id=task_id, token=lease_token)
+            lease_token = ""
+
     if overflow_route and overflow is not None:
-        preflight_ws = _overflow_workspace_path(conn, task_id, board)
-        route_result, route_settings = run_overflow_preflight(
+        preflight_ws = overflow_workspace_path(conn, task_id, board)
+        route_result, route_endpoint = run_overflow_preflight(
             overflow.cfg, workspace=str(preflight_ws), board=board,
         )
         status = route_result.status if route_result is not None else "error"
         if status == "ok" and route_result is not None and route_result.remote_workspace:
-            pass  # routed spawn; the event is written after the claim + gates
+            # Admission lease (design §3.2): the exclusive Acer job lock, taken after the preflight
+            # proved the endpoint and before the claim, so contention never claims a card.
+            if not dry_run and overflow.cfg.admission_lock and route_endpoint is not None:
+                lease = acquire_acer_lease(overflow.cfg, task_id=task_id, endpoint=route_endpoint)
+                if not lease.acquired:
+                    record_overflow_deferred(conn, task_id, reason=lease.reason or "lease-failed")
+                    result.acer_overflow_deferred.append(task_id)
+                    return False
+                lease_token = lease.token
         elif status == "unreachable":
             # Per-card preflight is authoritative: never write a spawn event. A pinned retry
             # never spawns local; a first attempt falls back to a base slot only when one is free.
@@ -2032,6 +2004,11 @@ def _dispatch_lane_task(
         and not dry_run
     ):
         # Overflow slots are routed-only: an ineligible (or locally-fallen-back) row cannot use one.
+        # An eligible row held back by an Acer capacity / lock gate records the gate reason so the
+        # card stream names why the spill did not happen (design D4 deferred reasons).
+        if eligible and overflow.cfg.enabled and plan is not None and plan.reason in GATE_REASONS:
+            record_overflow_deferred(conn, task_id, reason=plan.reason)
+            result.acer_overflow_deferred.append(task_id)
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2047,8 +2024,13 @@ def _dispatch_lane_task(
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
     claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
     if claimed is None:
+        _drop_lease()
         return False
+    if lease_token and overflow is not None and claimed.current_run_id is not None:
+        # The token was minted pre-claim; the claim's run id is now the sweep's staleness key.
+        record_lease_run(overflow.cfg, task_id=task_id, token=lease_token, run_id=claimed.current_run_id)
     if route_failure is not None:
+        _drop_lease()
         if _record_task_failure(
             conn, claimed.id, route_failure,
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
@@ -2062,6 +2044,7 @@ def _dispatch_lane_task(
         else:
             workspace = _kbw.resolve_workspace(claimed, board=board)
     except Exception as exc:
+        _drop_lease()
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
@@ -2071,6 +2054,7 @@ def _dispatch_lane_task(
     if not _apply_deploy_tree_gate(
         conn, claimed, workspace, result, lane=lane, failure_limit=failure_limit,
     ):
+        _drop_lease()
         return False
     _kbw.set_workspace_path(conn, claimed.id, str(workspace))
     if claimed.workspace_kind == "worktree":
@@ -2080,14 +2064,18 @@ def _dispatch_lane_task(
         # Force-load sdlc-review; the kanban lifecycle is already in every
         # worker's system prompt via KANBAN_GUIDANCE.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
-    preflight = _run_spawn_preflight(
-        conn, claimed, workspace, result, board=board, failure_limit=failure_limit, spawn_fn=spawn_fn,
+    preflight = run_spawn_preflight(
+        conn, claimed, workspace, result, board=board, failure_limit=failure_limit,
+        spawn_fn=spawn_fn, overflow_routed=overflow_route,
+        acer_gate=acer_preflight_gate, ssh_gate=ssh_preflight_gate,
     )
     if preflight is None:
+        _drop_lease()
         return False
     if overflow_route and overflow is not None:
-        if route_result is None or route_settings is None or not route_result.remote_workspace:
+        if route_result is None or route_endpoint is None or not route_result.remote_workspace:
             release_owned_lease(preflight.lease)
+            _drop_lease()
             if _record_task_failure(
                 conn, claimed.id, "acer overflow preflight: missing remote workspace",
                 outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
@@ -2097,8 +2085,8 @@ def _dispatch_lane_task(
         record_overflow_spawn(
             conn, claimed.id, run_id=claimed.current_run_id,
             remote_workspace=route_result.remote_workspace,
-            host=route_settings.host, port=route_settings.port, user=route_settings.user,
-            ssh_profile=overflow.cfg.ssh_profile,
+            host=route_endpoint.host, port=route_endpoint.port, user=route_endpoint.user,
+            ssh_profile=overflow.cfg.ssh_profile, endpoint=route_endpoint.name,
         )
     spawn = spawn_callable(spawn_fn)
     try:
@@ -2108,6 +2096,10 @@ def _dispatch_lane_task(
         _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
         if overflow_route and overflow is not None:
             overflow.routed_left = max(0, overflow.routed_left - 1)
+            if claimed.assignee:
+                overflow.routed_by_assignee[claimed.assignee] = (
+                    overflow.routed_by_assignee.get(claimed.assignee, 0) + 1
+                )
             result.acer_overflow_routed.append(claimed.id)
         elif overflow is not None and overflow.base_left is not None:
             overflow.base_left = max(0, overflow.base_left - 1)
@@ -2119,6 +2111,7 @@ def _dispatch_lane_task(
         return True
     except Exception as exc:
         release_owned_lease(preflight.lease)
+        _drop_lease()
         from hermes_cli.kanban_worker_preflight import ProfileConfigUnavailable
         from gateway.systemd_scope import RestartSafeScopeUnavailable
 
@@ -2144,6 +2137,7 @@ def _run_reclaim_phase(
     failure_limit: int,
     reconcile_orphans: bool,
     board: Optional[str] = None,
+    overflow_cfg: Optional[AcerOverflowConfig] = None,
 ) -> None:
     """Reclaim stale/orphaned/crashed/timed-out running tasks, then promote."""
     reap_worker_zombies()
@@ -2161,6 +2155,10 @@ def _run_reclaim_phase(
     result.infrastructure_crashed.extend(getattr(detect_crashed_workers, "_last_infrastructure", []))
     result.infrastructure_burst.update(getattr(detect_crashed_workers, "_last_infrastructure_burst", {}))
     result.timed_out = enforce_max_runtime(conn)
+    if overflow_cfg is not None:
+        # Admission leases whose card left ``running`` (or moved runs) are released here, before
+        # promotion: the next spawn of the same card can take the exclusive Acer lock again.
+        sweep_acer_leases(conn, overflow_cfg)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
 
@@ -2171,7 +2169,7 @@ def _tick_spawn_budget(
     max_spawn: Optional[int],
     max_in_progress: Optional[int],
     board: Optional[str],
-    overflow: Optional[_OverflowTick] = None,
+    overflow: Optional[AcerOverflowTick] = None,
 ) -> tuple[bool, Optional[int]]:
     """``(may_spawn, spawn_budget)`` for this tick; ``budget None`` = uncapped.
 
@@ -2233,11 +2231,15 @@ def _tick_spawn_budget(
             spawn_budget = 1
 
     if overflow is not None:
-        # Stage 3 dynamic Acer overflow plan. Disabled/guard-failed/unguarded plans are all
+        # Dynamic Acer overflow plan. Disabled/guard-failed/unguarded plans are all
         # zeros (no probe, no extra slot); base caps above stay exactly as shipped.
         overflow.plan = None
         overflow.base_left = None
         overflow.routed_left = 0
+        overflow.routed_by_assignee = {}
+        if overflow.cfg.enabled:
+            # Routed cards per assignee: subtracted from the Pi per-profile cap under pi_first.
+            overflow.routed_by_assignee = count_routed_by_assignee(conn)
         if max_in_progress is not None:
             plan = plan_acer_overflow(
                 conn, cfg=overflow.cfg, base_global=max_in_progress,
@@ -2259,15 +2261,6 @@ def _tick_spawn_budget(
     return True, spawn_budget
 
 
-def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
-    return conn.execute(
-        "SELECT id, assignee FROM tasks "
-        f"WHERE status = '{status}' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
-    ).fetchall()
-
-
 def _any_spawnable_review(
     conn: sqlite3.Connection,
     review_rows: list[sqlite3.Row],
@@ -2275,7 +2268,7 @@ def _any_spawnable_review(
     per_profile_cap: Optional[int] = None,
     per_profile_overrides: Optional[Mapping[str, int]] = None,
     per_profile_running: Optional[dict[str, int]] = None,
-    overflow: Optional[_OverflowTick] = None,
+    overflow: Optional[AcerOverflowTick] = None,
     board: Optional[str] = None,
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
@@ -2294,6 +2287,8 @@ def _any_spawnable_review(
     running = per_profile_running or {}
     plan = overflow.plan if overflow is not None else None
     active = bool(overflow is not None and plan is not None and plan.available)
+    pi_first = overflow.cfg.pi_first if overflow is not None else True
+    routed_by_assignee = overflow.routed_by_assignee if overflow is not None else {}
     only_routed = bool(
         overflow is not None and overflow.base_left is not None and overflow.base_left <= 0
     )
@@ -2312,31 +2307,31 @@ def _any_spawnable_review(
             eligible = bool(
                 task_row is not None and acer_overflow_eligible(task_row, cfg=overflow.cfg, board=board)
             )
-        if only_routed and not (active and eligible and overflow is not None and overflow.routed_left > 0):
-            continue
-        cap = _effective_per_profile_cap(per_profile_cap, per_profile_overrides, assignee)
-        if cap is not None and active and eligible and plan is not None:
-            cap = cap + plan.per_profile_extra
-        if cap is not None and running.get(assignee, 0) >= cap:
+        effective_profile_cap = _effective_per_profile_cap(per_profile_cap, per_profile_overrides, assignee)
+        route = None
+        if overflow is not None:
+            route = decide_row_route(
+                cfg=overflow.cfg, plan=plan, routed_left=overflow.routed_left,
+                routed_by_assignee=routed_by_assignee, base_left=overflow.base_left,
+                per_profile_cap=effective_profile_cap, profile_running=running,
+                assignee=assignee, eligible=eligible, pinned=False,
+            )
+            if route.route:
+                if check_respawn_guard(conn, row["id"], lane="review") is None:
+                    return True
+                continue
+            if only_routed:
+                continue
+        effective_cap = effective_profile_cap
+        if (route is not None and not pi_first and effective_cap is not None and active
+                and eligible and plan is not None):
+            effective_cap = effective_cap + plan.per_profile_extra
+        current = route.profile_local_run if route is not None else running.get(assignee, 0)
+        if effective_cap is not None and current >= effective_cap:
             continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
             return True
     return False
-
-
-def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
-    """``kanban.default_assignee`` when it names a real profile this home may
-    claim (``kanban.dispatch_profiles`` gated, same predicate as the spawn
-    gate). Otherwise ``None`` so an unassigned shared-board card is never
-    written to. Profiles unimportable: trust the config if no allowlist is set
-    (the downstream check still buckets a missing profile as nonspawnable),
-    else ``None`` — the fail-closed gate claims nothing (#147531)."""
-    name = (default_assignee or "").strip() or None
-    if name:
-        profile_exists = _profile_exists_fn()
-        if profile_exists is not None and not profile_exists(name):
-            return None
-    return name
 
 
 # The dispatch lock has been released here. Fire the tick observer strictly OUTSIDE the single-writer
@@ -2364,13 +2359,10 @@ def _dispatch_once_locked(
     the PID so later ticks catch crashes before the TTL. Cap semantics:
     :func:`_tick_spawn_budget`."""
     result = DispatchResult()
-    _run_reclaim_phase(
-        conn, result, stale_timeout_seconds=stale_timeout_seconds,
-        failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
-    )
-    # Stage 3 dynamic Acer overflow: built only for real dispatcher spawns. Custom spawn_fn and
-    # dry_run skip overflow entirely (base behavior byte-identical).
-    overflow_tick: Optional[_OverflowTick] = None
+    # Dynamic Acer overflow: built only for real dispatcher spawns (before reclaim so the lease
+    # sweep has its config). Custom spawn_fn and dry_run skip overflow entirely (base behavior
+    # byte-identical).
+    overflow_tick: Optional[AcerOverflowTick] = None
     if spawn_fn is None and not dry_run:
         kanban_cfg = _kanban_config()
         acer_cfg = load_acer_overflow_config(kanban_cfg)
@@ -2379,7 +2371,12 @@ def _dispatch_once_locked(
             type(raw_mip) is int and raw_mip > 0
             and max_in_progress is not None and max_in_progress == raw_mip
         )
-        overflow_tick = _OverflowTick(cfg=acer_cfg, explicit_base=explicit_base)
+        overflow_tick = AcerOverflowTick(cfg=acer_cfg, explicit_base=explicit_base)
+    _run_reclaim_phase(
+        conn, result, stale_timeout_seconds=stale_timeout_seconds,
+        failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
+        overflow_cfg=overflow_tick.cfg if overflow_tick is not None else None,
+    )
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
         overflow=overflow_tick,
@@ -2424,7 +2421,7 @@ def _dispatch_once_locked(
         per_profile_cap=per_profile_cap, per_profile_overrides=per_profile_overrides,
         per_profile_running=per_profile_running, overflow=overflow_tick,
     )
-    default_assignee = _resolve_default_assignee(default_assignee)
+    default_assignee = resolve_default_assignee(default_assignee, _profile_exists_fn())
     spawned = 0
     for row in ready_rows:
         if ready_budget is not None and spawned >= ready_budget:
