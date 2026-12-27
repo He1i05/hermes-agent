@@ -1153,7 +1153,7 @@ async def _pump(authority, ref, row, worker, process, scope):
                 continue
             if _schedule_outcome_frame(authority, ref, row, frame):
                 continue
-            if kind == 'result' and set(frame) == {'type': 'result'} and accepted is None:
+            if kind == 'result' and set(frame) == {'type', 'result'} and accepted is None:
                 try:
                     accepted, usage = accept_result(frame['result'])
                 except ValueError as exc:

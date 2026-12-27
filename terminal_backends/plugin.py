@@ -1,5 +1,7 @@
 """Terminal provider adapters for host sandboxes and remote shell transports."""
 
+from __future__ import annotations
+
 import logging
 import os
 import subprocess
