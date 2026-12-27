@@ -1937,4 +1937,3 @@ def test_rollback_matrix(overflow_home, tmp_path, monkeypatch):
     assert acer.capacity_gate_reason(cfg_loose, acer.AcerAvailability(
         available=True, checked_at=1, expires_at=2, mem_avail_mb=1, load1=99.0, nproc=1,
         admission_lock_free=False, slice_present=False, bus_present=False)) == ""
-
