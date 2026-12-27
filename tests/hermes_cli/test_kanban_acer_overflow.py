@@ -270,6 +270,9 @@ def test_defaults_disabled_noop(overflow_home, tmp_path, all_assignees_spawnable
     assert caps_disabled == kbd.resolve_dispatch_caps() == {
         "max_spawn": None, "max_in_progress": 4, "max_in_progress_per_profile": 2,
         "default_assignee": None,
+        # Reversible per-profile cap overrides (dispatcher hygiene): {} by default, so the
+        # effective caps are unchanged whether overflow is enabled or disabled.
+        "max_in_progress_per_profile_overrides": {},
     }
     _set_config(monkeypatch, _kanban(acer_overflow=_overflow_block(enabled=False)))
 
