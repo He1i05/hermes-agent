@@ -56,13 +56,13 @@ from hermes_cli.kanban_acer_overflow import (
     sweep_acer_leases,
 )
 from hermes_cli.kanban_dispatch_summary import (
-    describe_suppression,
     lane_rows as _lane_rows,
     resolve_default_assignee,
 )
 from hermes_cli.kanban_worker_env import KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS, _worker_terminal_timeout_env
 from hermes_cli.kanban_dispatch_health import (
     base_per_profile_cap as _base_per_profile_cap,
+    describe_suppression,
     effective_per_profile_cap as _effective_per_profile_cap,
     parse_per_profile_overrides_config as _parse_per_profile_overrides,
 )
