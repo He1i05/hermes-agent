@@ -305,6 +305,87 @@ def test_subscribed_child_is_not_also_rolled_up_to_root(tmp_path, monkeypatch):
     assert root_cursor_after == root_cursor_before
 
 
+def test_late_root_subscribe_does_not_replay_pre_subscription_child_block(tmp_path, monkeypatch):
+    """Regression: a subscription created after a descendant blocked starts caught up.
+
+    The rollup compares global task_events ids, so the subscription baseline must be the
+    global max (not the subscribed task's own max) or stale child blocks replay at tick.
+    """
+    _init_board(tmp_path, monkeypatch, "rollup-no-replay.db")
+    _write_kanban_config(auto_subscribe_roots_only=True, rollup_child_blocks=True)
+    conn = kbc.connect()
+    try:
+        root = kb.create_task(conn, title="late root", assignee="builder")
+        child = kb.create_task(conn, title="old child", assignee="worker", parents=[root])
+        kb._append_event(conn, child, "blocked", {"reason": "old child block"})
+        # Subscribe AFTER the child blocked: new subs start caught up, never replaying history.
+        kbn.add_notify_sub(
+            conn, task_id=root, platform="telegram", chat_id="chat-1", chat_type="dm",
+            delivery_mode="notify+wake",
+        )
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert adapter.sent == [], "pre-subscription child block must not be replayed as a ping"
+    assert adapter.handled == [], "pre-subscription child block must not wake the main chat"
+
+    # A descendant event recorded AFTER the subscription still rolls up.
+    conn = kbc.connect()
+    try:
+        kb._append_event(conn, child, "blocked", {"reason": "fresh child block"})
+    finally:
+        conn.close()
+    fresh_adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(fresh_adapter)))
+
+    assert len(fresh_adapter.sent) == 1
+    wake = _wake_text(fresh_adapter)
+    assert child in wake
+    assert "fresh child block" in wake
+
+
+def test_intermediate_subscribed_ancestor_prevents_duplicate_rollup(tmp_path, monkeypatch):
+    """A leaf block rolls up once per destination: the nearest subscribed ancestor owns it."""
+    _init_board(tmp_path, monkeypatch, "rollup-mid-sub.db")
+    _write_kanban_config(auto_subscribe_roots_only=True, rollup_child_blocks=True)
+    conn = kbc.connect()
+    try:
+        root = kb.create_task(conn, title="root orchestrator", assignee="builder")
+        kbn.add_notify_sub(
+            conn, task_id=root, platform="telegram", chat_id="chat-1", chat_type="dm",
+            delivery_mode="notify+wake",
+        )
+        mid = kb.create_task(conn, title="mid card", assignee="worker", parents=[root])
+        kbn.add_notify_sub(
+            conn, task_id=mid, platform="telegram", chat_id="chat-1", chat_type="dm",
+            delivery_mode="notify+wake",
+        )
+        leaf = kb.create_task(conn, title="leaf card", assignee="worker", parents=[mid])
+        assert kbn.list_notify_subs(conn, leaf) == []
+    finally:
+        conn.close()
+    _block_child(leaf, reason="leaf blocked once")
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(adapter.sent) == 1, "the leaf block must roll up once per destination"
+    assert len(adapter.handled) == 1, "no duplicate rollup wake from a further ancestor"
+    wake = _wake_text(adapter)
+    assert leaf in wake
+    assert "leaf blocked once" in wake
+
+    # Second tick: the delivering subscription advanced its cursor, still one delivery.
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    assert len(adapter.sent) == 1
+    assert len(adapter.handled) == 1
+
+
 def test_rollup_disabled_keeps_unsubscribed_child_silent(tmp_path, monkeypatch):
     """Rollback switch: rollup_child_blocks false restores legacy silent behavior."""
     _init_board(tmp_path, monkeypatch, "rollup-off.db")

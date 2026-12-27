@@ -86,8 +86,10 @@ def add_notify_sub(
     untouched, an explicit valid value is last-write-wins, unknown falls back
     to ``"notify"``. ``delivery_metadata`` merges supplied routing anchors
     into an existing row so re-subscribing never discards them. New subs start
-    caught up (``last_event_id`` =
-    ``MAX(task_events.id)``) so the notifier never replays history at boot.
+    caught up (``last_event_id`` = global ``MAX(task_events.id)``, not just the
+    task's own max) so the notifier never replays history at boot — the child-block
+    rollup compares global event ids, so a task-scoped baseline would replay
+    descendant events that predate the subscription.
     """
     valid_mode = delivery_mode if delivery_mode in _NOTIFY_DELIVERY_MODES else None
     # api_server is stateless: the adapter has no send(), the wake self-post IS
@@ -116,11 +118,11 @@ def add_notify_sub(
                  chat_type, notifier_profile, delivery_mode, delivery_metadata,
                  created_at, last_event_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    COALESCE((SELECT MAX(id) FROM task_events WHERE task_id = ?), 0))
+                    COALESCE((SELECT MAX(id) FROM task_events), 0))
             """,
             (
                 *key, user_id, user_id_alt, chat_type or "dm", notifier_profile,
-                insert_mode, metadata_json, int(time.time()), task_id,
+                insert_mode, metadata_json, int(time.time()),
             ),
         )
         # chat_type / delivery_mode are last-write-wins; delivery metadata
@@ -382,12 +384,16 @@ def _descendant_unseen_events(
     kinds: Iterable[str],
 ) -> tuple[int, list[Event]]:
     """``(new_cursor, events)`` for ``kinds`` on transitive descendants of ``task_id``
-    that hold no subscription for this destination and have ``id > cursor``.
+    with ``id > cursor`` that are not already covered by a nearer subscription for
+    this destination.
 
     Backs the child-blocked rollup: a blocked/gave_up/block_loop_detected event on an
     unsubscribed child is claimed through the subscribed ancestor's cursor (task_events
     ids are global/monotonic), so the existing cursor CAS is the dedup mechanism and a
-    rewind-on-failure never loses the rollup.
+    rewind-on-failure never loses the rollup. ``covered`` excludes every descendant
+    whose own task or any node between this subscriber and it holds a subscription for
+    the same destination, so the nearest subscribed ancestor delivers the rollup once
+    per destination (no duplicate wake when an intermediate node is also subscribed).
     """
     kind_list = list(kinds)
     if not kind_list:
@@ -397,20 +403,24 @@ def _descendant_unseen_events(
         " SELECT child_id FROM task_links WHERE parent_id = ?"
         " UNION"
         " SELECT l.child_id FROM task_links l JOIN descendants d ON l.parent_id = d.id"
+        "), covered(id) AS ("
+        " SELECT d.id FROM descendants d WHERE EXISTS ("
+        "  SELECT 1 FROM kanban_notify_subs s"
+        "  WHERE s.task_id = d.id AND LOWER(s.platform) = LOWER(?)"
+        "   AND s.chat_id = ? AND s.thread_id = ?"
+        " )"
+        " UNION"
+        " SELECT l.child_id FROM task_links l JOIN covered c ON l.parent_id = c.id"
         ") "
         "SELECT e.* FROM task_events e "
         "WHERE e.task_id IN (SELECT id FROM descendants) "
         " AND e.id > ? "
         " AND e.kind IN (" + ",".join("?" * len(kind_list)) + ") "
-        " AND NOT EXISTS ("
-        "  SELECT 1 FROM kanban_notify_subs s"
-        "  WHERE s.task_id = e.task_id AND LOWER(s.platform) = LOWER(?)"
-        "   AND s.chat_id = ? AND s.thread_id = ?"
-        ") "
+        " AND e.task_id NOT IN (SELECT id FROM covered) "
         "ORDER BY e.id ASC"
     )
     rows = conn.execute(
-        q, [task_id, cursor, *kind_list, platform, chat_id, thread_id or ""],
+        q, [task_id, platform, chat_id, thread_id or "", cursor, *kind_list],
     ).fetchall()
     events = [_kb.Event.from_row(r) for r in rows]
     max_id = max([cursor, *(int(r["id"]) for r in rows)])

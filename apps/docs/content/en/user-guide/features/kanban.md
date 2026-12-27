@@ -1453,8 +1453,10 @@ kanban:
   the notifier walk its ancestor links and wake each subscribed ancestor
   subscriber once (same cursor-based dedup as direct events), naming the
   blocked child and its reason so the main orchestrator can unblock it. A
-  child that holds its own subscription for the same destination is not
-  rolled up, so there is no duplicate wake.
+  descendant already covered by a nearer subscription for the same destination
+  (its own, or an intermediate ancestor's) is not rolled up again, so a block
+  wakes a given destination once. A new subscription starts caught up and never
+  replays descendant history that predates it.
 
 The defaults (`auto_subscribe_roots_only: false`, `wake_terminal_only: false`,
 `rollup_child_blocks: false`) are the legacy subscribe/wake behaviour; flipping
