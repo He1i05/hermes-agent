@@ -1209,14 +1209,15 @@ spawns locally only inside the base budget, otherwise records `acer_overflow_def
 leaves the card `ready` (no failure charged); `refused` (including the bridge's disarmed exit
 code `69`) or `error` books a `spawn_failed` and never falls back to local.
 
-**Pinned retry.** Once a card has any `acer_overflow_spawn` event it is pinned to Acer: it
-never falls back to a local spawn, and while Acer is unavailable it records
+**Pinned retry.** While overflow is enabled, once a card has any `acer_overflow_spawn` event it
+is pinned to Acer: it never falls back to a local spawn, and while Acer is unavailable it records
 `acer_overflow_deferred` (non-failing, still eligible on a later tick). The operator unpin is
 the literal line `ACER-LOCAL: yes` in the card body.
 
 **Rollback** is the single switch: `enabled: false` (or
 `hermes config set kanban.acer_overflow.enabled false`). In-flight routed workers finish under
-their existing event; the next tick plans no overflow.
+their existing event; the next tick plans no overflow, and a previously overflow-pinned card
+resumes normal local Pi dispatch (the pin is inactive while overflow is disabled).
 
 ### Completion-evidence gate (`completion_gate`) — shadow only
 
@@ -1769,7 +1770,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `completion_gate_shadow` | `{mode, evaluated, exempt_class?, refusal_class?, would_refuse, reason, claims_code_change, sha_candidates, resolution_domains, resolved_sha?, enforce_ignored, elapsed_ms}` | `kanban.completion_gate` is `shadow` (or the reserved `enforce`): the completion-evidence gate evaluated this completion. Purely advisory — it is appended in its own transaction before the completion's own write, and blocks nothing. `exempt_class` is `review_approval`, `adoption_evidence_waiver` or `no_implementable_artifact`; `refusal_class` is `R2_unresolvable_code_change` when `would_refuse` is true. Off (the default) records nothing. |
 | `completion_gate_error` | `{mode, evaluated: false, error}` | The gate itself failed while evaluating this completion. The completion proceeds unchanged; the row exists so gate defects are countable instead of silent. |
 | `acer_overflow_spawn` | `{remote_workspace, host, port, user, ssh_profile}` | `kanban.acer_overflow.enabled` is on and this run's SSH preflight for the `ssh_profile` (default `acer-worker`) succeeded: the card is spawned against the Acer workspace, and this run-scoped event proves the routing — the worker's terminal scope is overridden to the `acer-worker` SSH settings (`TERMINAL_CWD` stays the Pi-local shadow path) and the card is pinned to Acer for retries. No secrets in the payload. |
-| `acer_overflow_deferred` | `{reason}` | An overflow-eligible (or already pinned) card was not spawned this tick — overflow disabled, card ineligible, bridge unavailable, routed cap reached, or the preflight returned `unreachable`. Non-failing: `consecutive_failures` does not advance and the card stays `ready` for a later tick. Repeated identical defers collapse into one row. |
+| `acer_overflow_deferred` | `{reason}` | A card pinned to Acer (overflow enabled) was not spawned this tick — card ineligible, bridge unavailable, routed cap reached, or the preflight returned `unreachable`. Non-failing: `consecutive_failures` does not advance and the card stays `ready` for a later tick. Repeated identical defers collapse into one row. |
 | `spawn_failed` | `{error, failures}` | One spawn attempt failed (missing PATH, workspace unmountable, …). Counter increments; task returns to `ready` for retry. |
 | `skipped_nonspawnable` | `{assignee}` | Dispatcher refused to spawn because the assignee agent does not exist in this home (or is not in `kanban.dispatch_profiles`, or a plugin runs it elsewhere). Written once per card — repeated only when another event landed in between — so `show`/`tail` name the missing agent without a row per tick. The card stays in `ready`; reassign it or install the agent. |
 | `protocol_violation` | `{pid, claimer, exit_code, protocol_violation, worker_output?}` | Worker exited successfully while the task was still `running`, usually because it answered without a terminal board call (`kanban_complete`, `kanban_request_review` or `kanban_block`). Emitted on every violation (the payload's `protocol_violation: true` marker is copied into the run metadata and feeds the violation-only retry budget). Below the budget — up to `_PROTOCOL_VIOLATION_FAILURE_LIMIT` (default 3) *consecutive* violations, per-task `max_retries` overriding — the task simply returns to `ready` for another attempt; when the streak reaches the bound the dispatcher also emits `gave_up` and auto-blocks. `worker_output` carries the worker's own last printed text (usually its explanation of why it stopped), also folded into `last_failure_error` and shown to the retry worker as the prior-attempt error. |
