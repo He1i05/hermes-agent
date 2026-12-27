@@ -487,10 +487,16 @@ class GatewaySlashCommandsMixin(
 
             # Match kanban_create's opt-out. Read inside the worker so config
             # I/O stays off-loop; asyncio.to_thread carries the profile scope.
-            if not cfg_get(load_config(), "kanban", "auto_subscribe_on_create", default=True):
+            cfg = load_config()
+            if not cfg_get(cfg, "kanban", "auto_subscribe_on_create", default=True):
                 return False
+            roots_only = bool(cfg_get(cfg, "kanban", "auto_subscribe_roots_only", default=False))
             conn = _kbc.connect(board=requested_board)
             try:
+                if roots_only:
+                    from hermes_cli import kanban_db as _kb
+                    if _kb.parent_ids(conn, task_id):
+                        return False
                 thread_id = _field("thread_id")
                 if any(
                     sub["platform"] == platform_str

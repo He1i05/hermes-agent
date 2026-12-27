@@ -1806,6 +1806,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # kanban_create is called from a session with a persistent delivery channel. Disable for
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
         "auto_subscribe_on_create": True,
+        # Opt-in root-only auto-subscribe: when true, only root cards created from an interactive /
+        # main chat subscribe automatically. Cards with parents and cards created inside a kanban
+        # worker session are skipped, and children no longer inherit a parent/creator subscription
+        # (blocked descendants roll up to the subscribed root while `rollup_child_blocks` is on).
+        # False = legacy behaviour (every created card auto-subscribes / inherits).
+        "auto_subscribe_roots_only": False,
+        # Opt-in main-chat wake filter: when true, subscribed chats are woken only on terminal
+        # outcomes (completed, blocked, gave_up, block_loop_detected). Passive pings still arrive;
+        # the synthetic wake turn is suppressed for review_requested, changes_requested, crashed
+        # and timed_out (the last two are auto-retried by the dispatcher). False = legacy wakes on
+        # all 8 kinds.
+        "wake_terminal_only": False,
+        # Child-blocked rollup safety net: when true, an unsubscribed descendant card hitting
+        # blocked, gave_up or block_loop_detected wakes its subscribed ancestor subscriber(s) once,
+        # naming the blocked child and reason. False (default) = legacy silent behavior.
+        "rollup_child_blocks": False,
         # Poll and deliver Kanban subscriptions from this gateway. Disable on profiles that do
         # not own notification subscriptions to avoid an idle five-second board probe.
         "notify_in_gateway": True,

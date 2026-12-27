@@ -107,6 +107,22 @@ def _gc_retention_days() -> int:
         return 30
 
 
+def _notify_wake_settings() -> tuple[bool, bool]:
+    """Live ``(wake_terminal_only, rollup_child_blocks)`` from ``kanban`` config.
+
+    Re-read per notifier tick so flipping either key applies on the next tick without a
+    gateway restart (rollback by config). Fails safe to the legacy defaults (both off).
+    """
+    try:
+        from hermes_cli.config_backend import ConfigBackendUnavailable
+        from hermes_cli.config import load_config
+
+        kcfg = (load_config() or {}).get("kanban") or {}
+        return bool(kcfg.get("wake_terminal_only", False)), bool(kcfg.get("rollup_child_blocks", False))
+    except (ConfigBackendUnavailable, Exception):
+        return False, False
+
+
 def kanban_dispatch_in_gateway_enabled() -> bool:
     """Whether THIS process's embedded dispatcher acts on kanban work at all.
 

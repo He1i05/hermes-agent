@@ -17,7 +17,7 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 
-from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
+from gateway.kanban_watchers_common import _list_boards, _notify_wake_settings, _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
 
 
@@ -48,6 +48,13 @@ TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "st
 # Kinds that hand a decision back to the origin, which must take a turn.
 # status/archived/unblocked are bookkeeping.
 _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
+# Terminal outcomes that still wake when ``kanban.wake_terminal_only`` is on:
+# review_requested/changes_requested are review-lane churn and crashed/timed_out are
+# auto-retried by the dispatcher (passive pings still arrive for all claimed kinds).
+_TERMINAL_WAKE_KINDS = ("completed", "blocked", "gave_up", "block_loop_detected")
+# Unsubscribed descendant events rolled up to a subscribed ancestor when
+# ``kanban.rollup_child_blocks`` is on, so a blocked child never stalls its parent silently.
+_ROLLUP_KINDS = ("blocked", "gave_up", "block_loop_detected")
 
 
 def diagnostic_event(ev) -> bool:
@@ -251,6 +258,7 @@ class _Collector:
         self.notifier_profile = notifier_profile
         self.gc_due = gc_due
         self.gc_retention_days = gc_retention_days
+        self.wake_terminal_only, self.rollup_child_blocks = _notify_wake_settings()
         self.deliveries: list[dict] = []
         self.include_unowned = runner._owns_kanban_dispatcher_lock()
         self.profile_adapters = getattr(runner, "_profile_adapters", {})
@@ -330,16 +338,25 @@ class _Collector:
         if _adapter_for_subscription(self.runner, Platform(platform), sub, owner_profile or self.notifier_profile) is None:
             _warn_anchorless_thread_sub_once(sub, platform)
             return None
+        claim_kwargs: dict[str, Any] = {}
+        if self.rollup_child_blocks:
+            claim_kwargs["rollup_kinds"] = _ROLLUP_KINDS
         old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
             conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
-            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
+            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS, **claim_kwargs,
         )
         if not events:
             return None
         task = self.kb.get_task(conn, sub["task_id"])
+        event_tasks: dict[str, Any] = {}
+        for ev in events:
+            ev_task_id = getattr(ev, "task_id", None) or sub["task_id"]
+            if ev_task_id != sub["task_id"] and ev_task_id not in event_tasks:
+                event_tasks[ev_task_id] = self.kb.get_task(conn, ev_task_id)
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
-        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
+        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task,
+                "event_tasks": event_tasks, "wake_terminal_only": self.wake_terminal_only, "board": slug}
 
     def collect_board(self, slug: str) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""
@@ -507,6 +524,23 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
 # --- Delivery of one claimed batch (one subscription, N events) ---
 
 
+class _EventView:
+    """Task context subset read by event formatters and the wake text.
+
+    A rolled-up child event is formatted against the child's own id/title/assignee
+    even though delivery rides the subscribed ancestor's notification.
+    """
+
+    __slots__ = ("board_tag", "head", "task", "task_id", "title")
+
+    def __init__(self, head: str, title: str, task_id: str, board_tag: str, task: Any) -> None:
+        self.head = head
+        self.title = title
+        self.task_id = task_id
+        self.board_tag = board_tag
+        self.task = task
+
+
 class _KanbanNotification:
     """Deliver one subscription's claimed events, then settle the cursor.
 
@@ -522,6 +556,8 @@ class _KanbanNotification:
         self.sub_fail_counts = sub_fail_counts
         self.sub = sub = d["sub"]
         self.task = task = d["task"]
+        self.event_tasks = d.get("event_tasks") or {}
+        self.wake_terminal_only = bool(d.get("wake_terminal_only", False))
         self.board_slug = d.get("board")
         self.platform_str = (sub["platform"] or "").lower()
         self.task_id = sub["task_id"]
@@ -578,12 +614,23 @@ class _KanbanNotification:
 
     # -- formatting --
 
+    def _view_for(self, ev: Any) -> Any:
+        """Task context for *ev*: the subscription's own task, or the rolled-up child's."""
+        ev_task_id = getattr(ev, "task_id", None) or self.task_id
+        if ev_task_id == self.task_id:
+            return self
+        child = self.event_tasks.get(ev_task_id)
+        title = (child.title if child else ev_task_id)[:120]
+        tag = t("gateway.kanban.ping.assignee_tag", assignee=child.assignee) if child and child.assignee else ""
+        head = t("gateway.kanban.ping.head", board_tag=self.board_tag, assignee_tag=tag, task_id=ev_task_id)
+        return _EventView(head, title, ev_task_id, self.board_tag, child)
+
     def format_event(self, ev: Any) -> Optional[str]:
         """Render one event; accumulates wake handoff/review detail. None → silent kind."""
         formatter = _EVENT_FORMATTERS.get(ev.kind)
         if formatter is None:
             return None
-        msg, handoff, review_detail = formatter(ev, self)
+        msg, handoff, review_detail = formatter(ev, self._view_for(ev))
         if handoff is not None:
             self.wake_handoff = handoff
         if review_detail is not None:
@@ -593,8 +640,19 @@ class _KanbanNotification:
     def build_wake_text(self) -> None:
         """Set ``wake_kinds`` / ``session_key`` / ``synth`` for the wake paths."""
         task, sub = self.task, self.sub
-        self.wake_kinds = {ev.kind for ev in self.d["events"] if ev.kind in _WAKE_KINDS} if self.wake_agent else set()
-        self.wake_diagnostic = all(diagnostic_event(ev) for ev in self.d["events"] if ev.kind in self.wake_kinds)
+        events = self.d["events"]
+        allowed = _TERMINAL_WAKE_KINDS if self.wake_terminal_only else _WAKE_KINDS
+        if self.wake_agent:
+            self.wake_kinds = {ev.kind for ev in events if ev.kind in allowed}
+            suppressed = {ev.kind for ev in events if ev.kind in _WAKE_KINDS and ev.kind not in allowed}
+        else:
+            self.wake_kinds, suppressed = set(), set()
+        self.wake_diagnostic = all(diagnostic_event(ev) for ev in events if ev.kind in self.wake_kinds)
+        if suppressed:
+            logger.debug(
+                "kanban notifier: wake suppressed by kanban.wake_terminal_only for %s events=%s",
+                self.task_id, sorted(suppressed),
+            )
         if not self.wake_kinds:
             return
         if self.is_push_adapter:
@@ -604,14 +662,31 @@ class _KanbanNotification:
             # subscriber registered). task.session_id may be a WORKER session
             # for child tasks; use it only for legacy rows.
             self.session_key = sub["chat_id"] or getattr(task, "session_id", None) or ""
+        wake_events = [ev for ev in events if ev.kind in self.wake_kinds]
+        # Rolled-up child blocks name the child: use a rolled-up event as the primary
+        # context when the subscribed task itself produced no wake-worthy event, and
+        # attach each rolled-up event's formatted line (child id + reason).
+        primary = next((ev for ev in wake_events if not self._is_rollup(ev)), wake_events[0])
+        view = self._view_for(primary)
         # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry.
-        _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
+        _parts = [t(f"gateway.kanban.wake.{k}") for k in allowed if k in self.wake_kinds]
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
         synth = t(
             "gateway.kanban.wake.message",
-            task_id=sub["task_id"], status=_status, title=self.title,
-            assignee=task.assignee if task else "", board=self.board_slug,
+            task_id=view.task_id, status=_status, title=view.title,
+            assignee=view.task.assignee if view.task else "", board=self.board_slug,
         )
+        rollup_lines = []
+        for ev in wake_events:
+            if not self._is_rollup(ev):
+                continue
+            formatter = _EVENT_FORMATTERS.get(ev.kind)
+            if formatter is not None:
+                line = formatter(ev, self._view_for(ev))[0]
+                if line:
+                    rollup_lines.append(line)
+        if rollup_lines:
+            synth += "\n" + "\n".join(rollup_lines)
         # Label as an automatic notification and carry the handoff so the
         # creator inspects the board instead of re-decomposing.
         if self.wake_handoff:
@@ -619,6 +694,9 @@ class _KanbanNotification:
         if self.wake_review_detail:
             synth += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
         self.synth = synth + "\n\n" + t("gateway.kanban.wake.guidance")
+
+    def _is_rollup(self, ev: Any) -> bool:
+        return (getattr(ev, "task_id", None) or self.task_id) != self.task_id
 
     def _log_woke(self) -> None:
         logger.info("kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",

@@ -371,6 +371,52 @@ def unseen_events_for_sub(
     return max_id, out
 
 
+def _descendant_unseen_events(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str],
+    cursor: int,
+    kinds: Iterable[str],
+) -> tuple[int, list[Event]]:
+    """``(new_cursor, events)`` for ``kinds`` on transitive descendants of ``task_id``
+    that hold no subscription for this destination and have ``id > cursor``.
+
+    Backs the child-blocked rollup: a blocked/gave_up/block_loop_detected event on an
+    unsubscribed child is claimed through the subscribed ancestor's cursor (task_events
+    ids are global/monotonic), so the existing cursor CAS is the dedup mechanism and a
+    rewind-on-failure never loses the rollup.
+    """
+    kind_list = list(kinds)
+    if not kind_list:
+        return cursor, []
+    q = (
+        "WITH RECURSIVE descendants(id) AS ("
+        " SELECT child_id FROM task_links WHERE parent_id = ?"
+        " UNION"
+        " SELECT l.child_id FROM task_links l JOIN descendants d ON l.parent_id = d.id"
+        ") "
+        "SELECT e.* FROM task_events e "
+        "WHERE e.task_id IN (SELECT id FROM descendants) "
+        " AND e.id > ? "
+        " AND e.kind IN (" + ",".join("?" * len(kind_list)) + ") "
+        " AND NOT EXISTS ("
+        "  SELECT 1 FROM kanban_notify_subs s"
+        "  WHERE s.task_id = e.task_id AND LOWER(s.platform) = LOWER(?)"
+        "   AND s.chat_id = ? AND s.thread_id = ?"
+        ") "
+        "ORDER BY e.id ASC"
+    )
+    rows = conn.execute(
+        q, [task_id, cursor, *kind_list, platform, chat_id, thread_id or ""],
+    ).fetchall()
+    events = [_kb.Event.from_row(r) for r in rows]
+    max_id = max([cursor, *(int(r["id"]) for r in rows)])
+    return max_id, events
+
+
 def claim_unseen_events_for_sub(
     conn: sqlite3.Connection,
     *,
@@ -379,6 +425,7 @@ def claim_unseen_events_for_sub(
     chat_id: str,
     thread_id: Optional[str] = None,
     kinds: Optional[Iterable[str]] = None,
+    rollup_kinds: Optional[Iterable[str]] = None,
 ) -> tuple[int, int, list[Event]]:
     """Atomically claim unseen events for one subscription.
 
@@ -388,6 +435,11 @@ def claim_unseen_events_for_sub(
     writer lock and only the first claims a given event range. Callers send the
     events, then leave the cursor or call :func:`rewind_notify_cursor` on
     delivery failure.
+
+    ``rollup_kinds`` (default None = legacy claim) also claims events of those kinds
+    from transitive descendant tasks that have no subscription for this
+    ``(platform, chat_id, thread_id)`` destination. One cursor advances past both
+    sets so each rollup delivers once and keeps the existing dedup/rewind invariants.
     """
     with _kb.write_txn(conn):
         old_cursor = _notify_cursor(conn, task_id, platform, chat_id, thread_id)
@@ -397,6 +449,14 @@ def claim_unseen_events_for_sub(
             conn, task_id=task_id, platform=platform, chat_id=chat_id,
             thread_id=thread_id, kinds=kinds,
         )
+        if rollup_kinds:
+            rollup_cursor, rollup_events = _descendant_unseen_events(
+                conn, task_id=task_id, platform=platform, chat_id=chat_id,
+                thread_id=thread_id, cursor=old_cursor, kinds=rollup_kinds,
+            )
+            if rollup_events:
+                events = sorted([*events, *rollup_events], key=lambda ev: int(ev.id))
+                new_cursor = max(new_cursor, rollup_cursor)
         if not events:
             return old_cursor, old_cursor, []
         _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), new_cursor, old_cursor)

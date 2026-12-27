@@ -1427,7 +1427,18 @@ def _inherit_notify_subs(
 
     Omitting columns here silently degrades routing: a DM-originated child completion falls back to
     chat_type='group' and wakes a fresh group-scoped session instead of the originating DM (issue #73030).
+
+    ``kanban.auto_subscribe_roots_only`` (default false) disables inheritance entirely: only root
+    tasks keep subscriptions, and blocked descendants roll up to the subscribed root instead.
     """
+    try:
+        from hermes_cli.config_backend import ConfigBackendUnavailable
+        from hermes_cli.config import load_config_readonly
+
+        if bool(((load_config_readonly() or {}).get("kanban") or {}).get("auto_subscribe_roots_only", False)):
+            return
+    except (ConfigBackendUnavailable, Exception):
+        pass  # unreadable config keeps legacy inheritance
     parent_ids = tuple(dict.fromkeys(p for p in parents if p))
     if not parent_ids:
         return

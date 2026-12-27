@@ -1335,12 +1335,26 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
     """Subscribe the calling session to completion/block events; True iff a row was
     written (surfaced as ``subscribed`` so an orchestrator can fall back to explicit
     ``kanban_notify-subscribe``). Gated by ``kanban.auto_subscribe_on_create`` (default
-    True). Failures are logged and swallowed: bookkeeping must never fail kanban_create."""
+    True). With ``kanban.auto_subscribe_roots_only`` (default False) only root cards
+    created from an interactive/main chat subscribe: cards with parents and cards
+    created inside a kanban worker session return False. Failures are logged and
+    swallowed: bookkeeping must never fail kanban_create."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    roots_only = False
     try:
-        if not cfg_get(load_config(), "kanban", "auto_subscribe_on_create", default=True):
+        cfg = load_config()
+        if not cfg_get(cfg, "kanban", "auto_subscribe_on_create", default=True):
             return False
-    except Exception:
+        roots_only = bool(cfg_get(cfg, "kanban", "auto_subscribe_roots_only", default=False))
+    except (ConfigBackendUnavailable, Exception):
         pass  # unreadable config keeps the user-friendly default (True)
+    if roots_only:
+        try:
+            from hermes_cli import kanban_db as _kb
+            if _kb.parent_ids(conn, task_id) or bool(owned_kanban_task()):
+                return False
+        except Exception as _exc:
+            logger.debug("_maybe_auto_subscribe roots-only check failed: %r", _exc)
     target = None
     try:
         target = _resolve_notify_target()
