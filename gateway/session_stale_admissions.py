@@ -18,6 +18,7 @@ Each row is its own short write (never one long transaction); a second run finds
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -153,3 +154,19 @@ def settle_stale_admissions(store, epoch: int, *, grace_days: float = DEFAULT_GR
                     store.scope.hermes_home_key, counts['unknown_settled'], counts['queued_cancelled'],
                     counts['skipped_live'], counts['skipped_refused'], grace_days)
     return counts
+
+
+async def sweep_stale_admissions_at_boot(store, epoch: int) -> None:
+    """Boot-time wrapper around :func:`settle_stale_admissions` (off the owner loop, fail-open).
+
+    Reads the profile's grace window and settles the stale lost turns plus the queued input
+    stranded behind them. A sweep failure is logged with its traceback and never blocks the
+    gateway boot.
+    """
+    try:
+        await asyncio.to_thread(
+            settle_stale_admissions, store, epoch,
+            grace_days=await asyncio.to_thread(stale_admission_grace_days),
+        )
+    except Exception:
+        logger.exception('Stale admission sweep failed at startup')

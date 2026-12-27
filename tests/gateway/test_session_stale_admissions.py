@@ -185,3 +185,18 @@ def test_grace_setting_is_read_from_the_profile_config_and_bad_values_fall_back(
     assert any("not a number" in record.getMessage() for record in caplog.records)
     # an idle session's age comes from its persisted activity stamps
     assert time.time() > 0
+
+
+def test_boot_sweep_is_fail_open_when_the_sweep_raises(store, monkeypatch, caplog):
+    import asyncio
+
+    from gateway import session_stale_admissions as stale
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("store locked")
+
+    monkeypatch.setattr(stale, "settle_stale_admissions", _boom)
+    with caplog.at_level(logging.ERROR, logger="gateway.session_stale_admissions"):
+        asyncio.run(stale.sweep_stale_admissions_at_boot(store, 7))  # never raises at boot
+    failures = [record for record in caplog.records if "Stale admission sweep failed at startup" in record.getMessage()]
+    assert len(failures) == 1 and failures[0].exc_info is not None
