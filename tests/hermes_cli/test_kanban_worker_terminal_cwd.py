@@ -107,6 +107,18 @@ def _ssh_profile_yaml(remote_root: str = _REMOTE_ROOT) -> str:
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_acer_run_binary(monkeypatch):
+    """This file exercises the Stage-2 SSH path only; keep the Acer preflight out of it.
+
+    ``acer-worker`` points at the Acer bridge endpoint, so a host with ``acer-run`` installed
+    would otherwise run the availability gate (and its fallback) before the SSH preflight.
+    """
+    from hermes_cli import kanban_acer_preflight as acer
+
+    monkeypatch.setattr(acer, "find_acer_run", lambda: None)
+
+
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
     from hermes_cli import kanban_db as kb
