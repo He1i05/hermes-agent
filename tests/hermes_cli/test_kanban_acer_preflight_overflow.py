@@ -117,6 +117,14 @@ def _overflow_block(**overrides):
         "min_mem_available_mb": 1024,
         "ssh_profile": "acer-worker",
         "state_file": "~/.hermes/state/acer-overflow/availability.json",
+        # Stage 4 changed the defaults (pi_first, LAN-first endpoint order, admission
+        # lease, Acer capacity gates). These tests pin the Stage 3 composition with the
+        # Acer availability/hygiene gate, so select the Stage 3 routing explicitly.
+        "pi_first": False,
+        "endpoint_order": ["tunnel"],
+        "admission_lock": False,
+        "acer_min_mem_available_mb": 0,
+        "acer_max_load_per_core": 0.0,
     }
     block.update(overrides)
     return block
@@ -150,15 +158,24 @@ def _state_path(home: Path) -> Path:
     return home / "state" / "acer-overflow" / "availability.json"
 
 
-def _seed_availability(home: Path, *, available=True, ttl=3600, disarmed=False, reason="", failures=0):
+def _seed_availability(
+    home: Path, *, available=True, ttl=3600, disarmed=False, reason="", failures=0,
+    endpoint="tunnel", host="127.0.0.1", port=22222,
+):
+    """Seed a schema-2 availability row (Stage 4 pins routed cards to the cached endpoint)."""
     now = int(time.time())
     path = _state_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps({
+            "schema": 2,
             "available": available, "checked_at": now, "expires_at": now + ttl,
-            "endpoint": "tunnel" if available else "", "reason": reason,
-            "disarmed": disarmed, "failures": failures,
+            "endpoint": endpoint if available else "",
+            "host": host if available else "",
+            "port": port if available else 0,
+            "reason": reason, "disarmed": disarmed, "failures": failures,
+            "mem_avail_mb": 4096, "load1": 0.5, "nproc": 4,
+            "admission_lock_free": True, "slice_present": True, "bus_present": True,
         }) + "\n",
         encoding="utf-8",
     )
