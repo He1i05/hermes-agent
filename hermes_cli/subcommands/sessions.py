@@ -46,6 +46,20 @@ def _add_refresh_prompts(sessions_subparsers) -> None:
 _ALL_HELP = "Show every source (cron, webhook, push, kanban, tool, one-shot) and sessions with no messages"
 
 
+def _add_lost_completions(sessions_subparsers) -> None:
+    """``sessions lost-completions`` — list or reconcile async delegation completions never delivered."""
+    sessions_lost = sessions_subparsers.add_parser(
+        "lost-completions", help="List or reconcile async delegation completions dropped without delivery",
+        description="An async delegation completion whose delivery was dropped before it reached its parent "
+            "(attempt budget spent, or past the 48 h startup replay window) stays in the ledger with its "
+            "result. This lists them; --reconcile puts one back to pending (claim and attempt budget "
+            "cleared) so the owning process offers it once — the delivery claim stays the single-consumer "
+            "fence, and a delivered row is refused, so nothing replays twice.")
+    sessions_lost.add_argument("--reconcile", action="append", default=[], metavar="DELEGATION_ID",
+        help="Requeue this lost completion (repeatable); without it the command only reports")
+    add_json_flag(sessions_lost, "Emit machine-readable JSON")
+
+
 def _add_browse(sessions_subparsers) -> None:
     browse = sessions_subparsers.add_parser(
         "browse", help="Interactive session picker — browse, search, and resume sessions")
@@ -307,6 +321,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
         "--report", type=Path, help="JSON report path (defaults to <output>.recovery.json)")
 
     sessions_subparsers.add_parser("stats", help="Show session store statistics")
+    _add_lost_completions(sessions_subparsers)
     _add_rename_and_discard(sessions_subparsers)
 
     sessions_pin = sessions_subparsers.add_parser(

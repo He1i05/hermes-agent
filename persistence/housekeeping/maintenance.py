@@ -438,6 +438,10 @@ class SessionMaintenance(Protocol):
         """Compact one bounded batch of the stored results of live sessions' admissions settled more than ``RETRY_HORIZON_S`` ago, as session retirement compacts a deleted session's, in one write: the final response, outcome flags and usage stay, the turn's transcript copies go. A result ages from the first call after its settlement and an admission that is not settled is never touched. Returns the number compacted; 0 without a write when nothing is due."""
         ...
 
+    def prune_settled_admissions(self, retention_days: int = 30) -> int:
+        """Prune one bounded batch (at most 200 rows) of terminal admission rows settled more than ``retention_days`` ago, with their stored results and recorded waits, in one write. A row ages from the first call after its settlement, the caller's own clock marks the window (see ``compact_settled_results``), a non-terminal row or a ``steering`` result is never touched, and a retention below ``MIN_RETENTION_DAYS`` (8: the 7-day retry horizon plus one) or 0 disables the pass. Returns the number of rows pruned; 0 without a write when nothing is due. The session's transcript rows are the retained audit history."""
+        ...
+
     def auto_archive_lineage(self, session_id: SessionId) -> bool:
         """The idle sweep's archive of one match: archive the session's compression lineage in one write, stamping ``auto_archived`` only on rows this call archives. True when the lineage exists."""
         ...

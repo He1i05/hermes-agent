@@ -270,6 +270,9 @@ def test_defaults_disabled_noop(overflow_home, tmp_path, all_assignees_spawnable
     assert caps_disabled == kbd.resolve_dispatch_caps() == {
         "max_spawn": None, "max_in_progress": 4, "max_in_progress_per_profile": 2,
         "default_assignee": None,
+        # Reversible per-profile cap overrides (dispatcher hygiene): {} by default, so the
+        # effective caps are unchanged whether overflow is enabled or disabled.
+        "max_in_progress_per_profile_overrides": {},
     }
     _set_config(monkeypatch, _kanban(acer_overflow=_overflow_block(enabled=False)))
 
@@ -1056,7 +1059,7 @@ def test_artifacts_under_overflow_policy(overflow_home, tmp_path, monkeypatch):
         assert seen, "artifact fetch must run over ssh under the overflow policy"
         assert seen[0][-1] == f"tar -cf - -C {_REMOTE_ROOT}/{tid} -- out/report.md"
         assert seen[0][seen[0].index("-i") + 1] == "127.0.0.1" or "--" in seen[0]
-        assert f"hermes-runner@127.0.0.1" in seen[0]
+        assert "hermes-runner@127.0.0.1" in seen[0]
         # Without the override scope there is no ssh artifact fetch at all.
         monkeypatch.setattr(
             artifacts.subprocess, "Popen",

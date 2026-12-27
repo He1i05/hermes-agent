@@ -399,6 +399,13 @@ def restore_undelivered_completions(target_queue) -> int:
         return 0  # nothing to replay; a replay must not create (or migrate) the ledger (#123265)
     recover_abandoned_delegations()
     with _ledger_reader() as reader:
+        lost = reader.coordination.list_lost_delegation_completions()
+        if lost:
+            logger.warning(
+                "Async delegation ledger: %d completion(s) were dropped without reaching their parent (%s); "
+                "each result stays queryable and a lost one can be reconciled with "
+                "reopen_lost_delegation_completion (the delivery claim keeps it from replaying twice)",
+                len(lost), ", ".join(str(record.delegation_id) for record in lost[:5]))
         if not reader.coordination.has_replayable_completions():
             return 0
     with _DB_LOCK, _ledger() as store:

@@ -303,6 +303,26 @@ class DelegationLedger:
         row.update(delivery_state=DeliveryState.DELIVERED.value, delivered_at=now, updated_at=now)
         return True
 
+    def list_lost_delegation_completions(self) -> tuple[DelegationRecord, ...]:
+        lost = [row for row in self._ledger().values()
+                if row["state"] not in _IN_FLIGHT and row["delivery_state"] == DeliveryState.DROPPED.value
+                and row.get("delivered_at") is None and row.get("event") is not None]
+        lost.sort(key=_replay_order)
+        return tuple(DelegationRecord(
+            delegation_id=DelegationId(row["delegation_id"]), origin_session=row["origin_session"], state=row["state"],
+            dispatched_at=row["dispatched_at"], completed_at=row["completed_at"], result=copy.deepcopy(row["result"]),
+            delivery_state=DeliveryState(row["delivery_state"]), delivery_attempts=row["delivery_attempts"],
+            origin_session_id=row["origin_session_id"] or "") for row in lost)
+
+    def reopen_lost_delegation_completion(self, *, delegation_id: DelegationId) -> Optional[PendingCompletion]:
+        row = self._ledger().get(str(delegation_id))
+        if (row is None or row["state"] in _IN_FLIGHT or row["delivery_state"] != DeliveryState.DROPPED.value
+                or row.get("delivered_at") is not None or row.get("event") is None):
+            return None
+        row.update(delivery_state=DeliveryState.PENDING.value, delivered_at=None, delivery_claim=None,
+                   delivery_claimed_at=None, delivery_attempts=0, updated_at=time.time())
+        return _pending(row)
+
     def reopen_admitted_completion(self, *, delegation_id: DelegationId) -> Optional[PendingCompletion]:
         now = time.time()
         row = self._ledger().get(str(delegation_id))
