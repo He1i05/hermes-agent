@@ -220,7 +220,8 @@ def _prune_durable_records() -> None:
     """Bound settled history, preferring delivered records for deletion; pending promises are never pruned."""
     require_ledger_owner()
     with _DB_LOCK, _ledger() as store:
-        store.coordination.prune_delegation_ledger()
+        if store.coordination.delegation_prune_due():  # read first: no writer lock when nothing is due
+            store.coordination.prune_delegation_ledger()
 
 
 def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delivery: str = "pending") -> Optional[str]:

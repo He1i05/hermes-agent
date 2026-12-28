@@ -129,3 +129,34 @@ def test_prune_never_deletes_a_pending_promise(backend, scope_a, clock):
     # CONTRACT: the settled cap counts and deletes settled rows only; a pending row is an outstanding promise.
     assert coord.get_delegation(delegation_id=settled) is not None
     assert [c.delegation_id for c in coord.take_replayable_completions()] == units
+
+
+def test_prune_due_tracks_retention_and_cap_without_counting_protected_routes(backend, scope_a, clock):
+    coord = backend.open(scope_a).coordination
+    assert coord.delegation_prune_due() is False
+    recent = _delivered(coord, "u-recent")
+    pending = dispatch(coord, "p-pending")
+    owed = _delivered(coord, "u-owed")
+    _child(coord, "c-owed", str(owed), auto_promised=True)
+    assert coord.delegation_prune_due() is False  # recent delivered, pending and protected rows are not due
+    clock[0] += DELEGATION_RETENTION_SECONDS + 1
+    assert coord.delegation_prune_due() is True  # the unprotected delivered row passed retention
+    coord.prune_delegation_ledger()
+    # CONTRACT: after the prune the old protected route and the pending promise remain and the prune is no longer due.
+    assert coord.delegation_prune_due() is False
+    assert coord.get_delegation(delegation_id=recent) is None
+    assert coord.get_delegation(delegation_id=owed) is not None
+    assert coord.get_delegation(delegation_id=pending) is not None
+    # Recent delivered rows below the cap keep the prune idle; the row past the cap makes it due.
+    cap_rows = []
+    for i in range(DELEGATION_MAX_RETAINED_TERMINAL):
+        clock[0] += 0.001
+        cap_rows.append(_delivered(coord, f"u-cap-{i:02d}"))
+    assert coord.delegation_prune_due() is False
+    clock[0] += 0.001
+    _delivered(coord, "u-cap-over")
+    assert coord.delegation_prune_due() is True
+    coord.prune_delegation_ledger()
+    assert coord.delegation_prune_due() is False
+    assert coord.get_delegation(delegation_id=cap_rows[0]) is None
+    assert coord.get_delegation(delegation_id=owed) is not None
