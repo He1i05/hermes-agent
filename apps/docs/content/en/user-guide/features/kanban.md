@@ -936,6 +936,9 @@ Config knobs (all under `kanban:` in `~/.hermes/config.yaml`):
 | `orchestrator_profile` | `""` | Agent assigned to the root/orchestration task after decomposition. Empty = the root task keeps its own assignee, else the active default agent. |
 | `default_assignee` | `""` | Where a child task lands when the LLM picks an unknown agent. Empty = fall back to the root task's assignee, else the active default. |
 | `auto_subscribe_on_create` | `true` | When `kanban_create` runs inside a persistent gateway/TUI session, terminal events resume that originating agent with a synthetic status turn. Set to `false` for passive completion or to require explicit `kanban_notify-subscribe` calls. Independent of `auto_decompose`. |
+| `auto_subscribe_roots_only` | `false` | Opt-in noise reduction: only root cards created from an interactive/main chat auto-subscribe. Cards with parents or created inside a kanban worker session are skipped, and children no longer inherit a parent/creator subscription. See [Noise-reduction options](#noise-reduction-options-root-only-auto-subscribe-terminal-only-wakes-child-blocked-rollup). |
+| `wake_terminal_only` | `false` | Opt-in main-chat wake filter: wake only on terminal outcomes (`completed`, `blocked`, `gave_up`, `block_loop_detected`). Passive pings still arrive; `review_requested`, `changes_requested`, and auto-retried `crashed`/`timed_out` no longer start a synthetic turn. |
+| `rollup_child_blocks` | `false` | Safety net: when enabled and an unsubscribed descendant card hits `blocked`, `gave_up`, or `block_loop_detected`, wake its subscribed ancestor subscriber(s) once, naming the blocked child and reason. Default `false` keeps legacy silent behaviour. |
 | `notify_in_gateway` | `true` | Poll and deliver Kanban subscriptions from this gateway. Set to `false` on agents that own no notification subscriptions to stop the idle five-second notifier poll. Independent of `dispatch_in_gateway`; non-dispatch gateways may still own agent-specific delivery adapters. |
 | `done_sub_retention_days` | `30` | Notify subscriptions survive `done` (reopen-safe) and are removed on `archived`. The notifier GC purges subscriptions whose task has been `done` or `blocked` with no new events for this many days, bounding sub-table growth on boards that never archive. `0` disables the sweep. |
 
@@ -1417,6 +1420,50 @@ notification on a particular task, explicitly use
 include `--thread-id <thread-id>` when targeting a thread. Passive `notify`
 delivery does not start an agent turn. An explicit `notify+wake` or `wake`
 subscription continues to request one.
+
+### Noise-reduction options (root-only auto-subscribe, terminal-only wakes, child-blocked rollup)
+
+For a fan-out-heavy board, every child completion/review event waking the main
+orchestrator chat is noise. Three opt-in keys under `kanban:` reduce it without
+changing any explicit `kanban_notify-subscribe` behaviour:
+
+```yaml
+kanban:
+  auto_subscribe_roots_only: true
+  wake_terminal_only: true
+  rollup_child_blocks: true   # enable when children stop inheriting subscriptions
+```
+
+- `kanban.auto_subscribe_roots_only` (default `false`): when enabled,
+  `kanban_create` and `/kanban create` subscribe only root cards created from
+  an interactive/main chat. Cards that have `parents` and cards created inside
+  a kanban worker session skip the automatic subscription, and child cards no
+  longer inherit a parent/creator subscription. Explicit
+  `kanban_notify-subscribe` calls still work on any card.
+- `kanban.wake_terminal_only` (default `false`): when enabled, a subscribed
+  chat is woken only on `completed`, `blocked`, `gave_up`, and
+  `block_loop_detected`. Passive text pings still arrive for every claimed
+  event, but `review_requested`, `changes_requested`, and the auto-retried
+  `crashed`/`timed_out` events no longer start a synthetic wake turn. A
+  suppressed wake is logged at DEBUG and the cursor still advances. A
+  wake-only subscription has no passive ping, so a filtered event produces no
+  message at all.
+- `kanban.rollup_child_blocks` (default `false`): when enabled, an unsubscribed
+  descendant card that hits `blocked`, `gave_up`, or `block_loop_detected` makes
+  the notifier walk its ancestor links and wake each subscribed ancestor
+  subscriber once (same cursor-based dedup as direct events), naming the
+  blocked child and its reason so the main orchestrator can unblock it. A
+  descendant already covered by a nearer subscription for the same destination
+  (its own, or an intermediate ancestor's) is not rolled up again: an
+  intermediate subscription owns its subtree, so a block wakes once per
+  subscribed ancestor chain (two non-nested subscribed ancestors, e.g. sibling
+  roots sharing one leaf, each deliver their own rollup). A new subscription
+  starts caught up and never replays descendant history that predates it.
+
+The defaults (`auto_subscribe_roots_only: false`, `wake_terminal_only: false`,
+`rollup_child_blocks: false`) are the legacy subscribe/wake behaviour; flipping
+any key back to its default takes effect on the next notifier tick without a
+code revert.
 
 ### Output truncation in messaging
 
