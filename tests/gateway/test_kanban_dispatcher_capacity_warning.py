@@ -109,6 +109,23 @@ def test_no_progress_tick_still_emits_dispatcher_stuck(tmp_path, monkeypatch, ca
     assert "capacity saturated" not in stuck[0]
 
 
+def test_max_spawn_zero_emits_paused_warning_not_capacity(tmp_path, monkeypatch, caplog):
+    result = kb.DispatchResult(spawning_paused="max_spawn=0", ready_queued=4)
+    caplog.set_level(logging.WARNING, logger="gateway.run")
+    _run_watcher(monkeypatch, tmp_path, lambda: result)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1, warnings
+    msg = warnings[0]
+    assert "PAUSED" in msg
+    assert "max_spawn=0" in msg
+    assert "queued=4" in msg
+    assert "hermes config set kanban.max_spawn" in msg
+    assert "capacity saturated" not in msg
+    assert "dispatcher stuck" not in msg
+    assert "max_in_progress_per_profile" not in msg
+
+
 def test_global_cap_saturation_is_capacity_warning(tmp_path, monkeypatch, caplog):
     result = kb.DispatchResult(capacity_blocked="max_in_progress 4/4", ready_queued=2)
     caplog.set_level(logging.WARNING, logger="gateway.run")

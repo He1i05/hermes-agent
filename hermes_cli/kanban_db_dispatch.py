@@ -144,6 +144,7 @@ class DispatchResult:
     """Task ids deferred (non-failing) by Stage 3 overflow this tick."""
     capacity_blocked: Optional[str] = None
     """Global-cap hold for this tick (e.g. ``max_in_progress 4/4``): capacity saturation, not stuck."""
+    spawning_paused: Optional[str] = None  # operator pause, not capacity saturation
     skipped_per_profile_limits: dict[str, int] = field(default_factory=dict)
     """Per-profile caps in force for ``skipped_per_profile_capped`` assignees."""
     ready_queued: int = 0
@@ -2053,9 +2054,8 @@ def _tick_spawn_budget(
     every other board count against the same budget, else N boards multiply the
     cap by N — exactly the fan-out the memory-derived default exists to prevent.
     """
-    # Count already-running tasks so max_spawn enforces concurrency, not a
-    # per-tick budget: "running" tasks stay running until the worker makes a terminal
-    # board call (kanban_complete/kanban_block/kanban_request_review) or the TTL reclaims them.
+    # Count already-running tasks so max_spawn enforces concurrency, not a per-tick
+    # budget: "running" tasks stay until a terminal board call or TTL reclaims them.
     running_count = 0
     spawn_budget: Optional[int] = None
     if max_spawn is not None or max_in_progress is not None:
@@ -2063,6 +2063,9 @@ def _tick_spawn_budget(
 
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
+        if max_spawn <= 0:  # 0 pauses (operator pause); <0 is a config typo
+            result.spawning_paused = f"max_spawn={max_spawn}"
+            return False, None
         if running_count >= max_spawn:
             result.capacity_blocked = f"max_spawn {running_count}/{max_spawn}"
             return False, None
