@@ -1124,3 +1124,148 @@ def test_files_start_slowest_cached_first_and_keep_order_without_a_cache() -> No
     # Uncached a gets the 2.0s default estimate, between d and b.
     assert rtp._longest_first(files, cache, root) == [c, d, a, b]
     assert rtp._longest_first(files, {}, root) == files
+
+
+# ---------------------------------------------------------------------------
+# Teardown of detached children whose env was rebuilt from an allowlist
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.live_system_guard_bypass
+def test_detached_child_with_a_rebuilt_env_is_killed_by_runner(tmp_path: Path) -> None:
+    """A detached child whose env was rebuilt through ``hermes_child_env`` (the shape an
+    on-demand gateway has: a faked HOME outside the attempt root, no TMPDIR/PYTEST_* path
+    left) keeps the attempt marker and is still found by the runner's leftover sweep.
+
+    Before the marker rode rebuilt child envs, this leaked: every env value named the faked
+    HOME, so the sweep's path scan matched nothing.
+    """
+    import tempfile
+
+    from tests.waiting import wait_until
+
+    repo_root = _probe_root(tmp_path)
+    fixtures = repo_root / "tests" / "fixtures"
+    fixtures.mkdir(parents=True)
+    (repo_root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copy2(Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "child_env.py", fixtures)
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    handoff = tmp_path / "rebuilt.json"
+    # The faked HOME must sit OUTSIDE the attempt's temp root (as the real fake home did),
+    # or the pre-fix path scan would have caught it through HOME.
+    fake_home = Path(tempfile.mkdtemp(prefix="hermes-testhome-", dir="/var/tmp" if os.path.isdir("/var/tmp") else None))
+    try:
+        (probe_dir / "test_probe_rebuilt_env.py").write_text(textwrap.dedent(f"""
+            import json, subprocess, sys
+            from pathlib import Path
+            from tests.fixtures.child_env import hermes_child_env
+
+            def test_spawns_detached_child_with_rebuilt_env_and_walks_away():
+                env = hermes_child_env(("PATH", "LANG", "TZ", "SYSTEMROOT"),
+                                       HOME={str(fake_home)!r}, HERMES_HOME={str(fake_home / ".hermes")!r})
+                child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"],
+                                         env=env, start_new_session=True)
+                Path({str(handoff)!r}).write_text(json.dumps({{"pid": child.pid}}), encoding="utf-8")
+        """).lstrip(), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(repo_root / "scripts" / "run_tests_parallel.py"),
+             "--paths", str(probe_dir), "-j", "1", "--file-timeout", "30"],
+            cwd=probe_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding="utf-8", errors="replace", timeout=60, check=False,
+        )
+        assert proc.returncode == 0, proc.stdout
+        wait_until(handoff.exists, timeout=5, what="the probe's handoff file")
+        pid = json.loads(handoff.read_text(encoding="utf-8-sig"))["pid"]
+        try:
+            wait_until(lambda: not _pid_alive(pid), timeout=5,
+                       what="the rebuilt-env detached child to be killed by the runner")
+        finally:
+            if _pid_alive(pid):
+                os.kill(pid, 9)
+    finally:
+        shutil.rmtree(fake_home, ignore_errors=True)
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.live_system_guard_bypass
+def test_sweep_kills_leftovers_of_an_idle_attempt_root(tmp_path: Path) -> None:
+    """A SIGKILLed runner never ran its attempt's cleanup. The next run's sweep reaps the
+    process still naming that idle attempt root, before it prunes the root."""
+    from tests.waiting import wait_until
+
+    runner = _load_runner("rtp_sweep_reap")
+    scratch = tmp_path / "scratch"
+    idle = scratch / "r-idleattempt"
+    idle.mkdir(parents=True)
+    stale = time.time() - 48 * 3600
+    os.utime(idle, (stale, stale))
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(600)"],
+        env={"PATH": os.environ.get("PATH", ""), "HERMES_TEST_ATTEMPT": str(idle)},
+        start_new_session=True,
+    )
+    try:
+        runner._sweep_killed_run_roots(str(scratch))
+        # Direct child: poll() reaps it; kill(0) keeps succeeding on the zombie.
+        wait_until(lambda: child.poll() is not None, timeout=5,
+                   what="the idle attempt root's leftover to be reaped")
+    finally:
+        if child.poll() is None:
+            os.kill(child.pid, 9)
+        child.wait(timeout=10)
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.live_system_guard_bypass
+def test_runner_sigterm_kills_in_flight_attempt_and_detached_leftover(tmp_path: Path) -> None:
+    """Stock Python ends a runner on SIGTERM at once (no ``finally``), orphaning the in-flight
+    pytest (its own session) and any detached child it spawned — the shape the post-timeout
+    leaks had (runner exit -15). The SIGTERM cleanup kills both before exiting."""
+    from tests.waiting import wait_until
+
+    repo_root = _probe_root(tmp_path)
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    handoff = tmp_path / "hang.json"
+    (probe_dir / "test_probe_hang.py").write_text(textwrap.dedent(f"""
+        import json, os, subprocess, sys, time
+        from pathlib import Path
+
+        def test_hangs_with_a_detached_child():
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"],
+                                     start_new_session=True)
+            Path({str(handoff)!r}).write_text(
+                json.dumps({{"child": child.pid, "pytest": os.getpid()}}), encoding="utf-8")
+            time.sleep(600)
+    """).lstrip(), encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, str(repo_root / "scripts" / "run_tests_parallel.py"),
+         "--paths", str(probe_dir), "-j", "1", "--file-timeout", "120"],
+        cwd=probe_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        encoding="utf-8", errors="replace",
+    )
+    pids: list[int] = []
+    try:
+        try:
+            wait_until(lambda: handoff.exists() or proc.poll() is not None, timeout=30,
+                       what="the hanging probe to start")
+        except AssertionError:
+            raise AssertionError(proc.communicate(timeout=10)[0])
+        assert handoff.exists(), proc.communicate(timeout=10)[0]
+        facts = json.loads(handoff.read_text(encoding="utf-8-sig"))
+        pids = [facts["child"], facts["pytest"]]
+        proc.terminate()
+        proc.communicate(timeout=20)
+        assert proc.returncode == 143, (proc.returncode, proc.stdout)  # 128 + SIGTERM
+        for pid in pids:
+            wait_until(lambda pid=pid: not _pid_alive(pid), timeout=5,
+                       what=f"pid {pid} to be killed by the runner's SIGTERM cleanup")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=10)
+        for pid in pids:
+            if _pid_alive(pid):
+                os.kill(pid, 9)

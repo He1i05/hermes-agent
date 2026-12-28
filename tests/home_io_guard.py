@@ -12,6 +12,28 @@ import sys
 import threading
 
 
+def _uri_path(candidate: str) -> str:
+    """The filesystem path a SQLite ``file:`` URI names (``file:/p/db?mode=ro`` → ``/p/db``).
+
+    ``sqlite3.connect(..., uri=True)`` reads the path out of the URI, while ``abspath`` of the raw
+    string is relative to the cwd and never matches a guarded root: a database opened (or
+    created) through ``file:<home>/kanban.db?mode=rw`` used to bypass the guard. Query and
+    fragment are dropped; a percent-encoded path is decoded; a Windows drive written
+    ``file:///C:/x`` loses its leading slash.
+    """
+    if not candidate.lower().startswith("file:"):
+        return candidate
+    from urllib.parse import unquote, urlsplit
+
+    parts = urlsplit(candidate)
+    path = unquote(parts.path)
+    if parts.netloc and parts.netloc.lower() != "localhost":
+        path = f"//{parts.netloc}{path}"
+    if len(path) > 2 and path[0] == "/" and path[2] == ":":
+        path = path[1:]
+    return path or candidate
+
+
 def _pm_generation_dirs(prefixes) -> set[Path]:
     """The PM generation dir (``<installs>/<key>/{environments,test-environment}/<gen>``) around
     each prefix that is a generation's ``venv``."""
@@ -79,7 +101,7 @@ class HomeIOGuard:
             return
         self.checking.active = True
         try:
-            candidate = os.fsdecode(value)
+            candidate = _uri_path(os.fsdecode(value))
             if candidate.startswith("~"):
                 # A test may have patched Path.expanduser to fail; the guard must not
                 # turn that into its own crash — the unexpanded path is checked instead.

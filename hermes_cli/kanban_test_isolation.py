@@ -19,8 +19,8 @@ variable a probe rewrites (``HERMES_HOME``, ``HERMES_KANBAN_HOME``,
 Two entry points:
 
 * :func:`assert_isolated_db_path` — pytest-context guard, called by the resolver
-  and by ``connect``/``init_db``. Env (``PYTEST_*``/``HERMES_TEST_ISOLATION``) or
-  pytest ancestry arms it; the escape hatches are
+  and by ``connect``/``init_db``. Env (``PYTEST_*``/``HERMES_TEST_ISOLATION``/
+  ``HERMES_TEST_ATTEMPT``) or pytest ancestry arms it; the escape hatches are
   ``@pytest.mark.live_system_guard_bypass`` (tests/conftest.py flips
   :func:`set_bypass`) and ``HERMES_KANBAN_GUARD_BYPASS=1`` for child processes.
 * :func:`refuse_live_board` — unconditional probe-harness backstop (no pytest
@@ -47,6 +47,14 @@ KANBAN_GUARD_BYPASS_ENV = "HERMES_KANBAN_GUARD_BYPASS"
 #: Marker tests/conftest.py exports next to the HERMES_HOME redirect. Ours, so it
 #: inherits into subprocess children that rebuild their environment.
 TEST_ISOLATION_MARKER_ENV = "HERMES_TEST_ISOLATION"
+
+#: Marker the parallel runner exports into every per-file pytest process (value:
+#: that attempt's temp root), which ``tests/fixtures/child_env.py`` keeps in a child
+#: env rebuilt from an allowlist. Unlike ``HERMES_TEST_ISOLATION`` it changes no
+#: runtime behaviour (the tui_gateway contract checks are the reason that one is
+#: not carried into children), so a detached child that lost ``PYTEST_*`` and was
+#: orphaned away from every pytest ancestor still proves it is a test process.
+TEST_ATTEMPT_MARKER_ENV = "HERMES_TEST_ATTEMPT"
 
 _BYPASS = False
 #: Extra production roots captured before the test sandbox rewired the
@@ -115,6 +123,7 @@ def _env_test_context() -> bool:
         os.environ.get("PYTEST_CURRENT_TEST")
         or os.environ.get("PYTEST_VERSION")
         or os.environ.get(TEST_ISOLATION_MARKER_ENV)
+        or os.environ.get(TEST_ATTEMPT_MARKER_ENV)
     )
 
 

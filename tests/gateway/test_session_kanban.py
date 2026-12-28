@@ -59,14 +59,12 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
 @pytest.mark.parametrize('mode', ['complete', 'timeout', 'rate_limit', 'billing', 'crash'])
 def test_real_dispatcher_lifecycle(tmp_path, mode):
     import os
-    import subprocess
-    import sys
+    from tests.gateway.fixtures.local_recovery_probe import child_env, run_probe
     repo = Path(__file__).resolve().parents[2]
-    from tests.gateway.fixtures.local_recovery_probe import child_env
     env = child_env()
     env.update(HOME=str(tmp_path / 'home'), USERPROFILE=str(tmp_path / 'home'), HERMES_HOME=str(tmp_path / 'state'), PYTHONPATH=str(repo), KANBAN_PROBE_MODE=mode)
-    result = subprocess.run([sys.executable, str(Path(__file__).parent / 'fixtures' / 'kanban_owner_probe.py')],
-        env=env, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150, check=False)
+    result = run_probe(Path(__file__).parent / 'fixtures' / 'kanban_owner_probe.py',
+                       env=env, cwd=repo, timeout=240)
     assert result.returncode == 0, result.stdout + result.stderr
     receipt = json.loads((tmp_path / 'state' / 'receipt.json').read_text())
     print(json.dumps(receipt))

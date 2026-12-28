@@ -1327,13 +1327,62 @@ def _processes_with_hermes_home_under(roots) -> list[int]:
     return found
 
 
+def _nested_pytest_ancestor() -> bool:
+    """True when another pytest session is an ancestor of this process.
+
+    A child pytest a test launches inherits ``HERMES_TEST_ATTEMPT`` from the enclosing attempt;
+    that marker belongs to the outer session, so the nested one must not reap it (the outer
+    pytest is among its holders). The runner script in the ancestry is not a pytest session.
+    """
+    import psutil
+
+    try:
+        for parent in psutil.Process().parents():
+            names = [str(arg).replace("\\", "/").rsplit("/", 1)[-1].lower() for arg in parent.cmdline()]
+            if any(name in ("pytest", "py.test", "pytest.exe", "py.test.exe") for name in names):
+                return True
+            if names and names[0].startswith("python") and any(name == "pytest" for name in names[1:3]):
+                return True
+    except (psutil.Error, OSError):
+        return False
+    return False
+
+
+def _processes_carrying_attempt_marker(marker: str) -> list[int]:
+    """PIDs (never this process) whose environment carries *marker* as ``HERMES_TEST_ATTEMPT``.
+
+    A detached child (an on-demand ``gateway run`` and the managed workers under it) is found
+    by the marker even when its ``HERMES_HOME`` points at a faked home outside every root the
+    HERMES_HOME scan above covers: rebuilding its env from an allowlist keeps the marker (the
+    runner's per-file attempt root) while dropping every path-shaped variable. POSIX-only,
+    like the scan above.
+    """
+    if os.name != "posix" or not marker:
+        return []
+    import psutil
+
+    me = os.getpid()
+    found = []
+    for proc in psutil.process_iter():
+        if proc.pid == me:
+            continue
+        try:
+            if proc.environ().get("HERMES_TEST_ATTEMPT") == marker:
+                found.append(proc.pid)
+        except (psutil.Error, OSError, SystemError):
+            continue
+    return found
+
+
 def _reap_session_hermes_processes(config) -> list[int]:
     """SIGTERM every process still running against a Hermes home this session created.
 
     Tests that run a real ``hermes chat -q`` child get a grandchild ``gateway run`` (detached, own
     session) that no per-test subprocess patch can see, and pytest's tmp cleanup removes only
-    directories: each one used to outlive the run at ~250 MB. The session basetemp and the session
-    sandbox home bound exactly what this run created, so nothing else is ever signalled.
+    directories: each one used to outlive the run at ~250 MB. The session basetemp, the session
+    sandbox home and this process's test-attempt marker (``HERMES_TEST_ATTEMPT``, held also by a
+    child that rebuilt its env from an allowlist) bound exactly what this run created, so nothing
+    else is ever signalled.
     """
     import signal
 
@@ -1342,6 +1391,9 @@ def _reap_session_hermes_processes(config) -> list[int]:
     roots = [getattr(config, "_hermes_relocated_basetemp", None), os.environ.get("HERMES_TEST_SANDBOX_HOME"),
              getattr(factory, "_basetemp", None)]
     pids = _processes_with_hermes_home_under(roots)
+    marker = os.environ.get("HERMES_TEST_ATTEMPT", "")
+    if marker and not _nested_pytest_ancestor():
+        pids += [pid for pid in _processes_carrying_attempt_marker(marker) if pid not in pids]
     for pid in pids:
         try:
             os.kill(pid, signal.SIGTERM)

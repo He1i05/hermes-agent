@@ -89,12 +89,81 @@ def seed_offline_models_dev(home):
             cache.write_text(json.dumps({'hermes-test-offline': {'id': 'hermes-test-offline', 'env': [], 'models': {}}}))
 
 
+def daemon_popen_kwargs() -> dict:
+    """Linux: arm ``PR_SET_PDEATHSIG`` so a daemon dies (SIGKILL) with the probe that spawned it.
+
+    A probe runs under a subprocess deadline, and a SIGKILL of the probe runs no Python
+    ``finally``: the context manager below never reaches ``proc.kill()`` and the ``gateway.run``
+    child used to survive as an orphan. The kernel signals it on the probe's death instead.
+    macOS has no parent-death signal; :func:`run_probe` kills the probe's whole process group.
+    """
+    if not sys.platform.startswith("linux"):
+        return {}
+    import ctypes
+
+    prctl = ctypes.CDLL(None, use_errno=True).prctl  # resolved before fork
+    parent = os.getpid()
+
+    def _arm():
+        prctl(1, 9, 0, 0, 0)  # PR_SET_PDEATHSIG, SIGKILL
+        if os.getppid() != parent:  # the probe died between fork and prctl
+            os._exit(137)
+
+    return {"preexec_fn": _arm}
+
+
+def _kill_probe_group(proc: subprocess.Popen) -> None:
+    """SIGKILL *proc*'s process group: ``run_probe`` makes the probe its leader, so the daemon
+    and every managed worker it spawned die with it even when the probe left no ``finally``."""
+    if sys.platform == "win32":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            pass
+        return
+    import signal
+
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.kill()
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def run_probe(script, *, env, cwd, timeout) -> subprocess.CompletedProcess:
+    """Run a gateway probe as the leader of its own process group.
+
+    A timeout kills the whole group (probe, ``gateway.run``, managed workers), never only the
+    probe: ``subprocess.run(timeout=...)`` SIGKILLed just the probe, skipping every ``finally``
+    and leaving the gateway an orphan. The happy path sweeps the group too, for anything the
+    probe itself forgot.
+    """
+    proc = subprocess.Popen([sys.executable, str(script)], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding='utf-8', errors='replace', start_new_session=True)
+    try:
+        try:
+            stdout, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_probe_group(proc)
+            stdout, _ = proc.communicate(timeout=10)
+            raise subprocess.TimeoutExpired(proc.args, timeout, output=stdout) from None
+        return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, '')
+    finally:
+        _kill_probe_group(proc)
+
+
 @contextmanager
 def daemon(root, home, env, *, barrier, fixture='local_recovery_daemon.py'):
     seed_offline_models_dev(env.get('HERMES_HOME', home))
     command = [sys.executable, str(root / 'tests/gateway/fixtures' / fixture)] if barrier else [sys.executable, '-m', 'gateway.run']
     with (home / ('first.log' if barrier else 'restart.log')).open('w+') as log:
-        proc = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=subprocess.STDOUT, **daemon_popen_kwargs())
         try:
             deadline = time.monotonic() + 120
             desc = {}

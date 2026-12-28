@@ -30,6 +30,20 @@ def test_outside_the_suite_the_opt_out_still_holds(monkeypatch):
     assert env["HOME"] == "/nonexistent"
 
 
+def test_attempt_marker_rides_a_rebuilt_child_env(monkeypatch, tmp_path):
+    """A rebuilt env keeps the attempt marker: it is the one test-context signal the child
+    has left once every path-shaped variable is gone."""
+    monkeypatch.setenv("HERMES_TEST_ATTEMPT", str(tmp_path / "attempt"))
+    env = hermes_child_env(lambda k: not k.startswith("HERMES_"), HERMES_HOME=str(tmp_path))
+    assert env["HERMES_TEST_ATTEMPT"] == str(tmp_path / "attempt")
+
+
+def test_attempt_marker_is_absent_outside_a_runner(monkeypatch):
+    monkeypatch.delenv("HERMES_TEST_ATTEMPT", raising=False)
+    env = hermes_child_env(("PATH",))
+    assert "HERMES_TEST_ATTEMPT" not in env
+
+
 def test_prebuilt_tui_env_resolves_node_with_lazy_installs_off(tmp_path):
     node = shutil.which("node")
     if not node:
