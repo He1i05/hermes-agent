@@ -1454,9 +1454,11 @@ kanban:
   subscriber once (same cursor-based dedup as direct events), naming the
   blocked child and its reason so the main orchestrator can unblock it. A
   descendant already covered by a nearer subscription for the same destination
-  (its own, or an intermediate ancestor's) is not rolled up again, so a block
-  wakes a given destination once. A new subscription starts caught up and never
-  replays descendant history that predates it.
+  (its own, or an intermediate ancestor's) is not rolled up again: an
+  intermediate subscription owns its subtree, so a block wakes once per
+  subscribed ancestor chain (two non-nested subscribed ancestors, e.g. sibling
+  roots sharing one leaf, each deliver their own rollup). A new subscription
+  starts caught up and never replays descendant history that predates it.
 
 The defaults (`auto_subscribe_roots_only: false`, `wake_terminal_only: false`,
 `rollup_child_blocks: false`) are the legacy subscribe/wake behaviour; flipping
