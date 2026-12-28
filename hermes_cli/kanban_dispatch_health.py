@@ -9,6 +9,9 @@ for a broken profile/PATH/credential instead of a full slot.
 
 Ticks are classified from the board's own result:
 
+* ``paused`` — ``kanban.max_spawn <= 0``: an intentional operator pause, not
+  backpressure. Classified before capacity so a config pause never sends the
+  operator to a cap knob that cannot unpause it.
 * ``capacity`` — a configured cap, memory pressure, or another dispatcher's
   lock held ready work back; this is backpressure, never profile illness.
 * ``held`` — the respawn guard or rate-limit cooldown deferred the card.
@@ -148,11 +151,12 @@ class ProfileSaturation:
 class TickHealth:
     """Classification of one dispatcher tick."""
 
-    kind: str  # ok | capacity | held | stuck
+    kind: str  # ok | paused | capacity | held | stuck
     progress: bool = False
     spawned: int = 0
     saturation: tuple[ProfileSaturation, ...] = ()
     capacity_block: Optional[str] = None
+    paused: Optional[str] = None
     memory_pressure: Optional[str] = None
     locked: bool = False
     held_back: str = ""
@@ -198,6 +202,10 @@ def assess_tick(results: Iterable[Optional[Any]], *, ready_pending: bool) -> Tic
         (getattr(res, "capacity_blocked", None) for res in items if getattr(res, "capacity_blocked", None)),
         None,
     )
+    paused = next(
+        (getattr(res, "spawning_paused", None) for res in items if getattr(res, "spawning_paused", None)),
+        None,
+    )
     pressure = next(
         (getattr(res, "memory_pressure", None) for res in items if getattr(res, "memory_pressure", None)),
         None,
@@ -207,6 +215,10 @@ def assess_tick(results: Iterable[Optional[Any]], *, ready_pending: bool) -> Tic
     ready_queued = sum(int(getattr(res, "ready_queued", 0) or 0) for res in items)
     if not ready_pending or spawned:
         kind = "ok"
+    elif paused:
+        # Config pause wins over saturation/pressure/lock: the cause is the
+        # operator's max_spawn=0, not backpressure.
+        kind = "paused"
     elif saturation or capacity_block or pressure or locked:
         kind = "capacity"
     elif progress:
@@ -221,6 +233,7 @@ def assess_tick(results: Iterable[Optional[Any]], *, ready_pending: bool) -> Tic
         spawned=spawned,
         saturation=saturation,
         capacity_block=capacity_block,
+        paused=paused,
         memory_pressure=pressure,
         locked=locked,
         held_back=held_back,
@@ -243,13 +256,31 @@ def format_capacity_warning(health: TickHealth, ticks: int) -> str:
     if health.locked:
         details.append("board lock held by another dispatcher")
     detail = "; ".join(details) or "ready work held by configured capacity"
+    if (health.capacity_block or "").startswith("max_spawn "):
+        advice = "Raise kanban.max_spawn for a higher board-wide concurrency cap."
+    else:
+        advice = (
+            "Raise kanban.max_in_progress_per_profile or set "
+            "kanban.max_in_progress_per_profile_overrides.<profile> for more capacity."
+        )
     return (
         f"kanban dispatcher capacity saturated (backpressure): ready work held for "
         f"{ticks} consecutive ticks with 0 spawns — {detail}; queued={health.queued} "
         f"ready card(s). Overflow target: none (cap-only: no card is rerouted to another "
-        f"profile; normal saturation, not a profile-health failure). Raise "
-        f"kanban.max_in_progress_per_profile or set "
-        f"kanban.max_in_progress_per_profile_overrides.<profile> for more capacity."
+        f"profile; normal saturation, not a profile-health failure). {advice}"
+    )
+
+
+def format_paused_warning(health: TickHealth, ticks: int) -> str:
+    """Operator pause (``kanban.max_spawn=0``): a config choice, not backpressure."""
+    paused = health.paused or "max_spawn=0"
+    return (
+        f"kanban dispatcher PAUSED: spawning is intentionally disabled "
+        f"(kanban.{paused} in config) — ready work held for {ticks} consecutive ticks "
+        f"with 0 spawns; queued={health.queued} ready card(s). This is an operator pause, "
+        f"not backpressure and not a profile-health failure. Resume with "
+        f"`hermes config set kanban.max_spawn <N>` or "
+        f"`hermes config unset kanban.max_spawn`."
     )
 
 
@@ -277,8 +308,12 @@ class DispatcherHealthTracker:
 
     window: int = HEALTH_WINDOW
     throttle_seconds: int = WARN_THROTTLE_SECONDS
-    _streaks: dict[str, int] = field(default_factory=lambda: {"stuck": 0, "backpressure": 0})
-    _last_warn_at: dict[str, int] = field(default_factory=lambda: {"stuck": 0, "backpressure": 0})
+    _streaks: dict[str, int] = field(
+        default_factory=lambda: {"stuck": 0, "backpressure": 0, "paused": 0}
+    )
+    _last_warn_at: dict[str, int] = field(
+        default_factory=lambda: {"stuck": 0, "backpressure": 0, "paused": 0}
+    )
 
     def reset(self) -> None:
         for key in self._streaks:
@@ -290,10 +325,13 @@ class DispatcherHealthTracker:
         if kind == "ok":
             self.reset()
             return None
-        bucket = "stuck" if kind == "stuck" else "backpressure"
-        other = "backpressure" if bucket == "stuck" else "stuck"
+        # ``paused`` has its own streak/throttle bucket so an operator pause is
+        # never suppressed behind a capacity warning (and vice versa).
+        bucket = kind if kind in ("stuck", "paused") else "backpressure"
+        for other in self._streaks:
+            if other != bucket:
+                self._streaks[other] = 0
         self._streaks[bucket] += 1
-        self._streaks[other] = 0
         last = self._last_warn_at[bucket]
         if self._streaks[bucket] < self.window or (last and now - last < self.throttle_seconds):
             return None
@@ -302,4 +340,6 @@ class DispatcherHealthTracker:
             return format_capacity_warning(health, self._streaks[bucket])
         if kind == "held":
             return format_held_warning(health, self._streaks[bucket])
+        if kind == "paused":
+            return format_paused_warning(health, self._streaks[bucket])
         return format_stuck_warning(health, self._streaks[bucket])
