@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import threading
 import time
+from typing import Callable, Optional
 
 logger = logging.getLogger("hermes_state")
 
@@ -140,3 +141,62 @@ def maintain_after_commit(db):
         db._maybe_wal_checkpoint()
     if db._write_count % db._FTS_MERGE_EVERY_N_WRITES == 0:
         db._try_incremental_merge_fts()
+
+
+# Wall-clock cap on one incremental FTS merge pass: a pass runs only maintenance, so a long
+# index must be converged over later cadences rather than keeping the writer mutex busy for
+# minutes (the 2026-12-28 untracked-holder outage).
+_FTS_MERGE_PASS_BUDGET_S = 2.0
+# Distinguishes "stop this pass" from a command's own return value inside ``merge_fts_pass``.
+_SKIP = object()
+
+
+def merge_fts_pass(holder, *, max_pages: int, max_commands: int, present_tables: Callable,
+                   site, pass_budget_s: Optional[float] = None) -> int:
+    """Run bounded FTS5 ``'merge'`` commands against each index ``present_tables(holder)`` reports.
+
+    Each command takes the writer mutex through :func:`writer_mutex_until` for itself and releases
+    it before the next (recording ``holder._writer_owner`` as *site*), and the pass stops at
+    ``_FTS_MERGE_PASS_BUDGET_S`` or when a busy writer keeps the mutex past the pass deadline:
+    maintenance may skip a pass, never pin the store for minutes or fail an already-committed
+    write. ``usermerge`` is lowered once per holder; progress is read from ``total_changes`` so
+    the next cadence resumes from the stored index state. Returns commands executed."""
+    budget = _FTS_MERGE_PASS_BUDGET_S if pass_budget_s is None else pass_budget_s
+    deadline = time.monotonic() + max(0.0, budget)
+
+    def _locked(action):
+        """One short FTS action under a single writer-mutex grant; ``_SKIP`` when the pass is out
+        of budget, the holder is closed or another writer holds the mutex past the deadline."""
+        if time.monotonic() >= deadline:
+            return _SKIP
+        try:
+            with writer_mutex_until(holder._lock, deadline, db=holder, site=site):
+                conn = holder._conn
+                if conn is None:
+                    return _SKIP
+                return action(conn)
+        except WriterMutexTimeout:
+            return _SKIP
+
+    tables = _locked(lambda _conn: present_tables(holder))
+    if tables is _SKIP:
+        return 0
+    executed = 0
+    for tbl in tables:
+        if not holder._fts_usermerge_floor_applied:
+            if _locked(lambda conn, tbl=tbl: conn.execute(
+                    f"INSERT INTO {tbl}({tbl}, rank) VALUES('usermerge', 2)")) is _SKIP:
+                return executed
+        for _ in range(max_commands):
+            def _merge(conn, tbl=tbl):
+                before = conn.total_changes
+                conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('merge', ?)", (max_pages,))
+                return conn.total_changes - before
+            delta = _locked(_merge)
+            if delta is _SKIP:
+                return executed
+            executed += 1
+            if delta < 2:
+                break
+    holder._fts_usermerge_floor_applied = True
+    return executed

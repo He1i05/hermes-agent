@@ -68,3 +68,21 @@ def test_read_degraded_to_the_writer_connection_refuses_contention(holder, monke
     # The mutex is free again, so the ordinary read path still works (the refusal is not sticky).
     with holder._read_ctx() as conn:
         assert conn.execute("SELECT 1").fetchone()[0] == 1
+
+
+def test_periodic_checkpoint_runs_off_writer_mutex(holder, monkeypatch):
+    """At the write-cadence boundary the periodic checkpoint runs without holding the writer
+    mutex, and the writer connection itself has SQLite's commit-time auto-checkpoint disabled."""
+    assert holder._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
+    holder._execute_write(lambda conn: conn.execute(
+        "INSERT INTO sessions (id, source, started_at) VALUES ('seed', 'test', 1.0)"))
+    assert holder._wal_active, "the periodic checkpoint tests require WAL"
+
+    lock_states = []
+    monkeypatch.setattr(holder, "_try_wal_checkpoint", lambda: lock_states.append(holder._lock.locked()))
+    monkeypatch.setattr(holder, "_CHECKPOINT_MIN_WAL_BYTES", 0)
+    holder._write_count = holder._CHECKPOINT_EVERY_N_WRITES - 1
+    holder._execute_write(lambda conn: conn.execute(
+        "INSERT INTO sessions (id, source, started_at) VALUES ('cadence', 'test', 2.0)"))
+
+    assert lock_states == [False]
