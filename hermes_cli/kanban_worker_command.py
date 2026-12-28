@@ -80,3 +80,40 @@ def hermes_path_argv(path: str) -> list[str]:
     if _is_windows() and is_windows_batch_shim(path):
         return module_argv()
     return [absolute_hermes_path(path)]
+
+
+def resolve_argv() -> list[str]:
+    """Resolve the ``hermes`` invocation as argv for ``Popen``: ``$HERMES_BIN``
+    (path-like -> absolute; bare names keep PATH semantics, never a
+    same-directory file), then the running interpreter's ``sys.executable -m
+    hermes_cli.main`` (exactly this install; also covers shim-less cron,
+    systemd ``User=``, launchd), then ``which("hermes")`` (Windows: safe PATH
+    search, batch shims fall back to the module form) only when ``hermes_cli``
+    is not importable. The module argv must win over PATH: a PATH-first lookup
+    lets an attacker-planted ``hermes`` shadow the running install (#111569).
+    Mirrors ``gateway.run._resolve_hermes_bin``; local because ``hermes_cli``
+    sits below ``gateway`` in the dependency order.
+    """
+    import importlib.util
+    import shutil
+
+    env_bin = os.environ.get("HERMES_BIN", "").strip()
+    if env_bin:
+        if looks_like_path(env_bin):
+            return hermes_path_argv(env_bin)
+        resolved_env_bin = safe_which_no_cwd(env_bin)
+        if resolved_env_bin:
+            return hermes_path_argv(resolved_env_bin)
+        return module_argv()
+
+    try:
+        spec = importlib.util.find_spec("hermes_cli")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None:
+        return module_argv()
+
+    hermes_bin = safe_which_no_cwd("hermes") if sys.platform == "win32" else shutil.which("hermes")
+    if hermes_bin:
+        return hermes_path_argv(hermes_bin)
+    return module_argv()
