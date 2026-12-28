@@ -7,6 +7,7 @@ import — must run without opening the session store, which a malformed schema 
 """
 
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -1431,14 +1432,61 @@ def _cmd_stats(args, *, persistence=None):
         print(f"Database size: {_size_mb(db_path):.1f} MB")
 
 
-def _cmd_lost_completions(args, *, persistence=None):
-    """Report (and with --reconcile, requeue) async delegation completions whose delivery was dropped
-    without reaching their parent. Requeueing clears only the claim and the attempt budget on a row
-    that was never delivered; the next delivery claim stays the single-consumer fence."""
+def _dismiss_cutoff(value: str) -> float:
+    """``--dismiss-before`` as an epoch: raw seconds, or a duration/ISO date as ``sessions prune`` parses them."""
+    from hermes_cli.session_filters import parse_point_in_time
+    text = str(value).strip()
+    try:
+        epoch = float(text)
+    except ValueError:
+        return parse_point_in_time(text, "--dismiss-before")
+    if not math.isfinite(epoch):
+        raise ValueError(f"Invalid value for --dismiss-before: '{value}'. Use an epoch, a duration like "
+                         f"'30d', or a date like '2026-09-30'.")
+    return epoch
+
+
+def _dismiss_lost_completions(args, persistence, requested, dismiss_before) -> int:
+    """Acknowledge lost completions (by id or before a cutoff) through the ledger's predicate-restricted CAS.
+    Refused ids are named and leave the store untouched; the stored result and event stay on the row."""
     from persistence.core.identity import DelegationId
-    lost = persistence.coordination.list_lost_delegation_completions()
+    try:
+        cutoff = None if dismiss_before is None else _dismiss_cutoff(dismiss_before)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+    dismissed = persistence.coordination.dismiss_lost_delegation_completions(
+        ids=[DelegationId(did) for did in requested], before=cutoff)
+    dismissed_ids = {str(did) for did in dismissed}
+    refused = [did for did in requested if did not in dismissed_ids]
+    if getattr(args, "json", False):
+        print(json.dumps({"dismissed": [str(did) for did in dismissed], "refused": refused}, indent=2))
+    else:
+        if not dismissed:
+            print("No lost async delegation completions matched; nothing was dismissed.")
+        else:
+            print(f"Dismissed {len(dismissed)} lost async delegation completion(s) "
+                  "(never replayed; stored result kept):")
+            for did in dismissed:
+                print(f"  {did}")
+        for did in refused:
+            print(f"Refused {did}: not a lost (dropped, undelivered) completion")
+    return 1 if refused else 0
+
+
+def _cmd_lost_completions(args, *, persistence=None):
+    """Report (and with --reconcile, requeue; with --dismiss/--dismiss-before, dismiss) async delegation
+    completions whose delivery was dropped without reaching their parent. Requeueing clears only the claim
+    and the attempt budget on a row that was never delivered; the next delivery claim stays the
+    single-consumer fence. Dismissing acknowledges lost rows so they stop warning and are never replayed."""
+    from persistence.core.identity import DelegationId
     reconcile = list(getattr(args, "reconcile", None) or [])
+    dismiss = list(getattr(args, "dismiss", None) or [])
+    dismiss_before = getattr(args, "dismiss_before", None)
+    if dismiss or dismiss_before is not None:
+        return _dismiss_lost_completions(args, persistence, dismiss, dismiss_before)
     if not reconcile:
+        lost = persistence.coordination.list_lost_delegation_completions()
         if getattr(args, "json", False):
             print(json.dumps([{"delegation_id": str(row.delegation_id), "state": row.state,
                                "completed_at": row.completed_at, "delivery_attempts": row.delivery_attempts,
@@ -1451,6 +1499,8 @@ def _cmd_lost_completions(args, *, persistence=None):
                 when = _relative_time(row.completed_at) if row.completed_at else "unknown time"
                 print(f"  {row.delegation_id}  {row.state}  {when}  {row.delivery_attempts} delivery attempt(s)")
             print("Requeue one with: hermes sessions lost-completions --reconcile <delegation_id>")
+            print("Or acknowledge it with: hermes sessions lost-completions --dismiss <delegation_id> "
+                  "(or --dismiss-before <epoch|date>)")
         return 0
     outcomes = []
     for delegation_id in reconcile:
@@ -1540,7 +1590,9 @@ def cmd_sessions(args, sessions_parser=None):
         and getattr(args, "format", None) in ("md", "qmd")
     )
     observational = (action in _OBSERVATIONAL_DB_ACTIONS
-                     or (action == "lost-completions" and not getattr(args, "reconcile", None))
+                     or (action == "lost-completions"
+                         and not (getattr(args, "reconcile", None) or getattr(args, "dismiss", None)
+                                  or getattr(args, "dismiss_before", None) is not None))
                      or (action == "export" and not deleting_export))
     if action == "prune":
         # The always-on gateway owns the store: this process only reads the preview, the owner

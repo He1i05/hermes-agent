@@ -47,16 +47,24 @@ _ALL_HELP = "Show every source (cron, webhook, push, kanban, tool, one-shot) and
 
 
 def _add_lost_completions(sessions_subparsers) -> None:
-    """``sessions lost-completions`` — list or reconcile async delegation completions never delivered."""
+    """``sessions lost-completions`` — list, reconcile or dismiss async delegation completions never delivered."""
     sessions_lost = sessions_subparsers.add_parser(
-        "lost-completions", help="List or reconcile async delegation completions dropped without delivery",
+        "lost-completions", help="List, reconcile or dismiss async delegation completions dropped without delivery",
         description="An async delegation completion whose delivery was dropped before it reached its parent "
             "(attempt budget spent, or past the 48 h startup replay window) stays in the ledger with its "
             "result. This lists them; --reconcile puts one back to pending (claim and attempt budget "
             "cleared) so the owning process offers it once — the delivery claim stays the single-consumer "
-            "fence, and a delivered row is refused, so nothing replays twice.")
-    sessions_lost.add_argument("--reconcile", action="append", default=[], metavar="DELEGATION_ID",
-        help="Requeue this lost completion (repeatable); without it the command only reports")
+            "fence, and a delivered row is refused, so nothing replays twice; --dismiss and --dismiss-before "
+            "acknowledge lost rows instead, so they stop warning and are never replayed (their result is kept).")
+    action = sessions_lost.add_mutually_exclusive_group()
+    action.add_argument("--reconcile", action="append", default=[], metavar="DELEGATION_ID",
+        help="Requeue this lost completion (repeatable); without an action flag the command only reports")
+    action.add_argument("--dismiss", action="append", default=[], metavar="DELEGATION_ID",
+        help="Acknowledge this lost completion so it stops warning and is never replayed (repeatable); "
+            "its stored result and event are kept")
+    action.add_argument("--dismiss-before", default=None, metavar="EPOCH_OR_DATE",
+        help="Acknowledge every lost completion finished (or dispatched) before this epoch, duration "
+            "('30d') or date ('2026-09-30')")
     add_json_flag(sessions_lost, "Emit machine-readable JSON")
 
 

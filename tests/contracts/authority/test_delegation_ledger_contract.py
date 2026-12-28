@@ -489,6 +489,38 @@ def test_a_dropped_undelivered_completion_is_lost_listed_and_reconciled_without_
     assert coord.claim_delivery(delegation_id=spent, claim_id="two") is False
 
 
+def test_only_a_lost_completion_is_dismissed_and_its_outcome_is_kept(backend, scope_a, clock):
+    # CONTRACT: dismissal rewrites only rows matching the lost predicate (and the id/time filters) to the terminal
+    # ``dismissed`` delivery state; delivered, pending or running rows, unknown ids and a dismissed row are refused
+    # untouched, and the stored result stays readable; neither argument writes nothing.
+    coord = backend.open(scope_a).coordination
+    spent, other, delivered, pending, live = (dispatch(coord, f"d-{name}") for name in ("spent", "other", "delivered", "pending", "live"))
+    for did in (spent, other, delivered, pending):
+        complete(coord, did)
+    assert coord.claim_delivery(delegation_id=delivered, claim_id="c") is True
+    assert coord.complete_delivery(delegation_id=delivered, claim_id="c") is True
+    for did in (spent, other):
+        assert coord.claim_delivery(delegation_id=did, claim_id=f"drop-{did}") is True
+        assert coord.drop_delivery(delegation_id=did, claim_id=f"drop-{did}") is True
+    assert [row.delegation_id for row in coord.list_lost_delegation_completions()] == [other, spent]
+    unchanged = {did: coord.get_delegation(delegation_id=did) for did in (delivered, pending, live)}
+    assert coord.dismiss_lost_delegation_completions(
+        ids=(spent, delivered, pending, live, DelegationId("missing"))) == (spent,)
+    assert coord.dismiss_lost_delegation_completions(ids=(spent,)) == ()
+    dismissed = coord.get_delegation(delegation_id=spent)
+    assert (dismissed.state, dismissed.delivery_state, dismissed.result) == ("completed", DeliveryState.DISMISSED, {"status": "completed"})
+    assert coord.reopen_lost_delegation_completion(delegation_id=spent) is None
+    for did in (delivered, pending, live):
+        assert coord.dismiss_lost_delegation_completions(ids=(did,)) == ()
+        assert coord.get_delegation(delegation_id=did) == unchanged[did]
+    assert [row.delegation_id for row in coord.list_lost_delegation_completions()] == [other]
+    # CONTRACT: a cutoff dismisses every lost row finished (or dispatched) before it, in completion-time then id order.
+    assert coord.dismiss_lost_delegation_completions(before=NOW + 1) == (other,)
+    assert coord.list_lost_delegation_completions() == ()
+    assert coord.get_delegation(delegation_id=live) == unchanged[live]
+    assert coord.dismiss_lost_delegation_completions() == ()
+
+
 def test_live_delegation_owners_are_the_active_rows_stamps(backend, scope_a, scope_b, clock):
     coord = backend.open(scope_a).coordination
     assert coord.list_active_delegation_owners() == ()
