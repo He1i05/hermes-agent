@@ -168,9 +168,9 @@ def _record_patience(monkeypatch) -> tuple[list[Any], list[Any]]:
     reads: list[Any] = []
     execute_write, read_ctx = StoreHolder._execute_write, StoreHolder._read_ctx_with_timeout
 
-    def spy_write(self, fn, patience_s=None):
+    def spy_write(self, fn, patience_s=None, **kwargs):
         writes.append(patience_s)
-        return execute_write(self, fn, patience_s=patience_s)
+        return execute_write(self, fn, patience_s=patience_s, **kwargs)
 
     def spy_read(self, busy_timeout_s):
         reads.append(busy_timeout_s)

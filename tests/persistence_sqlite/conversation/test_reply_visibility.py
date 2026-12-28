@@ -48,3 +48,22 @@ def test_settled_reply_keeps_its_display_slot(tmp_path):
                        'WHERE id = ?', (reply,)).fetchone()
     conn.close()
     assert row == (None, reply, 1)
+
+
+def test_settle_reply_visibility_select_uses_the_display_page_index(tmp_path):
+    """The settle statement runs on the gateway reply path: its plan must stay a bounded index
+    search on the display-page index, never a scan of ``messages``."""
+    import sqlite3
+    from persistence.sqlite.conversation._store import reply_delivery
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        store.sessions.create(NewSession(session_id='one', source='cli'))
+        store.messages.append('one', NewMessage(role='assistant', content='hello'))
+    conn = sqlite3.connect(tmp_path / 'state.db')
+    try:
+        plan = conn.execute('EXPLAIN QUERY PLAN ' + reply_delivery._SETTLE_ROWS_SQL,
+                            ('one', None, None, 'turn', 'turn')).fetchall()
+    finally:
+        conn.close()
+    details = ' | '.join(row[3] for row in plan)
+    assert 'USING INDEX idx_messages_display_page' in details, details
+    assert 'SCAN messages' not in details, details

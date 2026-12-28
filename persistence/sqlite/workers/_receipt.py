@@ -6,6 +6,7 @@ builds the handler table of the closed worker operations and runs it. The operat
 refuses any unknown operation. Handlers take the store holder and the transaction's connection, and never commit.
 """
 
+import copy
 import json
 from typing import Any
 
@@ -48,17 +49,43 @@ def _split_pages(annotations):
     return pages
 
 
+def _is_paged_result(operation, annotations) -> bool:
+    """True when the wire must carry annotation pages instead of the inline list."""
+    return (operation != 'receipt.annotations' and isinstance(annotations, list)
+            and len(json.dumps(annotations, ensure_ascii=True, allow_nan=False, separators=(',', ':')))
+            > RECEIPT_ANNOTATION_PAGE_BYTES)
+
+
+def _paged_payload(result, annotations):
+    compact = {key: value for key, value in result.items() if key != 'annotations'}
+    pages = _split_pages(annotations)
+    return {**compact, 'annotation_pages': len(pages), 'annotation_count': len(annotations)}
+
+
 def wire_result(result, operation=None):
     """What the worker wire carries for a receipt result: inline when its annotations are short, else
     the result without them plus ``annotation_pages`` / ``annotation_count`` (read back with
     ``receipt.annotations``), so the reply stays small however many rows the receipt wrote."""
     annotations = result.get('annotations') if isinstance(result, dict) else None
-    if operation == 'receipt.annotations' or not isinstance(annotations, list):
+    if not _is_paged_result(operation, annotations):
         return result  # a page is already bounded
-    if len(json.dumps(annotations, ensure_ascii=True, allow_nan=False, separators=(',', ':'))) <= RECEIPT_ANNOTATION_PAGE_BYTES:
-        return result
-    compact = {key: value for key, value in result.items() if key != 'annotations'}
-    return {**compact, 'annotation_pages': len(_split_pages(annotations)), 'annotation_count': len(annotations)}
+    return _paged_payload(result, annotations)
+
+
+def _wire_result_with_size(result, operation=None, *, stored=None):
+    """``(payload, size)``: :func:`wire_result`'s payload and the length of its JSON encoding.
+
+    ``stored`` is ``json.dumps(result, ensure_ascii=True, allow_nan=False)`` when the caller already
+    encoded the same object for the receipt row: the inline case (no annotations, or annotations
+    within one page) is byte-identical to that encoding, so its size is reused instead of
+    serializing the result a second time while the writer mutex is held."""
+    annotations = result.get('annotations') if isinstance(result, dict) else None
+    if not _is_paged_result(operation, annotations):
+        size = len(stored) if stored is not None else len(
+            json.dumps(result, ensure_ascii=True, allow_nan=False))
+        return result, size
+    payload = _paged_payload(result, annotations)
+    return payload, len(json.dumps(payload, ensure_ascii=True, allow_nan=False))
 
 
 def annotation_page(conn, execution_id, payload, *, cache=True):
@@ -264,8 +291,11 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
     encoded = _json(payload)
     if len(encoded.encode('utf-8', errors='surrogatepass')) > RECEIPT_PAYLOAD_MAX_BYTES:
         raise AuthorityRefusal('invalid_params')
+    # Parsed once, before the writer mutex: the payload may be up to RECEIPT_PAYLOAD_MAX_BYTES
+    # (64 MiB) and the callback below runs on every contention retry inside the lock.
+    parsed = json.loads(encoded)
     digest = admission_fingerprint(canonical_target=session_id,
-                                  payload={'operation': operation, 'payload': json.loads(encoded)})
+                                  payload={'operation': operation, 'payload': parsed})
     def write(conn):
         _epoch(conn, epoch)
         row = worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest)
@@ -280,26 +310,30 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
             if retired_receipt(old['result_json']):
                 raise AuthorityRefusal('stale_generation')  # a terminal execution's read copy
             if operation == 'receipt.annotations':
-                return annotation_page(conn, execution_id, json.loads(encoded), cache=False)  # served again, not stored twice
+                return annotation_page(conn, execution_id, parsed, cache=False)  # served again, not stored twice
             return json.loads(old['result_json'])
         if row['status'] not in ('registered', 'running'):
             raise AuthorityRefusal('stale_generation')
         if sequence != row['last_sequence'] + 1:
             raise AuthorityRefusal('invalid_params')
-        # Each SQLite retry gets fresh rows; rolled-back annotations must not escape.
+        # Each SQLite retry gets fresh rows and a fresh payload: handlers stamp row state
+        # (``_row_id``, ``message_uid``) onto the message dicts they are given, and a rolled-back
+        # insert's id is reused, so a retried attempt must not inherit the failed attempt's stamps.
         changes = conn.total_changes
-        result = handlers[operation](holder, conn, session_id, json.loads(encoded))
+        result = handlers[operation](holder, conn, session_id, copy.deepcopy(parsed))
         # The CAS fence moves only when the handler changed durable state (or the execution
         # closes): a read-only receipt (context, history, lineage, lifecycle) must not make a
         # client's mutation built on the pre-read revision fail revision_conflict.
         changed = (conn.total_changes != changes and operation != 'receipt.annotations'  # a page read only fills its cache
                    or operation == 'execution.finish')
         if operation == 'receipt.annotations':
-            stored = json.dumps({'annotation_page': json.loads(encoded)})  # the page itself stays in its cache
+            stored = json.dumps({'annotation_page': parsed})  # the page itself stays in its cache
+            wire = _wire_result_with_size(result, operation)[1]
         else:
             drop_annotation_pages(conn, execution_id)  # the previous receipt's page cache is done with
             stored = json.dumps(result, ensure_ascii=True, allow_nan=False)
-        wire = len(json.dumps(wire_result(result, operation), ensure_ascii=True, allow_nan=False))
+            # Inline results reuse ``stored``'s length: nothing is serialized twice under the mutex.
+            wire = _wire_result_with_size(result, operation, stored=stored)[1]
         if wire > RECEIPT_RESULT_MAX_BYTES:
             # Raised inside the write: the handler's rows roll back with it, the sequence is not
             # consumed, and no reply the worker could never receive (or replay) is committed (#150588).

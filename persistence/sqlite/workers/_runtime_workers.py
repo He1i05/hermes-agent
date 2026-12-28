@@ -414,6 +414,7 @@ def discard_orphan_workers_on_reset(conn, session_ids):
 
 
 RETIRED_RECEIPT = {'retired': True}
+RETIRED_RECEIPT_JSON = json.dumps(RETIRED_RECEIPT)
 
 
 def retire_child_executions(conn, execution_id):
@@ -483,10 +484,13 @@ def _compact(conn, execution_id):
     # replay by sequence, and a page read of one rebuilds the page from the stored result.
     from ._receipt import drop_annotation_pages
     drop_annotation_pages(conn, execution_id)
+    # ``result_json != ?`` first: a receipt already holding the retired marker costs one string
+    # compare instead of two json_* evaluations per execution.finish.
     conn.execute("UPDATE worker_receipts SET result_json=? WHERE execution_id=? AND json_valid(result_json) "
+                 "AND result_json != ? "
                  "AND (json_type(result_json, '$.messages') IS NOT NULL "
                  "OR json_type(result_json, '$.session') IS NOT NULL)",
-                 (json.dumps(RETIRED_RECEIPT), execution_id))
+                 (RETIRED_RECEIPT_JSON, execution_id, RETIRED_RECEIPT_JSON))
 
 
 def retired_receipt(result_json):

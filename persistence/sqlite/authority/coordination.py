@@ -191,9 +191,10 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
 
-    def _ledger_write(self, fn):
+    def _ledger_write(self, fn, *, warn_on_timeout: bool = True):
         """One ledger transaction on the store's writer (BEGIN IMMEDIATE) with the ledgers' lock wait."""
-        return self._store.holder()._execute_write(fn, patience_s=LEDGER_PATIENCE_S)
+        return self._store.holder()._execute_write(fn, patience_s=LEDGER_PATIENCE_S,
+                                                   warn_on_timeout=warn_on_timeout)
 
     def _ledger_read(self, read):
         """``read(conn)`` on a read connection with the ledgers' lock wait."""
@@ -660,8 +661,14 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                     continue
                 orphans.append((delegation_id, payload, completed_at, dispatched_at))
             return _replay_pending(conn, orphans, now)
-        with translated():
-            return self._ledger_write(_do)
+        try:
+            with translated():
+                # Best-effort sweep: the caller (agent/subagents/background.py) already swallows
+                # and debug-logs a refused sweep, so a busy writer is a skipped sweep, not an
+                # alarming writer-owner WARNING in the logs.
+                return self._ledger_write(_do, warn_on_timeout=False)
+        except StoreContention:
+            return ()
 
     def _update_delivery(self, sql: str, params: tuple) -> bool:
         """Run one UPDATE on the ledger; True iff exactly one row changed."""
