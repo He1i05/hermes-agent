@@ -1146,7 +1146,7 @@ async def _pump(authority, ref, row, worker, process, scope):
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
                 continue
-            if kind == 'delta' and set(frame) == {'type': 'text'} and isinstance(frame['text'], str):
+            if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
                 authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
                 continue
             if publish_worker_tool_event(authority, ref.session_id, row['generation'], frame):
