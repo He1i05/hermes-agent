@@ -156,6 +156,7 @@ LEDGER_WRITES: dict[str, Callable[[Any], Any]] = {
 }
 LEDGER_READS: dict[str, Callable[[Any], Any]] = {
     "get_delegation": lambda c: c.get_delegation(delegation_id="a"),
+    "delegation_prune_due": lambda c: c.delegation_prune_due(),
     "list_finished_delegations": lambda c: c.list_finished_delegations(origin_ui_session_id="ui-1"),
     "list_inflight_delegations": lambda c: c.list_inflight_delegations(),
     "list_orphan_completion_owners": lambda c: c.list_orphan_completion_owners(now=NOW),

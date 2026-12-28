@@ -375,8 +375,10 @@ class SQLiteMessageRepository:
                 (row["id"], call_uid, attempt_uid),
             ).rowcount == 1
 
+        # The dispatch record is a turn-aborting write (agent/tool_attempts.py): refusal raises
+        # ToolNotStarted and ends the turn, so it gets the transcript budget like an append does.
         with _refusals(holder, session_id):
-            return holder._execute_write(_do)
+            return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
 
     def tool_attempt_counts(self, session_id: SessionId, message_uid: str) -> dict[str, int]:
         holder = self._store.holder()

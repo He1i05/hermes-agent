@@ -138,6 +138,15 @@ class DelegationLedger:
             for row in settled[:len(settled) - DELEGATION_MAX_RETAINED_TERMINAL]:
                 del ledger[row["delegation_id"]]
 
+    def delegation_prune_due(self) -> bool:
+        ledger, keep = self._ledger(), self._protected_resume_routes()
+        cutoff = time.time() - DELEGATION_RETENTION_SECONDS
+        if any(row["delivery_state"] == DeliveryState.DELIVERED and row["updated_at"] < cutoff and key not in keep
+               for key, row in ledger.items()):
+            return True
+        return sum(1 for row in ledger.values() if row["state"] not in _IN_FLIGHT
+                   and row["delivery_state"] != DeliveryState.PENDING and row["delegation_id"] not in keep) > DELEGATION_MAX_RETAINED_TERMINAL
+
     def record_delegation_completion(self, *, delegation_id: DelegationId, state: str, completed_at: float, event: JsonValue, result: JsonValue, delivery: Literal["pending", "delivered"] = "pending") -> Optional[DeliveryState]:
         if delivery not in COMPLETION_DELIVERIES:
             raise AuthorityRefusal("invalid_params", field="delivery")

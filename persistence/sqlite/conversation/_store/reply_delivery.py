@@ -37,6 +37,8 @@ def settle_reply_visibility(holder: StoreHolder, session_id: str, message_id: in
             metadata['settled_silence_turn'] = turn_id
             conn.execute(_SETTLE_ROW_SQL, (kind, _encode_display_metadata(metadata), row_id, session_id))
         return True
+    # Presentation settlement is not turn-aborting: settle_local_reply catches a failure and leaves
+    # the hold pending for the durable receipt to retry, so it keeps the routine write patience.
     return holder._execute_write(_do)
 
 
