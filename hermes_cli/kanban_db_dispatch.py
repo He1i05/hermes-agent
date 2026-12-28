@@ -1935,8 +1935,9 @@ def _dispatch_lane_task(
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
         return False
     # Stage 3 dynamic Acer overflow: eligibility, pin rule and routing decision for this row.
-    # With overflow None (dry_run / custom spawn_fn) or disabled, only the pin rule can act, and
-    # only for a card that already holds an `acer_overflow_spawn` event.
+    # With overflow None (dry_run / custom spawn_fn) or disabled the pin rule cannot act: the pin
+    # is active only while overflow is enabled, so a disabled rollback releases a card that already
+    # holds an `acer_overflow_spawn` event back to normal local dispatch.
     overflow_route = False
     eligible = False
     pinned = False
@@ -1952,17 +1953,19 @@ def _dispatch_lane_task(
             overflow.cfg.enabled and task_row is not None
             and acer_overflow_eligible(task_row, cfg=overflow.cfg, board=board)
         )
+        # Pin only while overflow is enabled: the documented rollback switch
+        # (`kanban.acer_overflow.enabled: false`) releases a previously routed card
+        # back to normal local dispatch instead of deferring it forever.
         pinned = bool(
-            task_row is not None and has_prior_overflow_spawn(conn, task_id)
+            overflow.cfg.enabled and task_row is not None
+            and has_prior_overflow_spawn(conn, task_id)
             and not body_has_local_marker(body)
         )
         if pinned:
             if eligible and overflow_active and overflow.routed_left > 0:
                 overflow_route = True
             else:
-                if not overflow.cfg.enabled:
-                    defer_reason = "overflow-disabled"
-                elif not eligible:
+                if not eligible:
                     defer_reason = "ineligible"
                 elif not overflow_active:
                     defer_reason = "unavailable"

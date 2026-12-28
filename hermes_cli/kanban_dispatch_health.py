@@ -105,9 +105,10 @@ def describe_suppression(results: Iterable[Optional[Any]]) -> str:
     """One line naming why the tick(s) held ready work back, or ``""``.
 
     ``active_pr=1, recent_success=2, rate_limited=1, per_profile_capped=3,
-    skipped_locked=1, memory_pressure=critical`` — the respawn-guard reasons
-    counted per task plus the tick-level holds. Feeds the backpressure/stuck
-    warnings of the CLI daemon and the embedded gateway dispatcher.
+    acer_overflow_deferred=1, skipped_locked=1, memory_pressure=critical`` —
+    the respawn-guard reasons counted per task plus the tick-level holds. Feeds
+    the backpressure/stuck warnings of the CLI daemon and the embedded gateway
+    dispatcher.
     """
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
@@ -122,6 +123,11 @@ def describe_suppression(results: Iterable[Optional[Any]]) -> str:
         capped = getattr(res, "skipped_per_profile_capped", ()) or ()
         if capped:
             counts["per_profile_capped"] = counts.get("per_profile_capped", 0) + len(capped)
+        overflow_deferred = getattr(res, "acer_overflow_deferred", ()) or ()
+        if overflow_deferred:
+            counts["acer_overflow_deferred"] = (
+                counts.get("acer_overflow_deferred", 0) + len(overflow_deferred)
+            )
         rate_limited = getattr(res, "rate_limited", ()) or ()
         if rate_limited:
             counts["rate_limited"] = counts.get("rate_limited", 0) + len(rate_limited)
