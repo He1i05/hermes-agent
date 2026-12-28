@@ -373,3 +373,60 @@ def test_dispatch_refused_never_falls_back(kanban_home, all_assignees_spawnable,
         task = kb.get_task(conn, tid)
         assert task is not None and task.status == "ready"
 
+
+def test_preflight_settings_override_pins_endpoint(kanban_home, monkeypatch, fake_ssh_binary):
+    """Stage 4: overflow preflight resolves the endpoint by overriding host/port only.
+
+    The profile stays the single credential source (user/key/root); the default path is unchanged.
+    """
+    import dataclasses
+
+    profile = _write_profile(kanban_home, "acer-worker", _ssh_terminal())
+    workspace = kb.workspaces_root() / "t_lan"
+    workspace.mkdir(parents=True)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(preflight.subprocess, "run", _fake_run(0, "ACER_SSH_OK\n", "", calls))
+
+    base = run_ssh_preflight(profile, workspace=str(workspace))
+    assert base is not None and base.status == "ok"
+    assert calls[0][calls[0].index("--") + 1] == "hermes-runner@127.0.0.1"
+    assert "ConnectTimeout=10" in calls[0]
+
+    settings = preflight.ssh_profile_settings(profile)
+    override = dataclasses.replace(settings, host="192.168.8.231", port=22)
+    lan = run_ssh_preflight(
+        profile, workspace=str(workspace), settings_override=override, connect_timeout=2.0,
+    )
+    assert lan is not None and lan.status == "ok"
+    argv = calls[-1]
+    assert argv[argv.index("--") + 1] == "hermes-runner@192.168.8.231"
+    assert "-p" not in argv  # port 22 is the ssh default
+    assert "ConnectTimeout=2" in argv
+    assert argv[argv.index("-i") + 1] == settings.key
+
+
+def test_ssh_preflight_gate_skipped_for_overflow_routed(
+    kanban_home, all_assignees_spawnable, monkeypatch,
+):
+    """A routed row already passed its own preflight: the generic gate must not run or fall back."""
+    _write_profile(kanban_home, "acer-worker", _ssh_terminal(ssh_unreachable_fallback="local"))
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        preflight.subprocess, "run",
+        _fake_run(255, "", "ssh: connect to host 127.0.0.1 port 22222: Connection refused", calls),
+    )
+    monkeypatch.setattr(preflight.shutil, "which", lambda _name: "/usr/bin/ssh")
+    with kbc.connect_closing() as conn:
+        tid = _task_for_assignee(conn, "acer-worker")
+        assert kb.claim_task(conn, tid) is not None
+        task = kb.get_task(conn, tid)
+        workspace = kb.workspaces_root() / tid
+        workspace.mkdir(parents=True)
+        result = kbd.DispatchResult()
+        assert preflight.ssh_preflight_gate(
+            conn, task, workspace, result, failure_limit=3, overflow_routed=True,
+        ) is True
+        assert calls == []
+        assert _events(conn, tid, "ssh_fallback_local") == []
+        assert _events(conn, tid, "spawn_failed") == []
+

@@ -1896,7 +1896,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Read per completion from the worker profile's config home, so it is per-profile and
         # hot: `hermes config set kanban.completion_gate off` takes effect on the next card.
         "completion_gate": "off",
-        # Stage 3 dynamic Acer overflow (spec §12) — DEFAULT OFF, see config_defaults_acer_overflow.
+        # Stage 3/4 dynamic Acer overflow (spec §12 + Stage 4 design §5) — DEFAULT OFF, see
+        # config_defaults_acer_overflow for the keys and their clamps.
         "acer_overflow": ACER_OVERFLOW_DEFAULTS,
     },
     # Bot Mode cross-connection relay (bots/relay.py): envelopes queued by message_agent for
