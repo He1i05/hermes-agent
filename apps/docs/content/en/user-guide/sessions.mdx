@@ -1411,11 +1411,20 @@ the list is available to script:
 ```bash
 hermes sessions lost-completions                 # list lost completions (JSON with --json)
 hermes sessions lost-completions --reconcile <DELEGATION_ID>
+hermes sessions lost-completions --dismiss <DELEGATION_ID>
+hermes sessions lost-completions --dismiss-before 2026-09-30
 ```
 
 `--reconcile` puts a dropped, never-delivered completion back to `pending` with its claim and attempt
 budget cleared, so the owning process offers it once. A delivered row is refused, and the delivery
 claim remains the single-consumer fence — nothing replays twice.
+
+`--dismiss <DELEGATION_ID>` (repeatable) and `--dismiss-before <epoch|date>` acknowledge stale lost
+completions instead of replaying them: only rows matching the lost-completion predicate are rewritten
+(to `delivery_state='dismissed'`), they stop warning on startup and are never replayed, and their
+stored result and event stay on the row for audit. Rows that are already delivered, running or
+otherwise not lost are refused and left unchanged. The dismiss flags cannot be combined with
+`--reconcile`.
 
 **Back up before pruning.** Pruning deletes rows in place; to roll back, take a copy first (for
 example `cp ~/.hermes/state.db ~/.hermes/state.db.pre-prune` with the gateway stopped, or

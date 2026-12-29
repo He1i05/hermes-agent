@@ -332,6 +332,23 @@ class DelegationLedger:
                    delivery_claimed_at=None, delivery_attempts=0, updated_at=time.time())
         return _pending(row)
 
+    def dismiss_lost_delegation_completions(self, *, ids: Sequence[DelegationId] = (),
+                                            before: Optional[float] = None) -> tuple[DelegationId, ...]:
+        if not ids and before is None:
+            return ()
+        wanted = {str(did) for did in ids}
+        now = time.time()
+        rows = [row for row in self._ledger().values()
+                if row["state"] not in _IN_FLIGHT and row["delivery_state"] == DeliveryState.DROPPED.value
+                and row.get("delivered_at") is None and row.get("event") is not None
+                and (not wanted or row["delegation_id"] in wanted)
+                and (before is None or (row["completed_at"] if row["completed_at"] is not None else row["dispatched_at"]) < before)]
+        rows.sort(key=_replay_order)
+        for row in rows:
+            row.update(delivery_state=DeliveryState.DISMISSED.value, delivery_claim=None,
+                       delivery_claimed_at=None, updated_at=now)
+        return tuple(DelegationId(row["delegation_id"]) for row in rows)
+
     def reopen_admitted_completion(self, *, delegation_id: DelegationId) -> Optional[PendingCompletion]:
         now = time.time()
         row = self._ledger().get(str(delegation_id))

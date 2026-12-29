@@ -786,6 +786,36 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         with translated():
             return self._ledger_write(_do)
 
+    # An operator's acknowledgement of lost completions: only rows matching the lost predicate (and the id/time
+    # filters) leave it; result_json and event_json stay for audit, delivered_at stays NULL, and the row is never
+    # offered for replay (its delivery state is terminal).
+    def dismiss_lost_delegation_completions(self, *, ids: Sequence[DelegationId] = (),
+                                            before: Optional[float] = None) -> tuple[DelegationId, ...]:
+        if not ids and before is None:
+            return ()
+        now = time.time()
+        clauses = ["state!='running' AND delivery_state='dropped' AND delivered_at IS NULL AND event_json IS NOT NULL"]
+        params: list[Any] = []
+        if ids:
+            clauses.append(f"delegation_id IN ({','.join('?' * len(ids))})")
+            params.extend(str(did) for did in ids)
+        if before is not None:
+            clauses.append("COALESCE(completed_at, dispatched_at) < ?")
+            params.append(before)
+        where = " AND ".join(clauses)
+        def _do(conn):
+            if not table_exists(conn, "async_delegations"):
+                return ()
+            selected = [row[0] for row in conn.execute(
+                f"SELECT delegation_id FROM async_delegations WHERE {where} "
+                "ORDER BY completed_at, delegation_id", params)]
+            if selected:
+                conn.execute(f"""UPDATE async_delegations SET delivery_state='dismissed', delivery_claim=NULL,
+                      delivery_claimed_at=NULL, updated_at=? WHERE {where}""", (now, *params))
+            return tuple(DelegationId(delegation_id) for delegation_id in selected)
+        with translated():
+            return self._ledger_write(_do)
+
     # A delivered completion goes back to pending (dropped once its attempts are spent); the caller offers the
     # returned completion after the commit.
     def reopen_admitted_completion(self, *, delegation_id: DelegationId) -> Optional[PendingCompletion]:

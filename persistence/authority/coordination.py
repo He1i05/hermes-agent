@@ -320,11 +320,12 @@ class DelegationState(StrEnum):
 
 
 class DeliveryState(StrEnum):
-    """A completion's delivery state: ``pending`` admits claims; ``delivered`` and ``dropped`` are terminal for claims."""
+    """A completion's delivery state: ``pending`` admits claims; ``delivered``, ``dropped`` and ``dismissed`` (an operator's acknowledgement of a lost completion, never delivered to its parent) are terminal for claims."""
 
     PENDING = "pending"
     DELIVERED = "delivered"
     DROPPED = "dropped"
+    DISMISSED = "dismissed"
 
 
 def cancelled_delegation_payload(event: JsonValue, result: JsonValue,
@@ -621,6 +622,10 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     def reopen_lost_delegation_completion(self, *, delegation_id: DelegationId) -> Optional[PendingCompletion]:
         """One write: reconcile one lost completion (the row :meth:`list_lost_delegation_completions` returns that was NEVER delivered: ``delivered_at IS NULL``, ``event_json`` present, not running) by putting it back to ``pending`` with its claim cleared and its attempt budget reset, and return it as an offer to replay; ``None`` when the row is not such a lost completion (already delivered, pending, running or missing). The delivery claim stays the single-consumer fence (a concurrent claimant gets ``claim_delivery`` on the same row), so a reconciled completion never replays twice."""
+        ...
+
+    def dismiss_lost_delegation_completions(self, *, ids: Sequence[DelegationId] = (), before: Optional[float] = None) -> tuple[DelegationId, ...]:
+        """One write: acknowledge lost completions so they stop warning and are never replayed. Only rows matching the :meth:`list_lost_delegation_completions` predicate (``state != 'running' AND delivery_state='dropped' AND delivered_at IS NULL AND event_json IS NOT NULL``) — narrowed, when given, to ``ids`` and to ``COALESCE(completed_at, dispatched_at) < before`` — become ``delivery_state='dismissed'`` with the claim cleared and ``delivered_at`` left NULL (they were never delivered), ``result_json`` and ``event_json`` untouched; return the dismissed ids in completion-time then id order. A row outside the predicate (already delivered or dismissed, running, pending, event-less or missing) is refused, not mutated. Neither argument dismisses nothing."""
         ...
 
     def delete_unscheduled_delegation(self, *, delegation_id: DelegationId, registration_id: str) -> None:
