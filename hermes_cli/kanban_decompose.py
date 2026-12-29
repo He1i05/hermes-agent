@@ -485,12 +485,19 @@ def _is_review_child(title: str, body: str) -> bool:
     """True when the child judges/reviews/verifies/lands another child's work.
 
     The title is authoritative — an implement child's body mentioning "verify"
-    in its acceptance criteria is still an implement child. The body is read
-    only when the title carries neither a review nor an implement verb.
+    in its acceptance criteria is still an implement child. A title can carry
+    both signals ("Implement input validation for config keys"): whichever
+    verb governs the title — i.e. appears FIRST — decides, so the head verb
+    wins over a review word naming the work ("... validation ..."). The body
+    is read only when the title carries neither a review nor an implement verb.
     """
-    if _REVIEW_TITLE_RE.search(title):
+    review = _REVIEW_TITLE_RE.search(title)
+    implement = _IMPLEMENT_TITLE_RE.search(title)
+    if review and implement:
+        return review.start() < implement.start()
+    if review:
         return True
-    if _IMPLEMENT_TITLE_RE.search(title):
+    if implement:
         return False
     return bool(_REVIEW_BODY_RE.search(body))
 

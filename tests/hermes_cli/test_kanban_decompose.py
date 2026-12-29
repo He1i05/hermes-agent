@@ -596,6 +596,84 @@ def test_implement_title_wins_over_verify_mention_in_body():
     assert children[1]["parents"] == [0]
 
 
+@pytest.mark.parametrize("title", [
+    # Implement-head titles that merely NAME validation/verification/audit.
+    "Implement input validation for config keys",
+    "Add validation to the decomposer",
+    "Implement push-claim verification guard",
+    "Harden kanban auto-decomposer with deterministic post-validation",
+    "Implement spawn-time skill validation + fatal-raise removal with hermetic tests",
+    "Update hermetic CLI tests to validate fast sync and env inheritance",
+    "Extend shared lane enums, version guards, and validation scripts",
+    "Fix the audit log rotation",
+])
+def test_implement_head_title_with_review_word_is_not_a_review_child(title):
+    assert decomp._is_review_child(title, "") is False
+
+
+@pytest.mark.parametrize("title", [
+    "Review the change",
+    "Verify the fix",
+    "QA pass",
+    "Audit the change",
+    "Land the PR",
+])
+def test_review_head_title_is_a_review_child(title):
+    assert decomp._is_review_child(title, "") is True
+
+
+def test_implement_titles_with_validation_words_keep_builder_and_no_parents():
+    """A validation-word implement sibling is NOT a review child: it must stay
+    on builder and wait for nobody, instead of being reassigned to reviewer and
+    serialised behind unrelated siblings."""
+    payload = [
+        {"title": "Implement the guard", "body": "Edit hermes_cli/x.py",
+         "assignee": "builder", "parents": []},
+        {"title": "Implement input validation for config keys",
+         "body": "Edit hermes_cli/config.py to validate keys.",
+         "assignee": "builder", "parents": []},
+        {"title": "Add validation to the decomposer",
+         "body": "Edit hermes_cli/kanban_decompose.py to add validation.",
+         "assignee": "builder", "parents": []},
+    ]
+    repairs: list[str] = []
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["builder", "reviewer"]), repairs=repairs,
+    )
+    assert reason == ""
+    assert [c["title"] for c in children] == [
+        "Implement the guard",
+        "Implement input validation for config keys",
+        "Add validation to the decomposer",
+    ]
+    for child in children:
+        assert child["assignee"] == "builder"
+        assert child["parents"] == []
+    assert not any("review task" in r for r in repairs)
+
+
+def test_review_and_verify_titles_reassign_to_reviewer_and_wait_for_implement():
+    payload = [
+        {"title": "Implement the guard", "body": "Edit hermes_cli/x.py",
+         "assignee": "builder", "parents": []},
+        {"title": "Review the change", "body": "review the diff",
+         "assignee": "builder", "parents": []},
+        {"title": "Verify the fix", "body": "run the tests",
+         "assignee": "builder", "parents": []},
+    ]
+    repairs: list[str] = []
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["builder", "reviewer"]), repairs=repairs,
+    )
+    assert reason == ""
+    assert children[1]["assignee"] == "reviewer"
+    assert children[2]["assignee"] == "reviewer"
+    assert children[1]["parents"] == [0]
+    assert children[2]["parents"] == [0]
+    assert sum("reassigned from 'builder' to 'reviewer'" in r for r in repairs) == 2
+    assert sum("inferred parents [0]" in r for r in repairs) == 2
+
+
 def test_invalid_parent_index_rejects_payload_without_crashing():
     """(d) Out-of-range/self/malformed parent indices reject the fan-out
     instead of emitting a graph with a silently missing edge."""
