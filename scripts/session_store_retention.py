@@ -50,6 +50,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -157,7 +158,11 @@ def _policy(args: argparse.Namespace) -> SessionStorePolicy:
         gate = True
     elif args.root_backup_gate == "skip":
         gate = False
-    return SessionStorePolicy(
+    # ``replace`` keeps every field parsed from ``retention.sessions`` that has
+    # no CLI flag (row caps, per-store overrides, per-store backup gate, backup
+    # age/path/integrity knobs); only the flags below override the config.
+    return replace(
+        policy,
         max_store_bytes=(policy.max_store_bytes if args.max_store_mb is None
                          else max(1, args.max_store_mb) * 1024 * 1024),
         min_age_days=policy.min_age_days if args.min_age_days is None else max(0.0, args.min_age_days),
@@ -165,9 +170,6 @@ def _policy(args: argparse.Namespace) -> SessionStorePolicy:
                         else max(0, args.headroom_mb) * 1024 * 1024),
         keep_sources=policy.keep_sources if sources is None else sources,
         root_backup_require=gate,
-        root_backup_max_age_hours=policy.root_backup_max_age_hours,
-        root_backup_paths=policy.root_backup_paths,
-        root_backup_verify_integrity=policy.root_backup_verify_integrity,
     )
 
 

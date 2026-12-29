@@ -1576,6 +1576,10 @@ def build_receipt(reports: Sequence[StoreReport], policy: SessionStorePolicy, *,
             "root_backup_paths": list(policy.root_backup_paths),
             "max_sessions": policy.max_sessions,
             "max_messages": policy.max_messages,
+            "max_victims_per_store": policy.max_victims_per_store,
+            "store_overrides": {
+                name: asdict(override) for name, override in policy.store_overrides.items()
+            },
             "store_backup_gate": asdict(policy.store_backup_gate),
         },
         "fleet": {
