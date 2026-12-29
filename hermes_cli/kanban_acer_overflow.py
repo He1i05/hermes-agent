@@ -2,11 +2,11 @@
 
 Default OFF: with ``kanban.acer_overflow.enabled`` absent or false every dispatcher tick, cap,
 spawn and worker policy is byte-identical to v1.0.8 — no probe, no lease, no
-``acer_overflow_*`` event.  When the operator enables it, eligible ``builder``/``scout``
-scratch cards (opt-in marker unless ``require_marker`` is false, no Pi-local deny token or
-foreign home path) stay on the Pi while local capacity exists (``pi_first``) and spill onto the
-Acer only when the Pi base cap or the assignee's local per-profile cap is full.  The Acer is
-probed over an ordered endpoint list
+``acer_overflow_*`` event.  When the operator enables it, eligible ``builder``/``scout``/
+``reviewer`` scratch cards (opt-in marker unless ``require_marker`` is false, no Pi-local deny
+token or foreign home path) stay on the Pi while local capacity exists (``pi_first``) and spill
+onto the Acer only when the Pi base cap or the assignee's local per-profile cap is full.  The
+Acer is probed over an ordered endpoint list
 (``lan`` then ``tunnel``), gated on its own capacity sample and the exclusive admission lock,
 and the worker's terminal policy is replaced wholesale by the validated ``acer-worker`` SSH
 scope pinned to the endpoint that answered.
@@ -28,8 +28,8 @@ from typing import Any, Callable, Mapping, Optional
 
 _LOG = logging.getLogger(__name__)
 
-_ALLOWED_ROLES = frozenset({"builder", "scout"})
-_DEFAULT_ROLES = ("builder", "scout")
+_ALLOWED_ROLES = frozenset({"builder", "scout", "reviewer"})
+_DEFAULT_ROLES = ("builder", "scout", "reviewer")
 _MARKER_ELIGIBLE = "ACER-ELIGIBLE: yes"
 _MARKER_LOCAL = "ACER-LOCAL: yes"
 _DENY_TOKENS = (

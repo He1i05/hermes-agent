@@ -78,7 +78,7 @@ def _repo(tmp_path: Path, weight: int) -> tuple[Path, Path, Path]:
     scripts = root / "scripts"
     (scripts / "ci").mkdir(parents=True)
     for name in ("run_tests_parallel.py", "run_tests_launch.py", "run_tests_fork_child.py", "run_tests_pooled.py",
-                 "pi_governance.py"):
+                 "pi_governance.py", "run_tests_acer.py"):
         shutil.copy2(_REAL / name, scripts)
     shutil.copytree(_REAL / "run_tests", scripts / "run_tests", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy2(_REAL / "ci" / "list_os_marked_tests.py", scripts / "ci")

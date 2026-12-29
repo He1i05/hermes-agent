@@ -4,7 +4,7 @@ DEFAULT OFF: absent/false leaves every dispatcher tick, cap, spawn and worker po
 byte-identical to v1.0.8 — no availability probe, no admission lease, no extra slot, no
 ``acer_overflow_*`` event.  The operator gate sets ``enabled: true``; overflow also requires an
 explicit ``kanban.max_in_progress`` and a passing Pi memory guard.  ``roles`` is hard-clamped to
-{builder, scout}; wiki-keeper is never routed.
+{builder, scout, reviewer}; wiki-keeper is never routed.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from typing import Any
 
 ACER_OVERFLOW_DEFAULTS: dict[str, Any] = {
     "enabled": False,
-    "roles": ["builder", "scout"],
+    "roles": ["builder", "scout", "reviewer"],
     # Extra global slots (clamp 0..2); effective extra = min(global_slots, routed_limit).
     "global_slots": 1,
     # Routed cards per eligible profile (clamp 0..1). Under pi_first this bounds only the

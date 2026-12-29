@@ -454,6 +454,27 @@ def test_eligibility_role_workspace_marker_denylist(overflow_home):
     )
 
 
+def test_eligibility_reviewer_in_allowlist_and_default_roles(overflow_home):
+    """D4: reviewer joins builder/scout for scratch-card overflow; all other roles stay out."""
+    assert acer._ALLOWED_ROLES == frozenset({"builder", "scout", "reviewer"})
+    assert tuple(acer._DEFAULT_ROLES) == ("builder", "scout", "reviewer")
+    default_cfg = acer.load_acer_overflow_config({"acer_overflow": {}})
+    assert default_cfg.roles == ("builder", "scout", "reviewer")
+    cfg = acer.load_acer_overflow_config(
+        {"acer_overflow": {"roles": ["builder", "scout", "reviewer", "wiki-keeper"]}}
+    )
+    assert cfg.roles == ("builder", "scout", "reviewer")
+    base = {"id": "t_x", "assignee": "reviewer", "workspace_kind": "scratch",
+            "workspace_path": None, "body": _marker_body()}
+    assert acer.acer_overflow_eligible(base, cfg=cfg)
+    for denied in ("wiki-keeper", "default", "acer-worker", "Builder"):
+        assert not acer.acer_overflow_eligible({**base, "assignee": denied}, cfg=cfg), denied
+    # Scratch-only, opt-in marker and deny tokens are unchanged for reviewer cards too.
+    assert not acer.acer_overflow_eligible({**base, "workspace_kind": "worktree"}, cfg=cfg)
+    assert not acer.acer_overflow_eligible({**base, "body": "no marker"}, cfg=cfg)
+    assert not acer.acer_overflow_eligible({**base, "body": "ACER-ELIGIBLE: yes\nsystemctl\n"}, cfg=cfg)
+
+
 # ---------------------------------------------------------------------------
 # Row 3: availability cache TTL / backoff / disarm / single-flight
 # ---------------------------------------------------------------------------

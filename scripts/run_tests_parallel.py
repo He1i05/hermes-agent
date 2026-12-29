@@ -47,8 +47,15 @@ Environment:
     HERMES_TEST_PATHS    Override discovery roots (colon-sep; on Windows
                          ';' also works and drive letters are handled;
                          default: 'tests')
+    HERMES_TEST_ACER     Opt-in Acer test offload: 'off' (default), 'auto'
+                         (eligible files run on the Acer; bounded Pi-local
+                         fallback) or 'require' (exit 69 when Acer cannot run).
+                         Same switch as --acer; see scripts/run_tests_acer.py
+                         for the eligibility matrix and fallback rules.
+    HERMES_TEST_ACER_TIMEOUT  Per-file remote timeout in seconds (default 600).
 
-Exit code: 0 if every file's pytest exited 0; 1 otherwise.
+Exit code: 0 if every file's pytest exited 0; 1 otherwise; 69 when
+HERMES_TEST_ACER=require could not run a file on the Acer.
 """
 
 from __future__ import annotations
@@ -75,8 +82,15 @@ from typing import Callable, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
 from scripts import pi_governance
+from scripts import run_tests_acer
 from scripts.run_tests import slots
 from scripts.run_tests.split import plan_chunks
+from scripts.run_tests.summary import (
+    _COLLECTION_ERROR_RE,
+    _collection_error_reason,
+    _describe_interpreter_crash,
+    _parse_pytest_summary,
+)
 from scripts.run_tests_launch import start_pytest
 
 #: Per-attempt marker the runner exports into every per-file pytest process (value: its
@@ -91,6 +105,9 @@ TEST_ATTEMPT_ENV = "HERMES_TEST_ATTEMPT"
 #: to kill each pytest process group and its detached leftovers before the runner exits.
 _ACTIVE_ATTEMPTS: dict[str, tuple[subprocess.Popen, int | None]] = {}
 _ACTIVE_ATTEMPTS_LOCK = threading.Lock()
+
+# Opt-in Acer offload session for this run (D4; None when --acer off / HERMES_TEST_ACER unset).
+_ACER_SESSION: Optional[run_tests_acer.AcerOffloadSession] = None
 
 
 def _sweep_killed_run_roots(root: str) -> None:
@@ -725,6 +742,12 @@ def _run_one_file_once(
 ) -> tuple[Path, int, str, dict[str, int], float]:
     """Single attempt of a per-file pytest subprocess (see _run_one_file)."""
 
+    session = _ACER_SESSION
+    if session is not None:
+        attempt = session.attempt_file(file, pytest_args, file_timeout=file_timeout)
+        if attempt.where != "pi-local":  # ran on Acer, or require-mode failure: same result shape
+            return _finish_file_result(file, attempt.rc, attempt.output, attempt.elapsed)
+
     # Give this subprocess its own pytest temp root.
     #
     # pytest builds its tmp_path root as <temproot>/pytest-of-<user>/. At the
@@ -791,6 +814,17 @@ def _run_one_file_once(
         # behind; make them writable and retry instead of skipping them.
         _rmtree_force(temproot)
 
+    subproc_wall = time.monotonic() - subproc_start
+    return _finish_file_result(file, rc, output, subproc_wall)
+
+
+def _finish_file_result(
+    file: Path,
+    rc: int,
+    output: str,
+    subproc_wall: float,
+) -> tuple[Path, int, str, dict[str, int], float]:
+    """Normalize one attempt's exit status/output (shared by the local and Acer paths)."""
     if rc not in (0, 5) and not output.strip():
         output = f"pytest child exited {rc} (0x{rc & 0xffffffff:08x}) with no output: {file}\n"
     elif rc > 1 and rc not in (5, 124):
@@ -815,70 +849,7 @@ def _run_one_file_once(
         # captured output, so the failure dump reads correctly on its own.
         summary["crashed"] = 1
         output = f"(interpreter crashed: {crash})\n{output}"
-    subproc_wall = time.monotonic() - subproc_start
     return file, rc, output, summary, subproc_wall
-
-
-def _parse_pytest_summary(output: str) -> dict[str, int]:
-    """Extract per-file test pass/fail/skip counts from pytest output.
-
-    pytest prints a summary line like ``12 passed, 3 skipped, 1 failed in 2.1s``
-    as the last non-empty line before the short test summary.  We scrape that
-    line for the individual counts so the progress display can show test-level
-    granularity instead of just file-level pass/fail.
-
-    Returns a dict with keys ``passed``, ``failed``, ``skipped``, ``errors``,
-    ``xfailed``, ``xpassed`` (only keys found in the output are present).
-    """
-    result: dict[str, int] = {}
-    # Walk backwards from the end — the summary line is always near the tail.
-    for line in reversed(output.splitlines()):
-        line = line.strip()
-        if not line:
-            continue
-        # Match "N passed", "N failed", "N skipped", "N errors", "N xfailed", "N xpassed"
-        for m in re.finditer(r"(\d+)\s+(passed|failed|skipped|errors|xfailed|xpassed)", line):
-            result[m.group(2)] = int(m.group(1))
-        # Also match "N error" (singular — pytest uses this sometimes).
-        for m in re.finditer(r"(\d+)\s+error\b", line):
-            result.setdefault("errors", result.get("errors", 0) + int(m.group(1)))
-        if result:
-            # Found the counts line — done.
-            break
-        # Stop at the short test summary header (if any) — everything above
-        # that is individual failure details, not the counts line.
-        if line.startswith("FAILED") or line.startswith("SHORT TEST SUMMARY"):
-            break
-    return result
-
-
-def _describe_interpreter_crash(rc: int, output: str) -> Optional[str]:
-    """Return a one-line description when the pytest subprocess died instead of exiting.
-
-    A native fault (sqlite stepping a connection another thread closed,
-    #113186) kills the interpreter mid-file: faulthandler prints ``Fatal
-    Python error: Segmentation fault`` and the process dies by signal, so
-    there is no summary line and every count parses to 0. Without this the
-    file is reported as "no tests ran (collection/import error)" under a
-    summary that says ``0 failed`` — the wrong diagnosis in both places.
-    """
-    fatal = next(
-        (line.strip() for line in output.splitlines() if "Fatal Python error:" in line),
-        None,
-    )
-    if fatal:
-        # The faulthandler banner is appended to the progress dots of the
-        # last test; keep only the banner.
-        fatal = fatal[fatal.index("Fatal Python error:"):]
-    if rc < 0:
-        import signal as _signal
-
-        try:
-            name = _signal.Signals(-rc).name
-        except ValueError:
-            name = f"signal {-rc}"
-        return f"{fatal} ({name})" if fatal else f"killed by {name}"
-    return fatal
 
 
 def _format_file(file: Path, repo_root: Path) -> str:
@@ -1324,26 +1295,6 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'s' if n != 1 else ''}"
 
 
-# A file that dies while importing/collecting is interrupted by pytest with
-# exit 2 and ``collected 0 items / 1 error``: it has no failed-test count, so
-# it must be named as its own cause or a run reads "N passed, 0 failed".
-_COLLECTION_ERROR_RE = re.compile(
-    r"\d+ errors? during collection|^_+ ERROR collecting ", re.MULTILINE,
-)
-
-
-def _collection_error_reason(output: str) -> str:
-    """The one-line cause pytest gave for a file that failed to import/collect."""
-    # The traceback's last ``E`` line is whole; the short-summary ``ERROR``
-    # line is cut to the terminal width and only stands in under --tb=no.
-    lines = output.splitlines()
-    for prefix in ("E   ", "ERROR "):
-        for line in reversed(lines):
-            if line.startswith(prefix):
-                return line[len(prefix):].strip()
-    return "(see the failure output above)"
-
-
 def _failure_cause(summary: dict[str, int]) -> str:
     """Bucket key for one failing file, most specific diagnosis first."""
     if summary.get("crashed"):
@@ -1471,6 +1422,80 @@ def _add_run_shape_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_acer_arguments(parser: argparse.ArgumentParser) -> None:
+    """--acer: opt-in Acer test offload switch (D4); HERMES_TEST_ACER is the default."""
+    parser.add_argument(
+        "--acer",
+        choices=run_tests_acer.VALID_MODES,
+        default=run_tests_acer.acer_mode(),
+        help=(
+            "Acer test offload: off (default), auto (eligible files run on the Acer with a "
+            "bounded Pi-local fallback), require (exit 69 when the Acer cannot run). "
+            "Env: HERMES_TEST_ACER."
+        ),
+    )
+
+
+def _exit_code(rc: int, session: Optional[run_tests_acer.AcerOffloadSession]) -> int:
+    """A require-mode Acer failure reports 69; every other exit code passes through."""
+    if rc != 0 and session is not None and session.required_failure:
+        return run_tests_acer.REQUIRE_EXIT
+    return rc
+
+
+def _acer_summary_note(session: Optional[run_tests_acer.AcerOffloadSession]) -> str:
+    """``; acer_offloaded=N acer_fallback=M`` when offload is enabled, else empty."""
+    return f"; {session.summary_text()}" if session is not None else ""
+
+
+def _generate_slices_or_exit(args: argparse.Namespace, files: list[Path], repo_root: Path) -> bool:
+    """--generate-slices: print the LPT matrix and report True so main returns 0."""
+    if args.generate_slices is None:
+        return False
+    _print_slice_matrix(files, args.generate_slices, repo_root)
+    return True
+
+
+def _print_discovery(
+    args: argparse.Namespace,
+    files: list[Path],
+    roots: list[Path],
+    approx_total_tests: int,
+    repo_root: Path,
+) -> None:
+    """The one Discovered/Running line printed before the first test file starts."""
+    if roots:
+        roots_str = [str(r.relative_to(repo_root)) if r.is_relative_to(repo_root) else str(r) for r in roots]
+        print(
+            f"Discovered {len(files)} test files (~{approx_total_tests} tests) under "
+            f"{roots_str}; running with -j {args.jobs}",
+            flush=True,
+        )
+    else:
+        print(
+            f"Running {len(files)} test files (~{approx_total_tests} tests) "
+            f"with -j {args.jobs}",
+            flush=True,
+        )
+
+
+def _run_suite(
+    files: list[Path],
+    args: argparse.Namespace,
+    pytest_passthrough: list[str],
+    repo_root: Path,
+    record_result,
+    on_done,
+    acer_session: Optional[run_tests_acer.AcerOffloadSession],
+) -> None:
+    """Dispatch the suite, then best-effort clean up the run's Acer named workdir."""
+    try:
+        _dispatch_suite_work(files, args, pytest_passthrough, repo_root, record_result, on_done)
+    finally:
+        if acer_session is not None:
+            acer_session.cleanup()
+
+
 def _dispatch_suite_work(
     files: list[Path],
     args: argparse.Namespace,
@@ -1483,7 +1508,10 @@ def _dispatch_suite_work(
     scope = pi_governance.current_cgroup_scope()
     if scope:  # I11: one line naming the slice/scope before the first pytest child
         print(f"▶ test run cgroup scope: {scope}", flush=True)
-    if getattr(args, "pooled", False) and len(files) > 1:
+    pooled = getattr(args, "pooled", False) and getattr(args, "acer", run_tests_acer.MODE_OFF) == run_tests_acer.MODE_OFF
+    if getattr(args, "pooled", False) and not pooled:
+        print("note: pooled batching disabled while Acer offload is enabled (offload is per-file)", flush=True)
+    if pooled and len(files) > 1:
         if str(repo_root / "scripts") not in sys.path:
             sys.path.insert(0, str(repo_root / "scripts"))
         import run_tests_pooled  # type: ignore[import-not-found]
@@ -1587,6 +1615,7 @@ def _prepare_process() -> None:
 
 
 def main() -> int:
+    global _ACER_SESSION
     _prepare_process()
     _install_sigterm_cleanup()
     parser = argparse.ArgumentParser(
@@ -1695,12 +1724,13 @@ def main() -> int:
     parser.add_argument("--require-paths", action="store_true", help="Refuse to run with no test path (`just test`).")
     _add_pooled_arguments(parser)
     _add_run_shape_arguments(parser)
+    _add_acer_arguments(parser)
     parser.add_argument("paths_positional", nargs="*", metavar="PATH", help="Restrict discovery to these paths (directories or .py files); '--' forwards trailing flags to pytest.")
     OUR_FLAGS = {
         "-h", "--help", "-j", "--jobs", "--paths", "--include-integration",
         "--file-timeout", "--file-retries", "--slice", "--generate-slices", "--write-slice-weights", "--files",
         "--files-from", "--fail-on-skip", "--require-paths", "--pooled", "--no-pooled", "--split-over",
-        "--batch-size", "--shuffle", "--strict-pooled",
+        "--batch-size", "--shuffle", "--strict-pooled", "--acer",
     }
     # pytest short flags that consume the NEXT token as their value.
     PYTEST_VALUE_FLAGS = {"-k", "-m", "-p", "-o", "-c", "-r", "-W"}
@@ -1819,9 +1849,13 @@ def main() -> int:
         return 1
 
     # --generate-slices: compute LPT distribution and emit JSON, then exit.
-    if args.generate_slices is not None:
-        _print_slice_matrix(files, args.generate_slices, repo_root)
+    if _generate_slices_or_exit(args, files, repo_root):
         return 0
+
+    # Opt-in Acer test offload (D4): resolved after discovery so --help and the JSON matrix
+    # paths stay clean. auto falls back locally per file; require raises SystemExit(69).
+    acer_session = run_tests_acer.start_session(args.acer, repo_root)
+    _ACER_SESSION = acer_session
 
     # Count individual tests per file and apply slicing if requested.
     test_counts = _approximately_count_tests(files, repo_root)
@@ -1829,19 +1863,7 @@ def main() -> int:
         files, slice_index, slice_count, repo_root, test_counts,
     )
 
-    if roots:
-        roots_str = [str(r.relative_to(repo_root)) if r.is_relative_to(repo_root) else str(r) for r in roots]
-        print(
-            f"Discovered {len(files)} test files (~{approx_total_tests} tests) under "
-            f"{roots_str}; running with -j {args.jobs}",
-            flush=True,
-        )
-    else:
-        print(
-            f"Running {len(files)} test files (~{approx_total_tests} tests) "
-            f"with -j {args.jobs}",
-            flush=True,
-        )
+    _print_discovery(args, files, roots, approx_total_tests, repo_root)
 
     # Capture and print on completion (out-of-order is fine — keeps the
     # terminal clean rather than interleaving N parallel pytest outputs).
@@ -1920,13 +1942,13 @@ def main() -> int:
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
     _sweep_killed_run_roots(_runner_scratch_root())
-    _dispatch_suite_work(files, args, pytest_passthrough, repo_root, _record_result, _on_done)
+    _run_suite(files, args, pytest_passthrough, repo_root, _record_result, _on_done, acer_session)
 
     elapsed = time.monotonic() - started
     print()
     pct = min(100, (tests_done / approx_total_tests * 100)) if approx_total_tests else 0
     notes = _summary_notes(failures, len(files), tests_errored, files_crashed, tests_skipped)
-    print(f"=== Summary: {len(files)} files, {tests_passed} tests passed, {tests_failed} failed{notes} ({pct:.0f}% complete) in {elapsed:.1f}s ({args.jobs} workers) ===")
+    print(f"=== Summary: {len(files)} files, {tests_passed} tests passed, {tests_failed} failed{notes} ({pct:.0f}% complete) in {elapsed:.1f}s ({args.jobs} workers{_acer_summary_note(acer_session)}) ===")
 
     # Host-OS gating note: tests marked for another OS were skipped by the
     # conftest hook, not run. Say so explicitly — a green local run on Linux
@@ -2012,12 +2034,12 @@ def main() -> int:
 
     if failures:
         _print_failure_report(failures, repo_root)
-        return 1
+        return _exit_code(1, acer_session)
 
     if no_tests_ran_at_all or skips_fail_the_run:
-        return 1
+        return _exit_code(1, acer_session)
 
-    return 0
+    return _exit_code(0, acer_session)
 
 
 if __name__ == "__main__":

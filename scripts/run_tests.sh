@@ -26,6 +26,8 @@
 #   scripts/run_tests.sh tests/foo.py -v --tb=long  # bare flags "just work"
 #   scripts/run_tests.sh -k 'pattern'               # value flags pass through too
 #   scripts/run_tests.sh tests/foo.py -- --tb=long  # explicit '--' still works
+#   scripts/run_tests.sh --acer auto tests/foo.py   # opt-in Acer test offload (D4; fallback to Pi)
+#   HERMES_TEST_ACER=auto scripts/run_tests.sh      # same switch via the environment
 #
 # Bare pytest flags (anything starting with '-' that isn't one of this
 # runner's own options: -j/--jobs, --paths, --slice, --file-timeout, etc.)
@@ -362,6 +364,12 @@ _pf86="$(awk 'BEGIN { for (name in ENVIRON) if (tolower(name) == "programfiles(x
 #     process it starts; a runner nested inside one (a test of this script)
 #     must see it to skip the machine-wide worker-slot pool, since its parent
 #     file already holds a slot and waiting for another could deadlock.
+#   * HERMES_TEST_ACER / HERMES_TEST_ACER_TIMEOUT / HERMES_TEST_ACER_BIN opt into
+#     the Acer test offload (D4; scripts/run_tests_acer.py): off (default) /
+#     auto / require, the per-file remote timeout, and the acer-run binary path.
+#     HERMES_PROFILE and HERMES_KANBAN_WORKSPACE / HERMES_KANBAN_TASK let the
+#     wrapper enforce its role allowlist, scratch/worktree predicate and the
+#     per-runner named workdir. None of these is a credential.
 #
 # These are test-infrastructure knobs, not credentials — same class as the
 # HERMES_RUN_SLOW_PET_TESTS / HERMES_E2E_BROWSER / HERMES_RUN_E2E opt-ins
@@ -376,6 +384,8 @@ for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_PATHS \
   HERMES_TEST_FILE_TIMEOUT HERMES_TEST_FILE_RETRIES HERMES_TEST_SLICE HERMES_TEST_FORKSERVER \
   HERMES_TEST_POOLED HERMES_TEST_BATCH_SIZE HERMES_TEST_SHUFFLE HERMES_TEST_POOLED_STRICT \
   HERMES_TEST_WORKER_SLOT HERMES_TEST_JOBS_OVERRIDE HERMES_TEST_SCOPED \
+  HERMES_TEST_ACER HERMES_TEST_ACER_TIMEOUT HERMES_TEST_ACER_BIN \
+  HERMES_PROFILE HERMES_KANBAN_WORKSPACE HERMES_KANBAN_TASK \
   SSL_CERT_FILE SSL_CERT_DIR HERMES_GATEWAY_LOCK_DIR HERMES_E2E_REQUIRE_TUI CI GITHUB_ACTIONS \
   HERMES_E2E_WINDOWS_INSTALL HERMES_E2E_MACHINE_ROOT HERMES_E2E_PROFILES_ROOT HERMES_E2E_ARTIFACTS \
   HERMES_E2E_STRICT_ACCEPTANCE HERMES_E2E_UPGRADE_BASE HERMES_E2E_N1_REF \

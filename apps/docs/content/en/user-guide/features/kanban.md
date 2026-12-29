@@ -1173,8 +1173,8 @@ before the local cap is compared.
 | Config key | Default | What it does |
 |------------|---------|--------------|
 | `kanban.acer_overflow.enabled` | `false` | Master switch **and rollback switch**. `false`/absent reproduces the no-feature behaviour exactly (no probe, no lease, no extra slot, no `acer_overflow_*` event, byte-identical worker policy). |
-| `kanban.acer_overflow.roles` | `["builder", "scout"]` | Assignees eligible for overflow. Hard-clamped to `builder` and `scout`; `wiki-keeper` and every other assignee are never routed or overridden, even if listed here. |
-| `kanban.acer_overflow.require_marker` | `true` | Require the exact line `ACER-ELIGIBLE: yes` in the card body. Strict bool: only a literal `false` lets an unmarked eligible card spill. `false` skips **only** that marker check — the `roles` allowlist (`builder`/`scout`), `workspace_kind == "scratch"`, the `ACER-LOCAL: yes` opt-out, the deny tokens, and the foreign `~/` / `/home/juozas/` path check are never disabled, and `enabled` still gates everything. |
+| `kanban.acer_overflow.roles` | `["builder", "scout", "reviewer"]` | Assignees eligible for overflow. Hard-clamped to `builder`, `scout` and `reviewer`; `wiki-keeper` and every other assignee are never routed or overridden, even if listed here. |
+| `kanban.acer_overflow.require_marker` | `true` | Require the exact line `ACER-ELIGIBLE: yes` in the card body. Strict bool: only a literal `false` lets an unmarked eligible card spill. `false` skips **only** that marker check — the `roles` allowlist (`builder`/`scout`/`reviewer`), `workspace_kind == "scratch"`, the `ACER-LOCAL: yes` opt-out, the deny tokens, and the foreign `~/` / `/home/juozas/` path check are never disabled, and `enabled` still gates everything. |
 | `kanban.acer_overflow.global_slots` | `1` (clamped `0..2`) | Extra board-wide slots. The effective extra global is `min(global_slots, routed_limit)`. |
 | `kanban.acer_overflow.per_profile_slots` | `1` (clamped `0..1`) | Routed cards allowed per eligible assignee (not Pi-local headroom). |
 | `kanban.acer_overflow.max_concurrent_acer_cards` | `1` (clamped `0..2`) | Routed cards allowed at once, counted from running tasks holding an `acer_overflow_spawn` event for their current run. Clamped by `routed_limit`: `min(max_concurrent_acer_cards, 1 if admission_lock else 2, 2 if acer_ssh_slice else 1)`, so 2 requires both `acer_ssh_slice: true` and `admission_lock: false`. |
@@ -1205,7 +1205,7 @@ kanban:
   max_in_progress: 2          # required: overflow needs an explicit base cap
   acer_overflow:
     enabled: true             # default false; set false to roll back
-    roles: [builder, scout]
+    roles: [builder, scout, reviewer]
     global_slots: 1
     per_profile_slots: 1
     max_concurrent_acer_cards: 1
@@ -1234,7 +1234,8 @@ kanban:
 ```
 
 **Eligibility is default-deny and opt-in.** A card is routed only when, at claim time, all of
-these hold: its assignee is in `roles`; its workspace is `scratch`; the body carries the exact
+these hold: its assignee is in `roles` (default `builder`, `scout`, `reviewer`); its workspace is
+`scratch`; the body carries the exact
 line `ACER-ELIGIBLE: yes` (when `require_marker` is `true`, the default — `require_marker: false`
 skips only this one check and never the others); the body has no `ACER-LOCAL: yes` line; the body
 matches none of the deny tokens (`~/knowledge/wiki`, `/home/juozas/knowledge/wiki`, `~/.hermes/scripts`,
@@ -1292,6 +1293,54 @@ resumes normal local Pi dispatch (the pin is inactive while overflow is disabled
 rollbacks: `pi_first: false` restores eager routing, `endpoint_order: ["tunnel"]` restores
 tunnel-only probing, and `admission_lock: false`, `acer_ssh_slice: false`,
 `acer_min_mem_available_mb: 0`, `acer_max_load_per_core: 0` disable the Acer-side gates.
+
+### Acer test offload (`--acer` / `HERMES_TEST_ACER`) — opt-in
+
+Heavy pytest work can also run on the Acer through `scripts/run_tests_acer.py`, wired into
+`scripts/run_tests_parallel.py` and `scripts/run_tests.sh`. It is independent of
+`kanban.acer_overflow.enabled` and is **off by default**:
+
+| Switch | Meaning |
+|--------|---------|
+| `--acer off` / `HERMES_TEST_ACER` unset or `off` | Default: byte-identical to a build without the wrapper (no `acer-run` call, no ssh, no note). |
+| `--acer auto` / `HERMES_TEST_ACER=auto` | Eligible files run on the Acer; any unavailable, busy, unreachable, ineligible or failed remote attempt falls back to one bounded Pi-local run of that file under the normal Pi pytest ceiling (`scripts/pi_governance.py`, I4). |
+| `--acer require` / `HERMES_TEST_ACER=require` | Eligible files must run on the Acer. The first condition that would need the Pi-local fallback fails the run with exit `69` (unreachable/busy/ineligible/remote interpreter missing). |
+
+`HERMES_TEST_ACER_TIMEOUT` (default 600 s) caps one remote file; `HERMES_TEST_ACER_BIN` overrides
+the `acer-run` binary path. Per runner the wrapper does one bounded `acer-run status --json` probe
+(<= 4 s), one `--sync-dir <repo_root>` push into the named workdir `hermes-tests-<task_id|pid>`
+plus one `uv sync --frozen --group dev --group test --python 3.14` there, one `acer-run exec`
+per file (`--memory-mb 3584 --cpu-quota 150 --tasks-max 256 --nice 10 --io-weight 100 --wait-lock 0`,
+so a busy Acer exits `75` instead of queueing), and one named-workdir cleanup at the end. No
+`--sync-back` and no `--pass-env`: nothing is copied back from the Acer and no secret is sent to
+it. An unreachable or busy Acer latches its reason for the rest of the run so remaining files go
+straight to the Pi-local path; a file is never retried on the Acer in the same run. A remote run
+that reached pytest is a test result, not an offload failure; infrastructure exits `69`/`75`/`124`
+(plus `125`/`126`/`255` and ssh/rsync errors) are the fallback signals. Each fallback prints
+`note: acer offload skipped (<reason>) for <file>; running locally`, and the run's Summary line
+carries `acer_offloaded=N acer_fallback=M` (the Gate G1 rollback input). Pooled batching
+(`--pooled`) is disabled while offload is enabled because offload is per-file.
+
+The wrapper imports the card-level deny-token list and role allowlist from
+`hermes_cli.kanban_acer_overflow` (single source; the 18 deny tokens, `_ALLOWED_ROLES` and the
+markers are not copied).
+
+**Eligibility matrix (role x job class -> Acer or Pi):**
+
+| Role | Job class | Runs on |
+|------|-----------|---------|
+| `builder`, `scout`, `reviewer` | scratch kanban card with `ACER-ELIGIBLE: yes`, no deny token | Acer overflow when `kanban.acer_overflow.enabled` (Gate G1) and Pi capacity is full, else Pi |
+| `builder`, `scout`, `reviewer` | scratch/worktree test run: `HERMES_TEST_ACER=auto|require` (or `--acer`), `HERMES_KANBAN_WORKSPACE` set, file under `tests/`, no deny token, no secret checkout | Acer, with a bounded Pi-local fallback when offline/busy/unreachable |
+| `wiki-keeper`, `default`, any other role | any | Pi only (role not in `_ALLOWED_ROLES`) |
+| any | kanban worktree/dir card without the marker, or any card without `ACER-ELIGIBLE: yes` | Pi only (scratch-only card gate) |
+| any | test run outside a scratch/worktree (no `HERMES_KANBAN_WORKSPACE`) | Pi only |
+| any | test file with any of the 18 deny tokens, or outside `tests/` | Pi only |
+| any | secret-bearing checkout (a `.env` file or a `.hermes/` directory at the repo root) | Pi only |
+
+The card gate (`ACER-ELIGIBLE: yes`, scratch-only, deny tokens) is unchanged; the test-runner
+job class is opted in only through `--acer` / `HERMES_TEST_ACER`, never by loosening the card
+gate. `kanban.acer_overflow.roles` in a live `config.yaml` also needs `reviewer` listed for
+reviewer cards to overflow (operator action alongside Gate G1).
 
 ### Completion-evidence gate (`completion_gate`) — shadow only
 

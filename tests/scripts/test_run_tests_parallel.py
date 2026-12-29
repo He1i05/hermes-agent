@@ -43,16 +43,23 @@ def _probe_root(tmp_path):
     root = tmp_path / "runner-root"
     scripts = root / "scripts"
     (scripts / "ci").mkdir(parents=True, exist_ok=True)
-    real = Path(__file__).resolve().parents[2] / "scripts"
+    repo = Path(__file__).resolve().parents[2]
+    real = repo / "scripts"
     shutil.copy2(real / "run_tests_parallel.py", scripts)
     shutil.copy2(real / "run_tests_launch.py", scripts)
     shutil.copy2(real / "run_tests_fork_child.py", scripts)
     shutil.copy2(real / "run_tests_pooled.py", scripts)
     shutil.copy2(real / "pi_governance.py", scripts)
+    shutil.copy2(real / "run_tests_acer.py", scripts)
     shutil.copytree(real / "run_tests", scripts / "run_tests", ignore=shutil.ignore_patterns("__pycache__"),
                     dirs_exist_ok=True)
     # The runner shares the platforms() spec resolver with the CI lane selector.
     shutil.copy2(real / "ci" / "list_os_marked_tests.py", scripts / "ci")
+    # The Acer offload wrapper imports the single-source eligibility constants (stdlib only).
+    hermes_cli = root / "hermes_cli"
+    hermes_cli.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo / "hermes_cli" / "__init__.py", hermes_cli)
+    shutil.copy2(repo / "hermes_cli" / "kanban_acer_overflow.py", hermes_cli)
     return root
 
 
@@ -1271,3 +1278,150 @@ def test_runner_sigterm_kills_in_flight_attempt_and_detached_leftover(tmp_path: 
         for pid in pids:
             if _pid_alive(pid):
                 os.kill(pid, 9)
+# ---------------------------------------------------------------------------
+# Acer test offload (D4): opt-in wrapper selection + bounded local fallback
+# ---------------------------------------------------------------------------
+
+_FAKE_ACER_RUN_OK = r"""#!/bin/sh
+if [ "$1" = "status" ]; then
+  printf '{"endpoint":"lan","active_units":"","lock_free":"no","lease_active":"no","load":"0.08 0.06 0.05","mem_avail_mb":"5000"}\n'
+  exit 0
+fi
+sync=0
+found=0
+payload=""
+for a in "$@"; do
+  if [ "$found" = "1" ]; then payload="$a"; break; fi
+  if [ "$a" = "--" ]; then found=1; fi
+  if [ "$a" = "--sync-dir" ]; then sync=1; fi
+done
+case "$payload" in
+  "rm -rf "*) exit 0 ;;
+esac
+if [ "$sync" = "1" ]; then
+  printf 'pytest 9.1.1\n'
+  exit 0
+fi
+cmd=${payload#* && }
+cmd=$(printf '%s' "$cmd" | sed "s|.venv/bin/python|$FAKE_ACER_PYTHON|")
+cd "$FAKE_ACER_REPO" || exit 2
+exec bash -c "$cmd"
+"""
+
+_FAKE_ACER_UNREACHABLE = r"""#!/bin/sh
+echo "acer: unreachable (lan:unreachable)" >&2
+exit 69
+"""
+
+
+def _acer_probe_root(tmp_path: Path, body: str = "def test_probe_fast():\n    assert True\n") -> Path:
+    root = _probe_root(tmp_path)
+    tests = root / "tests"
+    tests.mkdir(parents=True, exist_ok=True)
+    (tests / "test_probe_fast.py").write_text(body, encoding="utf-8")
+    return root
+
+
+def _fake_acer(tmp_path: Path, name: str, source: str) -> Path:
+    path = tmp_path / name
+    path.write_text(source, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _acer_env(root: Path, fake: Path, **overrides: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env.update({
+        "HERMES_TEST_ACER": "auto",
+        "HERMES_TEST_ACER_BIN": str(fake),
+        "HERMES_KANBAN_WORKSPACE": str(root),
+        "HERMES_PROFILE": "builder",
+        "HERMES_KANBAN_TASK": "t_acer_e2e",
+        "FAKE_ACER_REPO": str(root),
+        "FAKE_ACER_PYTHON": sys.executable,
+    })
+    env.update(overrides)
+    return env
+
+
+def _run_acer_runner(root: Path, env: dict[str, str], *extra: str) -> subprocess.CompletedProcess:
+    runner = root / "scripts" / "run_tests_parallel.py"
+    return subprocess.run(
+        [sys.executable, str(runner), "-j", "1", "--file-timeout", "30", *extra],
+        cwd=root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+        check=False,
+    )
+
+
+def test_acer_auto_falls_back_locally_when_acer_is_unreachable(tmp_path: Path) -> None:
+    root = _acer_probe_root(tmp_path)
+    fake = _fake_acer(tmp_path, "acer-run-unreachable", _FAKE_ACER_UNREACHABLE)
+    proc = _run_acer_runner(root, _acer_env(root, fake), "--acer", "auto")
+    assert proc.returncode == 0, proc.stdout
+    assert "but unavailable (acer-unreachable); running locally" in proc.stdout, proc.stdout
+    assert "note: acer offload skipped (acer-unreachable) for tests/test_probe_fast.py; running locally" in proc.stdout
+    assert "acer_offloaded=0 acer_fallback=1" in proc.stdout
+    assert "1 tests passed" in proc.stdout
+
+
+def test_acer_require_exits_69_without_running_tests_locally(tmp_path: Path) -> None:
+    root = _acer_probe_root(tmp_path)
+    marker = tmp_path / "executed"
+    (root / "tests" / "test_probe_fast.py").write_text(
+        "from pathlib import Path\n"
+        f"def test_probe_fast():\n    Path({str(marker)!r}).write_text('ran')\n",
+        encoding="utf-8",
+    )
+    fake = _fake_acer(tmp_path, "acer-run-unreachable", _FAKE_ACER_UNREACHABLE)
+    proc = _run_acer_runner(root, _acer_env(root, fake, HERMES_TEST_ACER="require"), "--acer", "require")
+    assert proc.returncode == 69, proc.stdout
+    assert "HERMES_TEST_ACER=require: Acer offload unavailable (acer-unreachable)" in proc.stdout
+    assert not marker.exists(), "require mode must never fall back to a local pytest run"
+
+
+def test_acer_auto_runs_eligible_file_on_acer_and_reports_counters(tmp_path: Path) -> None:
+    root = _acer_probe_root(tmp_path)
+    fake = _fake_acer(tmp_path, "acer-run-ok", _FAKE_ACER_RUN_OK)
+    proc = _run_acer_runner(root, _acer_env(root, fake), "--acer", "auto")
+    assert proc.returncode == 0, proc.stdout
+    assert "1 tests passed" in proc.stdout, proc.stdout
+    assert "acer_offloaded=1 acer_fallback=0" in proc.stdout
+    assert "acer offload skipped" not in proc.stdout
+
+
+def test_acer_flag_off_overrides_env_opt_in_and_never_calls_acer(tmp_path: Path) -> None:
+    root = _acer_probe_root(tmp_path)
+    called = tmp_path / "fake-called"
+    fake = _fake_acer(
+        tmp_path,
+        "acer-run-must-not-run",
+        f"#!/usr/bin/env python3\nfrom pathlib import Path\n"
+        f"Path({str(called)!r}).write_text('called')\nimport sys\nsys.exit(99)\n",
+    )
+    proc = _run_acer_runner(root, _acer_env(root, fake), "--acer", "off")
+    assert proc.returncode == 0, proc.stdout
+    assert not called.exists()
+    assert "acer offload" not in proc.stdout and "acer_offloaded" not in proc.stdout, proc.stdout
+    assert "1 tests passed" in proc.stdout
+
+
+def test_acer_flag_is_listed_in_runner_help(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    proc = subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "run_tests_parallel.py"), "--help"],
+        cwd=repo_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout
+    assert "--acer" in proc.stdout and "HERMES_TEST_ACER" in proc.stdout
