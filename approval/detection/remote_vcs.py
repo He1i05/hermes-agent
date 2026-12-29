@@ -6,7 +6,10 @@ A turn a person asked for runs these with no prompt, as before: an attended sess
 worker: ``agent.turn_lineage``) and whose
 ``approvals.<ctx>_mode`` is ``deny``, so an agent nobody asked cannot merge a PR, publish or edit a release,
 write through the GitHub API or push to the default branch on its own. A feature-branch push stays allowed: Kanban workers and cron jobs push their
-branches as normal work. Each description is the approval key ``command_allowlist`` accepts.
+branches as normal work. Only an explicit refspec naming a branch other than main/master counts as
+one: a bare ``git push``, ``git push origin`` and ``git push origin HEAD`` push the checked-out
+branch, which may be master, so they are treated as default-branch pushes. Each description is the
+approval key ``command_allowlist`` accepts.
 """
 
 import importlib
@@ -71,19 +74,44 @@ _VALUE_OPT = r'(?:-o|--push-option|--repo|--receive-pack|--exec)'
 # A word never starts with a redirection's fd number (`2>x` reads one way only, so the scan stays linear).
 _REDIRECT = r'\s*+[0-9]*+(?:&>>?|>>?&?|<<?)\s*+' + _WORD
 _ARG_WORD = r'(?![0-9]*+[<>])' + _WORD
-_PUSH_ARG = (r'(?:' + _REDIRECT + r'|\s++(?:' + _VALUE_OPT + r'\s++' + _WORD + r'|(?!' + _VALUE_OPT + r'\s)'
-             + _ARG_WORD + '))')
 _PUSH_OPTION = (r'(?:' + _REDIRECT + r'|\s++(?:' + _VALUE_OPT + r'\s++' + _WORD + r'|(?!' + _VALUE_OPT
                 + r'\s)(?=-)' + _ARG_WORD + '))')
-# Up to the repository: the options before the first plain word (possessive: one way to read them),
-# then that word; or any arguments up to `--repo`'s value, after which every plain word is a refspec.
-# Either way one lazy run follows, so the scan stays linear in the command's length.
-_PUSH_TO_REPO = (r'(?:(?:' + _PUSH_OPTION + r')*+\s++(?!-)' + _ARG_WORD
-                 + r'|(?:' + _PUSH_ARG + r')*?\s++--repo(?:=|\s++)' + _WORD + ')')
-# A refspec whose destination is main/master: `main`, `HEAD:main`, `+main`, `:main` (delete),
-# `refs/heads/master`. `feature-main` and `main-fix` are other branches.
-_DEFAULT_BRANCH_REFSPEC = (r"""\s++["']?\+?(?:[^\s:;&|<>'"]*+:)?(?:refs/heads/)?(?:main|master)["']?"""
-                           + _WORD_END)
+# A refspec whose destination is provably a feature branch. Only an explicit refspec naming a
+# branch other than main/master — and not the checked-out branch itself (`HEAD` / `@`) — qualifies:
+# a bare `git push`, `git push origin`, `git push origin HEAD` and any refspec we cannot read all
+# resolve against the checkout, which may be master, so they count as default-branch pushes. The
+# docstring's "A feature-branch push stays allowed" holds only for a named, non-default branch.
+# `feature-main` and `main-fix` are other branches; `HEAD:main` and `:main` push/delete main.
+_FEATURE_BRANCH_DEST = (r"""["']?\+?(?:[^\s:;&|<>'"]*+:)?(?:refs/heads/)?+"""
+                        r"""(?!main(?:[\s;&|<>)"']|$))(?!master(?:[\s;&|<>)"']|$))"""
+                        r"""(?!head(?:[\s;&|<>)"']|$))"""
+                        r"""[0-9a-z_][^\s:;&|<>()'"#*]*["']?""" + _WORD_END)
+# Where the push's command segment ends: optional blanks, then a shell separator, the `)` closing a
+# substitution, or the end.
+_PUSH_SEGMENT_END = r'[ \t]*(?:[;&|\n)]|$)'
+# Further push arguments after the first refspec: an option/redirection or another feature refspec.
+_PUSH_ITEM = r'(?:' + _PUSH_OPTION + r'|\s++' + _FEATURE_BRANCH_DEST + r')'
+_PUSH_OPTION_NOT_REPO = r'(?!\s*+--repo(?:=|\s))' + _PUSH_OPTION
+# `git push --repo <remote> <feature-refspec>`: the option names the repository, so every plain
+# word is a refspec.
+_SAFE_REPO_OPTION_PUSH = (r'(?:' + _PUSH_OPTION_NOT_REPO + r')*+'
+                          + r'\s++--repo(?:=|\s++)\s*+' + _WORD
+                          + r'(?:' + _PUSH_OPTION + r')*+'
+                          + r'\s++' + _FEATURE_BRANCH_DEST
+                          + _PUSH_ITEM + r'*+' + _PUSH_SEGMENT_END)
+# `git push [options] <remote> [options] <feature-refspec>...`: the first plain word is the
+# repository, every later plain word a refspec whose destination is a feature branch. A `--repo`
+# option before a plain word uses the shape above; a bare push, a push naming only a remote, or a
+# refspec into `HEAD` matches neither shape, so the default-branch rule takes it.
+_SAFE_REPO_WORD_PUSH = (r'(?:' + _PUSH_OPTION + r')*+'
+                        + r'\s++(?!-)' + _ARG_WORD
+                        + r'(?:' + _PUSH_OPTION + r')*+'
+                        + r'\s++' + _FEATURE_BRANCH_DEST
+                        + _PUSH_ITEM + r'*+' + _PUSH_SEGMENT_END)
+_SAFE_FEATURE_PUSH = r'(?:' + _SAFE_REPO_OPTION_PUSH + r'|' + _SAFE_REPO_WORD_PUSH + r')'
+# An `--all`/`--mirror`/`--branches` push includes the default branch and has its own rule and key;
+# the default-branch rule leaves it to that one.
+_PUSH_ALL_OPTION = r'''\s["']?--(?:all|mirror|branches)\b'''
 
 REMOTE_WRITE_PATTERNS = [
     (_GH + r'pr' + _GH_OPTS + r'merge\b', GH_PR_MERGE_DESCRIPTION),
@@ -99,9 +127,13 @@ REMOTE_WRITE_PATTERNS = [
     (_GH + r'api(?!' + _GH_OPTS + r'''["']?graphql["']?''' + _WORD_END + r')(?!' + _ARGS + r'\s' + _API_READ_METHOD
      + r')' + _SEGMENT
      + r'\s(?:-[fF]|--field|--raw-field|--input)', GH_API_WRITE_DESCRIPTION),
-    (_CMDPOS + _GIT_ANCHORED_PUSH + _PUSH_DRY_RUN + _PUSH_TO_REPO + r'(?:' + _PUSH_ARG + r')*?' + _DEFAULT_BRANCH_REFSPEC,
+    # A push to the default branch: explicit (`git push origin master`) or implicit (bare
+    # `git push`, `git push origin`, `git push origin HEAD`), unless it names a feature branch.
+    (_CMDPOS + _GIT_ANCHORED_PUSH + _PUSH_DRY_RUN
+     + r'(?!' + _GIT_PUSH_ARGS + _PUSH_ALL_OPTION + r')'
+     + r'(?!' + _SAFE_FEATURE_PUSH + r')',
      GIT_PUSH_DEFAULT_BRANCH_DESCRIPTION),
-    (_CMDPOS + _GIT_ANCHORED_PUSH + _PUSH_DRY_RUN + _GIT_PUSH_ARGS + r'''\s["']?--(?:all|mirror|branches)\b''',
+    (_CMDPOS + _GIT_ANCHORED_PUSH + _PUSH_DRY_RUN + _GIT_PUSH_ARGS + _PUSH_ALL_OPTION,
      GIT_PUSH_ALL_DESCRIPTION),
 ]
 _COMPILED = [(re.compile(pattern, _RE_FLAGS), description) for pattern, description in REMOTE_WRITE_PATTERNS]

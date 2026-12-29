@@ -30,6 +30,16 @@ REMOTE_WRITES = [
     "git push origin HEAD:main>/dev/null", "git push origin main 2>&1", "git push --repo=origin main",
     "git push -o ci.skip origin main", "git push origin 2>/dev/null main", "git push 2>&1 origin main",
     "git push origin>/dev/null main",
+    # Bare and implicit-destination pushes push the checked-out branch, which may be master, so they
+    # are default-branch pushes. `git push origin HEAD` and `@` name the checked-out branch itself —
+    # not statically knowable — and are refused under the same conservative policy.
+    "git push", "git push -u", "git push --force-with-lease", "git push 2>&1 | tail -10",
+    'cd /home/juozas/knowledge && git add wiki/log.md && git commit -m "x" && git push 2>&1 | tail -2',
+    'cd /home/juozas/knowledge && git push 2>&1 | tail -10; echo rc=$?',
+    "git push origin", "git push -u origin", "git push origin HEAD", "git push --set-upstream origin HEAD",
+    "git push origin refs/heads/master", "git push origin +refs/heads/master",
+    "git push origin HEAD:refs/heads/master", "git push origin @", "git push -q 2>&1",
+    "git push origin 2>/dev/null",
 ]
 NOT_REMOTE_WRITES = [
     "gh pr view 60", "gh pr list --search merge", "gh release list", "gh release view v1", "gh api repos/o/r/pulls",
@@ -39,6 +49,14 @@ NOT_REMOTE_WRITES = [
     # A quoted GraphQL endpoint is still a read; a remote or option value named main is not a branch.
     "gh api 'graphql' -f query='query { viewer { login } }'", "git push main feature-x",
     "git push --push-option main origin feature-x", "git push origin -o main feature-x",
+    # A named feature-branch destination stays allowed: an explicit refspec other than main/master
+    # (`HEAD:feature-x` and `:feature-x` name the destination branch, not `HEAD`). `--dry-run` is
+    # exempt too; the gate checks the real push, not a rehearsal.
+    "git push -u origin feature-x", "git push origin HEAD:feature-x", "git push origin :feature-x",
+    "git push origin +feature-x", "git push origin refs/heads/feature-x", "git push --dry-run", "git push -n",
+    "git push origin master --dry-run", "git push origin feature-a feature-b", "git push origin feature-x 2>&1 | tail",
+    "git push --repo=origin feature-x", "git push --repo origin feature-x",
+    "git push origin --force-with-lease feature-x",
 ]
 
 
@@ -103,6 +121,26 @@ def test_kanban_wake_turn_refuses_a_merge_and_a_default_branch_push(chat_turn):
         assert result.get("status") != "pending_approval"
     # A feature-branch push is ordinary work: it still runs.
     assert check_all_command_guards("git push origin feature-x", "local")["approved"] is True
+
+
+def test_kanban_wake_turn_refuses_a_bare_git_push(chat_turn):
+    """A bare `git push` pushes the checked-out branch — master when the checkout is on master — so
+    it is refused exactly like `git push origin master`. The `&&`-chained and piped forms are the
+    ones a worker actually ran when it slipped past the guard (card t_0926f74c)."""
+    chat_turn(kanban=True)
+    for command in (
+        "git push",
+        'cd /home/juozas/knowledge && git push 2>&1 | tail -10; echo rc=$?',
+        'cd /home/juozas/knowledge && git add wiki/log.md && git commit -m "x" && git push 2>&1 | tail -2',
+        "git push -u",
+        "git push origin HEAD",
+    ):
+        result = check_all_command_guards(command, "local")
+        assert result["approved"] is False, command
+        assert "approvals.unattended_mode" in result["message"], command
+        assert result.get("status") != "pending_approval", command
+    # A named feature branch is still ordinary work.
+    assert check_all_command_guards("git push -u origin feature-x", "local")["approved"] is True
 
 
 @pytest.mark.parametrize("origin", ["process_notification", "delegation_result"])
