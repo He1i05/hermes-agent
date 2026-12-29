@@ -2072,14 +2072,15 @@ def test_require_marker_false_still_enforces_other_gates(overflow_home):
             _scratch_card("plain work\n", workspace_kind=kind), cfg=cfg), kind
 
     # disallowed roles still stay on the Pi, even if listed in roles config
-    for bad_assignee in ("wiki-keeper", "reviewer", "default", "researcher", "acer-worker", "Builder"):
+    # (D4 added reviewer to the allowlist; the remaining roles stay clamped out)
+    for bad_assignee in ("wiki-keeper", "default", "researcher", "acer-worker", "Builder"):
         assert not acer.acer_overflow_eligible(
             _scratch_card("plain work\n", assignee=bad_assignee), cfg=cfg), bad_assignee
     clamped = acer.load_acer_overflow_config({"acer_overflow": _stage3_block(
         require_marker=False, roles=["reviewer", "wiki-keeper", "builder", "other"])})
-    assert clamped.roles == ("builder",)
+    assert clamped.roles == ("reviewer", "builder")
     assert not acer.acer_overflow_eligible(
-        _scratch_card("plain work\n", assignee="reviewer"), cfg=clamped)
+        _scratch_card("plain work\n", assignee="wiki-keeper"), cfg=clamped)
     narrow = acer.load_acer_overflow_config({"acer_overflow": _stage3_block(
         require_marker=False, roles=["builder"])})
     assert not acer.acer_overflow_eligible(
