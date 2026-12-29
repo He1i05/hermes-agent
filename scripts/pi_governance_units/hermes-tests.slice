@@ -1,0 +1,12 @@
+# Pi host governance — test children slice (D2 I3, design t_ae40f826).
+# scripts/run_tests.sh re-execs itself as a --slice=hermes-tests.slice --nice=15 scope, so
+# every pytest child lands here. CPU + pids values only; the memory/IO bounds
+# (MemoryHigh=1024M, MemoryMax=2048M, IOWeight=25) live in the deferred-root drop-in and
+# bind only after the root delegation (I7/U1) is applied.
+[Unit]
+Description=Hermes test children (pytest under scripts/run_tests.sh) — Pi governance
+
+[Slice]
+CPUWeight=25
+CPUQuota=150%
+TasksMax=1024

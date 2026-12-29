@@ -76,7 +76,8 @@ def test_pooled_runner_executes_batches_records_durations_and_reports_failures(t
     root = tmp_path / "repo"
     scripts_dir = root / "scripts"
     (scripts_dir / "ci").mkdir(parents=True)
-    for name in ("run_tests_parallel.py", "run_tests_launch.py", "run_tests_fork_child.py", "run_tests_pooled.py"):
+    for name in ("run_tests_parallel.py", "run_tests_launch.py", "run_tests_fork_child.py", "run_tests_pooled.py",
+                 "pi_governance.py"):
         shutil.copy2(real / "scripts" / name, scripts_dir)
     shutil.copytree(real / "scripts" / "run_tests", scripts_dir / "run_tests", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy2(real / "scripts" / "ci" / "list_os_marked_tests.py", scripts_dir / "ci")

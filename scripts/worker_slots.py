@@ -60,9 +60,18 @@ class CallerGone(Exception):
 
 
 def pool_size() -> int:
-    """Hardware threads of the machine. Not this process's CPU affinity: every caller must agree
-    on the pool, whatever cpuset or ``taskset`` it runs under."""
-    return max(1, os.cpu_count() or 1)
+    """Hardware threads of the machine, capped at the Pi ceiling (2) on a Pi host so two
+    concurrent local runs cannot together exceed the local pytest worker ceiling (D2 I4).
+    Not this process's CPU affinity: every caller must agree on the pool, whatever cpuset or
+    ``taskset`` it runs under."""
+    try:
+        from scripts import pi_governance
+    except ImportError:  # run as a standalone script (`python3 -I scripts/worker_slots.py`)
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import pi_governance
+    return max(1, pi_governance.pool_size())
 
 
 def default_pool_dir() -> Path:

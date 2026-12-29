@@ -1,0 +1,12 @@
+# Pi host governance — worker scopes slice (D2 I2, design t_ae40f826).
+# Installed by scripts/pi_governance_units.sh --apply into ~/.config/systemd/user/.
+# CPU + pids values only: the user manager delegates `cpu` and `pids` today. The aggregate
+# memory and IO bounds (MemoryHigh=3072M, MemoryMax=4096M, IOWeight=50) live in the
+# deferred-root drop-in and bind only after the root delegation (I7/U1) is applied.
+[Unit]
+Description=Hermes worker scopes (kanban workers, terminal sessions) — Pi governance
+
+[Slice]
+CPUWeight=50
+CPUQuota=250%
+TasksMax=2048

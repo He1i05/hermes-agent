@@ -35,10 +35,15 @@ Usage:
 
 Environment:
     HERMES_TEST_WORKERS  Override worker count (default: every CPU under CI,
-                         at most 8 elsewhere). Locally every worker also
-                         takes a slot from the machine-wide pool that all
-                         runs, vitest too, share (scripts/run_tests/slots.py), so an
-                         explicit count is still bounded by the pool.
+                         at most 8 elsewhere, at most 2 on a Pi host). Locally
+                         every worker also takes a slot from the machine-wide
+                         pool that all runs, vitest too, share
+                         (scripts/run_tests/slots.py), so an explicit count is
+                         still bounded by the pool. On a Pi host (<= 4 CPUs,
+                         CI unset) -j/--jobs and this variable are clamped to 2
+                         unless HERMES_TEST_JOBS_OVERRIDE=1 AND MemAvailable >=
+                         1,500,000 kB AND /proc/pressure/cpu some avg10 <= 30
+                         (D2 I4).
     HERMES_TEST_PATHS    Override discovery roots (colon-sep; on Windows
                          ';' also works and drive letters are handled;
                          default: 'tests')
@@ -69,6 +74,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 # "skipped on this host" note and the lanes can never disagree.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
+from scripts import pi_governance
 from scripts.run_tests import slots
 from scripts.run_tests.split import plan_chunks
 from scripts.run_tests_launch import start_pytest
@@ -125,33 +131,43 @@ def _rmtree_force(path: str) -> None:
     shutil.rmtree(path, onerror=_chmod_retry)
 
 def _runner_scratch_root() -> str:
-    """Per-run temp roots live on DISK, never the system temp dir: a full-suite run writes
-    gigabytes of tmp_path fixtures and /tmp is RAM-backed tmpfs on many Linux hosts. /var/tmp is
-    the FHS disk-backed temp root and is used because the alternatives fail tests that assume
-    the root's shape: under the Hermes home conftest relocates the basetemp; under a dot-dir
-    (~/.cache) the hidden-dir search tests see every fixture as hidden; anything longer than
-    the old /tmp root pushes AF_UNIX test sockets past sun_path.
+    """Per-run temp roots live on /dev/shm only while the I5/I6 guard is safe
+    (MemAvailable >= 2 GiB, /dev/shm >= 1 GiB free, swap use < 95%), else on DISK, never the
+    system temp dir: a full-suite run writes gigabytes of tmp_path fixtures and /tmp is
+    RAM-backed tmpfs on many Linux hosts. /var/tmp is the FHS disk-backed temp root and is
+    used because the alternatives fail tests that assume the root's shape: under the Hermes
+    home conftest relocates the basetemp; under a dot-dir (~/.cache) the hidden-dir search
+    tests see every fixture as hidden; anything longer than the old /tmp root pushes AF_UNIX
+    test sockets past sun_path.
 
     The name is per-USER because a fixed literal in a world-writable sticky dir belongs to
     whoever created it first: a root-owned root (a container or system-service run) makes every
     later makedirs/mkdtemp here fail with EPERM for every other user on the host, with no way
     back that does not need root. Keying by uid means no run is blocked by another's leftovers.
     """
-    name = "hermes-pytest" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
-    if os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
-        root = os.path.join(tempfile.gettempdir(), name)
-    else:
-        root = f"/var/tmp/{name}"  # no-tmp: ok — /var/tmp is disk-backed by FHS, never tmpfs
-    os.makedirs(root, exist_ok=True)
-    return root
+    return pi_governance.scratch_root()
 
 
 
 def _default_workers() -> int:
     """Every CPU on a CI runner; at most 8 locally, where several checkouts share one machine
-    (and each worker also waits for a slot in the shared pool: scripts/run_tests/slots.py)."""
-    cpus = os.cpu_count() or 4
-    return cpus if os.environ.get("CI") else min(cpus, 8)
+    (and each worker also waits for a slot in the shared pool: scripts/run_tests/slots.py);
+    at most 2 on a Pi host (D2 I4, scripts/pi_governance.py)."""
+    return pi_governance.default_workers()
+
+
+def _resolve_jobs(raw: str) -> int:
+    """Clamp an explicit ``-j``/``--jobs`` or ``HERMES_TEST_WORKERS`` on a Pi host (D2 I4);
+    prints the one clamp note when a value was reduced."""
+    jobs, note = pi_governance.resolve_jobs(int(raw))
+    if note:
+        print(note, file=sys.stderr, flush=True)
+    return jobs
+
+
+def _default_jobs() -> int:
+    """The ``-j`` default: ``HERMES_TEST_WORKERS`` or ``_default_workers()``, Pi-clamped."""
+    return _resolve_jobs(os.environ.get("HERMES_TEST_WORKERS") or str(_default_workers()))
 
 
 # Default test discovery roots.
@@ -726,7 +742,8 @@ def _run_one_file_once(
     # One root for each subprocess removes the shared directory that the race
     # needs. The parent deletes the root after the attempt.
     env = os.environ.copy()
-    temproot = tempfile.mkdtemp(prefix="r-", dir=_runner_scratch_root())
+    scratch_root = _runner_scratch_root()
+    temproot = tempfile.mkdtemp(prefix="r-", dir=scratch_root)
     env["PYTEST_DEBUG_TEMPROOT"] = temproot
     # Every tempfile.* call inside the test process lands in the same per-run root, so the
     # parent's cleanup of ``temproot`` removes them too instead of leaving them in /tmp.
@@ -735,7 +752,7 @@ def _run_one_file_once(
     env[slots.WORKER_SLOT_ENV] = "1"
 
     subproc_start = time.monotonic()
-    proc, pgid = start_pytest(file, pytest_args, repo_root, env, _runner_scratch_root())
+    proc, pgid = start_pytest(file, pytest_args, repo_root, env, scratch_root)
     with _ACTIVE_ATTEMPTS_LOCK:
         _ACTIVE_ATTEMPTS[temproot] = (proc, pgid)
 
@@ -1463,6 +1480,9 @@ def _dispatch_suite_work(
     on_done,
 ) -> None:
     """Execute *files* via pooled batches when ``--pooled`` is on, else per-file."""
+    scope = pi_governance.current_cgroup_scope()
+    if scope:  # I11: one line naming the slice/scope before the first pytest child
+        print(f"▶ test run cgroup scope: {scope}", flush=True)
     if getattr(args, "pooled", False) and len(files) > 1:
         if str(repo_root / "scripts") not in sys.path:
             sys.path.insert(0, str(repo_root / "scripts"))
@@ -1573,9 +1593,9 @@ def main() -> int:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("-j", "--jobs", type=int,
-                        default=int(os.environ.get("HERMES_TEST_WORKERS") or _default_workers()),
-                        help="Parallel workers (default: $HERMES_TEST_WORKERS, all CPUs on CI, <=8 locally, bounded by the shared worker-slot pool)")
+    parser.add_argument("-j", "--jobs", type=_resolve_jobs,
+                        default=_default_jobs(),
+                        help="Parallel workers (default: $HERMES_TEST_WORKERS, all CPUs on CI, <=8 locally, <=2 on a Pi host, bounded by the shared worker-slot pool; HERMES_TEST_JOBS_OVERRIDE=1 may raise the Pi ceiling on a quiet host)")
     parser.add_argument(
         "--paths",
         default=os.environ.get("HERMES_TEST_PATHS", ":".join(_DEFAULT_ROOTS)),

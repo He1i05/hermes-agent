@@ -12,6 +12,9 @@
 #     is belt-and-suspenders for anyone running pytest outside our
 #     conftest path — e.g. on a single file)
 #   * The checkout's test environment (via scripts/run-in-hermes-env when needed)
+#   * On a Pi host: pytest children run in hermes-tests.slice at Nice 15 (D2 I3) and the
+#     runner clamps -j to its Pi ceiling unless HERMES_TEST_JOBS_OVERRIDE=1 passes the
+#     host guard (D2 I4; scripts/pi_governance.py)
 #
 # Usage:
 #   scripts/run_tests.sh                            # full suite
@@ -36,6 +39,20 @@ set -euo pipefail
 # ── Locate repo root ────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# ── Pi test-children slice (D2 I3/I11) ──────────────────────────────────────
+# On a governed Pi host the whole test tree runs in hermes-tests.slice at Nice 15 so no
+# pytest child can outrank the gateway control plane. Re-execs itself once; every child
+# (activation, precompile, run_tests_parallel, pytest) inherits the scope. The slice unit is
+# installed by scripts/pi_governance_units.sh --apply. Skipped on CI, when already scoped,
+# or when the slice unit is absent (plain dev hosts stay unscoped).
+if [ -z "${CI:-}" ] && [ "${HERMES_TEST_SCOPED:-}" != "1" ] \
+    && command -v systemd-run >/dev/null 2>&1 \
+    && systemctl --user cat hermes-tests.slice >/dev/null 2>&1; then
+  export HERMES_TEST_SCOPED=1
+  exec systemd-run --user --scope --quiet --slice=hermes-tests.slice --nice=15 \
+    --unit "hermes-tests-$$" --collect -- bash "$SCRIPT_DIR/run_tests.sh" "$@"
+fi
 
 # ── Locate python ───────────────────────────────────────────────────────────
 # The suite runs under the checkout's isolated test environment (pm.testenv),
@@ -358,7 +375,7 @@ TEST_ENV=()
 for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_PATHS \
   HERMES_TEST_FILE_TIMEOUT HERMES_TEST_FILE_RETRIES HERMES_TEST_SLICE HERMES_TEST_FORKSERVER \
   HERMES_TEST_POOLED HERMES_TEST_BATCH_SIZE HERMES_TEST_SHUFFLE HERMES_TEST_POOLED_STRICT \
-  HERMES_TEST_WORKER_SLOT \
+  HERMES_TEST_WORKER_SLOT HERMES_TEST_JOBS_OVERRIDE HERMES_TEST_SCOPED \
   SSL_CERT_FILE SSL_CERT_DIR HERMES_GATEWAY_LOCK_DIR HERMES_E2E_REQUIRE_TUI CI GITHUB_ACTIONS \
   HERMES_E2E_WINDOWS_INSTALL HERMES_E2E_MACHINE_ROOT HERMES_E2E_PROFILES_ROOT HERMES_E2E_ARTIFACTS \
   HERMES_E2E_STRICT_ACCEPTANCE HERMES_E2E_UPGRADE_BASE HERMES_E2E_N1_REF \

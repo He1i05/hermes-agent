@@ -42,6 +42,10 @@ _SYSTEMD_SCOPE_PROBE_TTL_SECONDS = 60.0
 _SYSTEMD_RUN_NO_EXPAND = True
 _MIN_WORKER_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_WORKER_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
+# Every transient worker scope lands in the Pi-governance worker slice (D2 I2: CPUWeight=50,
+# CPUQuota=250%, aggregate MemoryMax=4096M once the root delegation is applied). systemd creates
+# an implicit empty slice when the unit file is absent, so non-governed hosts are unaffected.
+_WORKER_SLICE = "hermes-workers.slice"
 # RAM a single worker must leave for the rest of the machine: this much or 10%, whichever is
 # larger, but never more than half (small hosts).
 _HOST_MEMORY_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
@@ -141,6 +145,8 @@ def _worker_memory_max_bytes() -> int:
 def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: bool = True) -> list[str]:
     """``systemd-run --user --scope`` argv shared by the probe and real spawns.
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
+    ``--slice=hermes-workers.slice`` places every worker scope under the governed workers
+    slice (D2 I2/I11), never the gateway's own cgroup.
     No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
     ``--expand-environment=no`` keeps the command byte-identical (#132385).
     ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands)."""
@@ -148,6 +154,7 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: boo
     limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}"] if memory_max else []
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
+        f"--slice={_WORKER_SLICE}",
         "--property", "MemoryAccounting=yes", *limit,
         "--", *argv,
     ]

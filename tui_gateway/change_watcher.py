@@ -1056,8 +1056,6 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
         _process_watch_event(
             event, interval, sig_fn, payload_fn, diff_slot[0] if diff_slot else None, clock=clock,
         )
-    with contextlib.suppress(Exception):  # health: allow BLE001 -- a failed poll must never end the watcher thread
-        _push_approval_mode_changes()
 
 
 def _push_approval_mode_changes() -> None:
@@ -1073,6 +1071,23 @@ def _push_approval_mode_changes() -> None:
 
 
 _skin_watcher_started = False
+# D2 I8 (Pi4 host-governance contract): the watcher tick is 1.0 s, and the skin + approval-mode
+# passes (a stat/config read per served profile) run every second tick (2.0 s). Every other
+# signature watch, the room wake and _update_probe_backoff keep the 1.0 s tick.
+_CHANGE_WATCHER_TICK_SECONDS = 1.0
+_CHANGE_WATCHER_SKIN_EVERY = 2
+
+
+def _watcher_pass(pass_index: int) -> None:
+    """One change-watcher tick. Skin and approval polls run on every second pass."""
+    if pass_index % _CHANGE_WATCHER_SKIN_EVERY == 0:
+        with contextlib.suppress(Exception):  # health: allow BLE001 -- the next pass re-reads every skin signature
+            _broadcast_skin_if_changed()
+        with contextlib.suppress(Exception):  # health: allow BLE001 -- a failed poll must never end the watcher thread
+            _push_approval_mode_changes()
+    _broadcast_watched_changes()
+    with contextlib.suppress(Exception):  # health: allow BLE001 -- the driver's own idle poll still runs
+        _wake_room_drivers()
 
 
 def _ensure_skin_watcher() -> None:
@@ -1088,15 +1103,13 @@ def _ensure_skin_watcher() -> None:
     _note_skin_broadcast()  # seed the baseline so only a real change repaints
 
     def _loop() -> None:
+        pass_index = 0
         while True:
-            time.sleep(0.5)
-            # A failed skin pass or wake must never end this thread: every push (skin, sessions,
-            # groups...) runs on it.
-            with contextlib.suppress(Exception):  # health: allow BLE001 -- the next pass re-reads every skin signature
-                _broadcast_skin_if_changed()
-            _broadcast_watched_changes()
-            with contextlib.suppress(Exception):  # health: allow BLE001 -- the driver's own idle poll still runs
-                _wake_room_drivers()
+            time.sleep(_CHANGE_WATCHER_TICK_SECONDS)
+            pass_index += 1
+            # A failed skin pass, poll or wake must never end this thread: every push (skin,
+            # sessions, groups...) runs on it (each pass suppresses its own errors).
+            _watcher_pass(pass_index)
     threading.Thread(target=_loop, name="hermes-change-watcher", daemon=True).start()
 
 

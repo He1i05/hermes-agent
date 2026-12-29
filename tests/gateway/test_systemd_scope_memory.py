@@ -91,3 +91,13 @@ def test_scoped_command_is_preferred_oom_victim_and_always_runs(monkeypatch, tmp
     served = subprocess.run(server, capture_output=True, text=True, encoding="utf-8", timeout=120,
                             stdin=subprocess.DEVNULL, check=True, env={**os.environ, "PYTHONPATH": root})
     assert served.stdout.strip() == ("200" if "1000" in (score, inherited) else inherited)
+
+
+@pytest.mark.platforms("linux")
+def test_worker_scope_argv_places_the_child_in_the_workers_slice() -> None:
+    """Every gateway worker scope lands in hermes-workers.slice (D2 I2/I11), not the gateway cgroup."""
+    argv = systemd_scope._systemd_scope_argv("/usr/bin/systemd-run", "hermes-worker-t", "/bin/true")
+    assert "--slice=hermes-workers.slice" in argv, argv
+    assert argv.index("--slice=hermes-workers.slice") < argv.index("--")
+    assert argv[argv.index("--unit") + 1] == "hermes-worker-t"
+    assert "MemoryAccounting=yes" in argv
