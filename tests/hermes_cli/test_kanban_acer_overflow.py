@@ -1941,3 +1941,128 @@ def test_rollback_matrix(overflow_home, tmp_path, monkeypatch):
     assert acer.capacity_gate_reason(cfg_loose, acer.AcerAvailability(
         available=True, checked_at=1, expires_at=2, mem_avail_mb=1, load1=99.0, nproc=1,
         admission_lock_free=False, slice_present=False, bus_present=False)) == ""
+
+
+# ---------------------------------------------------------------------------
+# require_marker gate (config-gated opt-out of the ACER-ELIGIBLE marker)
+# ---------------------------------------------------------------------------
+
+
+def _scratch_card(body: str, assignee: str = "builder", **overrides):
+    card = {
+        "id": "t_x", "assignee": assignee, "workspace_kind": "scratch",
+        "workspace_path": None, "body": body,
+    }
+    card.update(overrides)
+    return card
+
+
+def test_require_marker_default_true_still_requires_marker(overflow_home):
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    default_cfg = acer.load_acer_overflow_config({"acer_overflow": _stage3_block()})
+    assert default_cfg.require_marker is True
+    explicit = acer.load_acer_overflow_config({
+        "acer_overflow": _stage3_block(require_marker=True)})
+    assert explicit.require_marker is True
+
+    for cfg in (default_cfg, explicit):
+        assert not acer.acer_overflow_eligible(_scratch_card("plain work\n"), cfg=cfg)
+        assert not acer.acer_overflow_eligible(
+            _scratch_card("acer-eligible: yes\n"), cfg=cfg)
+        assert acer.acer_overflow_eligible(_scratch_card(_marker_body()), cfg=cfg)
+
+    # strict bool: only a literal false turns the marker requirement off
+    for value in ("false", 0, 1, None, [], {}):
+        cfg = acer.load_acer_overflow_config({
+            "acer_overflow": _stage3_block(require_marker=value)})
+        assert cfg.require_marker is True, value
+
+    shipped = DEFAULT_CONFIG["kanban"]["acer_overflow"]
+    assert shipped["require_marker"] is True
+
+
+def test_require_marker_false_spills_unmarked_scratch_card(
+    overflow_home, tmp_path, all_assignees_spawnable, monkeypatch,
+):
+    _acer_profile(overflow_home, tmp_path)
+    _set_config(monkeypatch, _kanban(acer_overflow=_overflow_block(require_marker=True)))
+    _ok_memory(monkeypatch)
+    _seed_lan(overflow_home)
+    monkeypatch.setattr(acer.subprocess, "run", _fake_ssh())
+    spawns = _fake_default_spawn(monkeypatch)
+
+    cfg_false = acer.load_acer_overflow_config({"acer_overflow": _overflow_block(require_marker=False)})
+    assert cfg_false.require_marker is False
+    assert acer.acer_overflow_eligible(_scratch_card("plain work\n"), cfg=cfg_false)
+    assert acer.acer_overflow_eligible(_scratch_card("plain work\n", assignee="scout"), cfg=cfg_false)
+
+    with kbc.connect_closing() as conn:
+        for _ in range(4):
+            _running_task(conn, "alice")
+        tid = _make_ready(conn, "unmarked-scratch", body="plain work\n")
+
+        # Hot reload through the per-tick config read: default require_marker still blocks it.
+        res = kbd.dispatch_once(conn, **kbd.resolve_dispatch_caps())
+        assert res.acer_overflow_routed == [] and spawns == []
+        assert _events(conn, tid, "acer_overflow_spawn") == []
+        assert kb.get_task(conn, tid).status == "ready"
+
+        # Toggling the key in config (no restart) lets the unmarked scratch card spill.
+        _set_config(monkeypatch, _kanban(acer_overflow=_overflow_block(require_marker=False)))
+        res2 = kbd.dispatch_once(conn, **kbd.resolve_dispatch_caps())
+        assert res2.acer_overflow_routed == [tid]
+        assert _events(conn, tid, "acer_overflow_spawn")[0]["endpoint"] == "lan"
+        assert kb.get_task(conn, tid).status == "running"
+        assert len(spawns) == 1 and spawns[0][0] == tid
+
+
+def test_require_marker_false_still_enforces_other_gates(overflow_home):
+    cfg = acer.load_acer_overflow_config({
+        "acer_overflow": _stage3_block(require_marker=False)})
+    ws = str(kb.workspaces_root() / "t_x")
+    unmarked = _scratch_card("plain work\n")
+    assert acer.acer_overflow_eligible(unmarked, cfg=cfg)
+
+    # ACER-LOCAL: yes still forces Pi-local
+    assert not acer.acer_overflow_eligible(
+        _scratch_card("plain work\nACER-LOCAL: yes\n"), cfg=cfg)
+
+    # deny tokens still force Pi-local
+    for token in acer._DENY_TOKENS:
+        assert not acer.acer_overflow_eligible(
+            _scratch_card(f"plain work\nsee {token} for details\n"), cfg=cfg), token
+
+    # foreign ~/ or /home/juozas/ paths still force Pi-local
+    for foreign in (
+        "~/notes.txt", "/home/juozas/notes.txt", "~/.hermes/state/x",
+        "/home/juozas/.hermes/kanban/workspaces/other_task", "/home/juozas/other_dir/",
+    ):
+        assert not acer.acer_overflow_eligible(
+            _scratch_card(f"plain work\nuse {foreign}\n"), cfg=cfg), foreign
+    assert acer.acer_overflow_eligible(_scratch_card(f"plain work\nwork in {ws}\n"), cfg=cfg)
+    explicit = "/home/juozas/.hermes/kanban/workspaces/custom-dir"
+    assert acer.acer_overflow_eligible(
+        _scratch_card(f"plain work\nwork in {explicit}\n", workspace_path=explicit), cfg=cfg)
+
+    # non-scratch workspaces still stay on the Pi
+    for kind in ("dir", "worktree", None, "", "scratch2"):
+        assert not acer.acer_overflow_eligible(
+            _scratch_card("plain work\n", workspace_kind=kind), cfg=cfg), kind
+
+    # disallowed roles still stay on the Pi, even if listed in roles config
+    for bad_assignee in ("wiki-keeper", "reviewer", "default", "researcher", "acer-worker", "Builder"):
+        assert not acer.acer_overflow_eligible(
+            _scratch_card("plain work\n", assignee=bad_assignee), cfg=cfg), bad_assignee
+    clamped = acer.load_acer_overflow_config({"acer_overflow": _stage3_block(
+        require_marker=False, roles=["reviewer", "wiki-keeper", "builder", "other"])})
+    assert clamped.roles == ("builder",)
+    assert not acer.acer_overflow_eligible(
+        _scratch_card("plain work\n", assignee="reviewer"), cfg=clamped)
+    narrow = acer.load_acer_overflow_config({"acer_overflow": _stage3_block(
+        require_marker=False, roles=["builder"])})
+    assert not acer.acer_overflow_eligible(
+        _scratch_card("plain work\n", assignee="scout"), cfg=narrow)
+
+    # a missing body is still not eligible (the skip covers only the marker line check)
+    assert not acer.acer_overflow_eligible(_scratch_card(None), cfg=cfg)

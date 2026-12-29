@@ -3,9 +3,10 @@
 Default OFF: with ``kanban.acer_overflow.enabled`` absent or false every dispatcher tick, cap,
 spawn and worker policy is byte-identical to v1.0.8 — no probe, no lease, no
 ``acer_overflow_*`` event.  When the operator enables it, eligible ``builder``/``scout``
-scratch cards (opt-in marker, no Pi-local deny token or foreign home path) stay on the Pi while
-local capacity exists (``pi_first``) and spill onto the Acer only when the Pi base cap or the
-assignee's local per-profile cap is full.  The Acer is probed over an ordered endpoint list
+scratch cards (opt-in marker unless ``require_marker`` is false, no Pi-local deny token or
+foreign home path) stay on the Pi while local capacity exists (``pi_first``) and spill onto the
+Acer only when the Pi base cap or the assignee's local per-profile cap is full.  The Acer is
+probed over an ordered endpoint list
 (``lan`` then ``tunnel``), gated on its own capacity sample and the exclusive admission lock,
 and the worker's terminal policy is replaced wholesale by the validated ``acer-worker`` SSH
 scope pinned to the endpoint that answered.
@@ -103,6 +104,9 @@ class AcerOverflowConfig:
     min_mem_available_mb: int = 1024
     ssh_profile: str = _DEFAULT_SSH_PROFILE
     state_file: str = _DEFAULT_STATE_FILE
+    # Safe default-deny: a card needs the explicit ``ACER-ELIGIBLE: yes`` line.  ``false`` skips
+    # ONLY that marker check; every other eligibility invariant still applies.
+    require_marker: bool = True
     # --- Stage 4 (design §5) ---
     pi_first: bool = True
     endpoint_order: tuple[str, ...] = _DEFAULT_ENDPOINT_ORDER
@@ -216,6 +220,7 @@ def load_acer_overflow_config(kanban_cfg: Optional[Mapping[str, Any]] = None) ->
         min_mem_available_mb=_clamped_int(raw.get("min_mem_available_mb"), 1024, 0, 1_000_000),
         ssh_profile=_non_empty_str(raw.get("ssh_profile"), _DEFAULT_SSH_PROFILE),
         state_file=_non_empty_str(raw.get("state_file"), _DEFAULT_STATE_FILE),
+        require_marker=_strict_bool(raw.get("require_marker"), True),
         pi_first=_strict_bool(raw.get("pi_first"), True),
         endpoint_order=_parse_endpoint_order(raw.get("endpoint_order"), lan_host),
         lan_host=lan_host,
@@ -283,7 +288,9 @@ def acer_overflow_eligible(task: Any, *, cfg: AcerOverflowConfig, board: Optiona
     body = _task_field(task, "body")
     if not isinstance(body, str):
         return False
-    if not _body_has_eligible_marker(body):
+    # ``require_marker: false`` skips this one check only; the role, workspace, ACER-LOCAL,
+    # deny-token and foreign-home-path gates below still apply unconditionally.
+    if cfg.require_marker and not _body_has_eligible_marker(body):
         return False
     if body_has_local_marker(body):
         return False

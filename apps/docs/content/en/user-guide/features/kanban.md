@@ -1174,6 +1174,7 @@ before the local cap is compared.
 |------------|---------|--------------|
 | `kanban.acer_overflow.enabled` | `false` | Master switch **and rollback switch**. `false`/absent reproduces the no-feature behaviour exactly (no probe, no lease, no extra slot, no `acer_overflow_*` event, byte-identical worker policy). |
 | `kanban.acer_overflow.roles` | `["builder", "scout"]` | Assignees eligible for overflow. Hard-clamped to `builder` and `scout`; `wiki-keeper` and every other assignee are never routed or overridden, even if listed here. |
+| `kanban.acer_overflow.require_marker` | `true` | Require the exact line `ACER-ELIGIBLE: yes` in the card body. Strict bool: only a literal `false` lets an unmarked eligible card spill. `false` skips **only** that marker check — the `roles` allowlist (`builder`/`scout`), `workspace_kind == "scratch"`, the `ACER-LOCAL: yes` opt-out, the deny tokens, and the foreign `~/` / `/home/juozas/` path check are never disabled, and `enabled` still gates everything. |
 | `kanban.acer_overflow.global_slots` | `1` (clamped `0..2`) | Extra board-wide slots. The effective extra global is `min(global_slots, routed_limit)`. |
 | `kanban.acer_overflow.per_profile_slots` | `1` (clamped `0..1`) | Routed cards allowed per eligible assignee (not Pi-local headroom). |
 | `kanban.acer_overflow.max_concurrent_acer_cards` | `1` (clamped `0..2`) | Routed cards allowed at once, counted from running tasks holding an `acer_overflow_spawn` event for their current run. Clamped by `routed_limit`: `min(max_concurrent_acer_cards, 1 if admission_lock else 2, 2 if acer_ssh_slice else 1)`, so 2 requires both `acer_ssh_slice: true` and `admission_lock: false`. |
@@ -1214,6 +1215,7 @@ kanban:
     min_mem_available_mb: 1024
     ssh_profile: acer-worker
     state_file: ~/.hermes/state/acer-overflow/availability.json
+    require_marker: true
     pi_first: true
     endpoint_order: [lan, tunnel]
     lan_host: 192.168.8.231
@@ -1233,8 +1235,9 @@ kanban:
 
 **Eligibility is default-deny and opt-in.** A card is routed only when, at claim time, all of
 these hold: its assignee is in `roles`; its workspace is `scratch`; the body carries the exact
-line `ACER-ELIGIBLE: yes`; the body has no `ACER-LOCAL: yes` line; the body matches none of the
-deny tokens (`~/knowledge/wiki`, `/home/juozas/knowledge/wiki`, `~/.hermes/scripts`,
+line `ACER-ELIGIBLE: yes` (when `require_marker` is `true`, the default — `require_marker: false`
+skips only this one check and never the others); the body has no `ACER-LOCAL: yes` line; the body
+matches none of the deny tokens (`~/knowledge/wiki`, `/home/juozas/knowledge/wiki`, `~/.hermes/scripts`,
 `/home/juozas/.hermes/scripts`, `~/.hermes/config.yaml`, `~/.hermes/profiles/`,
 `~/.hermes/hermes-agent`, `systemctl`, `systemd`, `loginctl`, `journalctl`, `acer-run`,
 `acer-hermes`, `/srv/hermes-work`, `wiki_index`, `knowledge_intake`, `wiki-keeper`, `~/.ssh/`);

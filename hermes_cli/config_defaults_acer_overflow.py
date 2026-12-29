@@ -30,6 +30,9 @@ ACER_OVERFLOW_DEFAULTS: dict[str, Any] = {
     # Single source of the Acer SSH settings (host/port/user/key/remote root).
     "ssh_profile": "acer-worker",
     "state_file": "~/.hermes/state/acer-overflow/availability.json",
+    # Require the body's explicit ``ACER-ELIGIBLE: yes`` line. Strict bool: only a literal
+    # false lets an unmarked scratch card spill; every other eligibility gate still applies.
+    "require_marker": True,
     # --- Stage 4 (design §5) ---
     # Pi-first spill: route only when Pi base capacity or the assignee's local cap is full.
     # Strict bool: only a literal false restores the Stage 3 eager routing.
