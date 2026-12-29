@@ -8,13 +8,22 @@ refuses any unknown operation. Handlers take the store holder and the transactio
 
 import copy
 import json
+import logging
+import random
+import sqlite3
+import time
 from typing import Any
 
 from persistence.authority.vocabulary import admission_fingerprint
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, StoreContention
 from persistence.workers.vocabulary import (
     RECEIPT_ANNOTATION_PAGE_BYTES, RECEIPT_PAYLOAD_MAX_BYTES, RECEIPT_RESULT_MAX_BYTES, WORKER_MESSAGE_FIELDS,
     row_annotations)
+from storage_errors import is_sqlite_lock_error
+
+from .._state.write import WriterMutexTimeout
+
+logger = logging.getLogger("hermes_state")
 
 # A long receipt's per-row annotations are served in pages (``receipt.annotations``) instead of inline
 # over the worker wire. The receipt itself always stores the whole result, so an exact replay by
@@ -276,6 +285,32 @@ def mutate_worker_execution(holder, *, epoch, execution_id, session_id, generati
                                 payload=payload, handlers=handlers)
 
 
+# A receipt write waits out the in-process writer mutex on its own patience budget; a long
+# maintenance pass (chunked prune) or another heavy writer can hold it past that. Retry only the
+# transient contention classes — never a refusal, disk error, corruption or handler failure — with
+# bounded exponential backoff and jitter, so a worker turn survives a long writer pass while a
+# genuinely wedged store still fails after a bounded number of attempts.
+_RECEIPT_CONTENTION_ATTEMPTS = 4
+_RECEIPT_CONTENTION_BACKOFF_S = 0.25
+_RECEIPT_CONTENTION_BACKOFF_MAX_S = 2.0
+_RECEIPT_CONTENTION_JITTER = 0.5
+
+
+def _is_receipt_contention(exc: BaseException) -> bool:
+    """True only for transient writer-mutex / store lock contention on a receipt write."""
+    if isinstance(exc, (StoreContention, WriterMutexTimeout)):
+        return True
+    if isinstance(exc, AuthorityRefusal):
+        return False
+    return isinstance(exc, sqlite3.Error) and is_sqlite_lock_error(exc)
+
+
+def _receipt_contention_backoff(attempt: int) -> float:
+    """Bounded exponential backoff with jitter after failed retry *attempt* (1-based)."""
+    base = min(_RECEIPT_CONTENTION_BACKOFF_MAX_S, _RECEIPT_CONTENTION_BACKOFF_S * (2 ** (attempt - 1)))
+    return base * (1.0 + random.uniform(-_RECEIPT_CONTENTION_JITTER, _RECEIPT_CONTENTION_JITTER))
+
+
 def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation, sequence,
                          operation, payload, handlers):
     """The one worker receipt transaction every ``worker.persist`` family shares.
@@ -351,4 +386,17 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
             # this exact receipt after handoff until admission settlement clears it.
             compact_terminal_receipts(conn, execution_id, keep_detached_reservation=True)
         return result
-    return holder._execute_write(write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+    for attempt in range(1, _RECEIPT_CONTENTION_ATTEMPTS + 1):
+        try:
+            return holder._execute_write(write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+        except Exception as exc:
+            if attempt >= _RECEIPT_CONTENTION_ATTEMPTS or not _is_receipt_contention(exc):
+                raise
+            delay = _receipt_contention_backoff(attempt)
+            logger.warning(
+                "worker receipt %s sequence %s contended on the store writer (%s); "
+                "retrying in %.2fs (attempt %d/%d)",
+                operation, sequence, type(exc).__name__, delay, attempt + 1, _RECEIPT_CONTENTION_ATTEMPTS,
+            )
+            time.sleep(delay)
+    raise AssertionError("receipt contention retry loop exited without returning or raising")

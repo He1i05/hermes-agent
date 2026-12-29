@@ -59,7 +59,16 @@ _SQL_IN_CHUNK = 900
 # (tens of milliseconds instead of minutes on multi-GB stores) so turn-lease refreshes, heartbeats,
 # and live session turns interleave without hitting SQLITE_BUSY / WriterMutexTimeout.
 logger = logging.getLogger("hermes_state")
-_PRUNE_TX_BATCH = 200
+_PRUNE_TX_BATCH = 75
+# Brief pause after every prune transaction: a loop that immediately re-acquires the in-process writer
+# mutex can barge ahead of a waiter (apply_worker_receipt, gateway admission) and starve it past its
+# patience. Yielding between batches lets that waiter take its turn.
+_PRUNE_BATCH_YIELD_S = 0.01
+
+
+def _yield_between_prune_batches() -> None:
+    """Pause between prune transactions so a queued writer can acquire the writer mutex."""
+    time.sleep(_PRUNE_BATCH_YIELD_S)
 
 
 def _group_lineage_batches(
@@ -399,7 +408,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                 # Phase 2: commit each batch in its own short write transaction so concurrent writers
                 # (turn-lease refreshes, heartbeats, active turns) interleave between batches.
                 try:
-                    for batch in batches:
+                    for index, batch in enumerate(batches):
                         def _do_batch(conn, _batch=batch):
                             # Re-verify the prune predicate inside the write transaction so a session
                             # pinned, reopened, or updated since the read scan is never deleted.
@@ -425,6 +434,8 @@ class SQLiteSessionMaintenance(SessionPortability):
                                 conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
                             return retired
                         removed_ids.extend(holder._execute_write(_do_batch))
+                        if index + 1 < len(batches):
+                            _yield_between_prune_batches()
                 except sqlite3.OperationalError as exc:
                     if not removed_ids or not is_sqlite_lock_error(exc):
                         raise
@@ -457,7 +468,8 @@ class SQLiteSessionMaintenance(SessionPortability):
                 parents = _continuation_parents(rconn, candidate_ids)
                 conversations = _local_conversations(rconn)[0] if candidate_ids else {}
             try:
-                for batch in _group_lineage_batches(candidate_ids, conversations, parents=parents):
+                ghost_batches = _group_lineage_batches(candidate_ids, conversations, parents=parents)
+                for index, batch in enumerate(ghost_batches):
                     def _do_batch(conn, _batch=batch):
                         still_empty = _select_matching_ids(
                             conn, _batch,
@@ -478,6 +490,8 @@ class SQLiteSessionMaintenance(SessionPortability):
                             conn.execute(f"DELETE FROM sessions WHERE id IN ({cph})", chunk)
                         return retired
                     removed_ids.extend(holder._execute_write(_do_batch))
+                    if index + 1 < len(ghost_batches):
+                        _yield_between_prune_batches()
             except sqlite3.OperationalError as exc:
                 if not removed_ids or not is_sqlite_lock_error(exc):
                     raise
@@ -511,7 +525,8 @@ class SQLiteSessionMaintenance(SessionPortability):
                 parents = _continuation_parents(rconn, candidate_ids)
                 conversations = _local_conversations(rconn)[0] if candidate_ids else {}
             try:
-                for batch in _group_lineage_batches(candidate_ids, conversations, parents=parents):
+                stale_batches = _group_lineage_batches(candidate_ids, conversations, parents=parents)
+                for index, batch in enumerate(stale_batches):
                     def _do_batch(conn, _batch=batch):
                         still_stale = _select_matching_ids(
                             conn, _batch,
@@ -533,6 +548,8 @@ class SQLiteSessionMaintenance(SessionPortability):
                             conn.execute(f"DELETE FROM sessions WHERE id IN ({cph})", chunk)
                         return retired
                     removed_ids.extend(holder._execute_write(_do_batch))
+                    if index + 1 < len(stale_batches):
+                        _yield_between_prune_batches()
             except sqlite3.OperationalError as exc:
                 if not removed_ids or not is_sqlite_lock_error(exc):
                     raise

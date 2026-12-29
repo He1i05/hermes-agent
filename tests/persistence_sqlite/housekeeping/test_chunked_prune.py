@@ -321,3 +321,114 @@ def test_partial_prune_preserves_primary_error_when_cleanup_fails(
     assert not (directory / "a.jsonl").exists()
     assert (directory / "b.jsonl").exists()
     assert "database is locked" in caplog.text
+
+
+# A batch's transaction time scales with its row count (5 ms per deleted session): the old
+# 200-row batch (~1.0 s) outlasts the 0.6 s writer patience; a 75-row batch (~0.375 s) plus the
+# between-batch yield does not.
+_PRUNE_TEST_ROWS = 300
+_PRUNE_TEST_PER_ROW_S = 0.005
+_PRUNE_TEST_WRITER_PATIENCE_S = 0.6
+
+
+def _slow_prune_batches(monkeypatch):
+    """Make each prune transaction hold the writer mutex for its row count; record batch sizes."""
+    real_retire = maint_mod.retire_prunable
+    batch_sizes: list[int] = []
+    first_batch_started = threading.Event()
+
+    def slow_retire(conn, ids, **kwargs):
+        batch_sizes.append(len(ids))
+        if len(batch_sizes) == 1:
+            first_batch_started.set()
+        time.sleep(_PRUNE_TEST_PER_ROW_S * len(ids))  # health: allow HX013 -- the long-held prune transaction IS the behavior under test
+        return real_retire(conn, ids, **kwargs)
+
+    monkeypatch.setattr(maint_mod, "retire_prunable", slow_retire)
+    return batch_sizes, first_batch_started
+
+
+def _start_prune(store, tmp_path, first_batch_started):
+    outcome, errors = [], []
+
+    def run():
+        try:
+            outcome.append(store.maintenance.prune_sessions(older_than_days=30, media_root=str(tmp_path)))
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert first_batch_started.wait(timeout=10.0), "prune never entered its first batch"
+    return thread, outcome, errors
+
+
+def _old_rows(count: int) -> list[dict]:
+    old = time.time() - 120 * 86400
+    return [_old_session(f"old-{i:04d}", started_at=old + i, ended_at=old + i + 1) for i in range(count)]
+
+
+def test_prune_sessions_yields_to_a_contending_writer_between_bounded_batches(
+        backend, scope_a, tmp_path, monkeypatch):
+    store = backend.open(scope_a)
+    holder = store.holder()
+    now = time.time()
+    old = time.time() - 120 * 86400
+    eligible = _old_rows(_PRUNE_TEST_ROWS)
+    recent = _old_session("recent-ended", started_at=now - 100, ended_at=now - 10)
+    open_row = dict(_old_session("still-open", started_at=now - 100, ended_at=now - 10),
+                    ended_at=None, end_reason=None)
+    pinned = dict(_old_session("pinned-old", started_at=old, ended_at=old + 1), pinned=True)
+    assert store.maintenance.import_sessions(eligible + [recent, open_row, pinned]).imported == len(eligible) + 3
+
+    monkeypatch.setattr(type(holder), "_WRITE_PATIENCE_S", _PRUNE_TEST_WRITER_PATIENCE_S)
+    batch_sizes, first_batch_started = _slow_prune_batches(monkeypatch)
+    prune_thread, outcome, errors = _start_prune(store, tmp_path, first_batch_started)
+    try:
+        # A plain store writer (no receipt retry) contends for the writer mutex and must succeed
+        # during a between-batch yield, within its own patience, as gateway admission's write does.
+        store.maintenance.register_backend_heartbeat(
+            backend_id="gateway-contender", pid=4321, started_at=now, last_heartbeat=now,
+            profile="default", host="h")
+    finally:
+        prune_thread.join(timeout=30.0)
+
+    assert not prune_thread.is_alive()
+    assert not errors, errors
+    assert len(outcome) == 1 and outcome[0].count == len(eligible)
+    assert batch_sizes and max(batch_sizes) <= 100, batch_sizes
+    assert len(batch_sizes) >= 3 and sum(batch_sizes) == len(eligible), batch_sizes
+    with holder._read_ctx() as conn:
+        remaining = {row[0] for row in conn.execute("SELECT id FROM sessions")}
+        assert remaining == {"recent-ended", "still-open", "pinned-old"}, remaining
+        assert conn.execute("SELECT COUNT(*) FROM messages WHERE session_id LIKE 'old-%'").fetchone()[0] == 0
+        assert conn.execute("SELECT 1 FROM gateway_heartbeats WHERE backend_id='gateway-contender'").fetchone()
+
+
+def test_worker_receipt_succeeds_during_a_long_prune(backend, scope_a, tmp_path, monkeypatch):
+    from persistence.sqlite.workers._receipt import mutate_worker_execution
+    from tests.persistence_sqlite.workers._support import ident, seed_store
+
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    holder = store.holder()
+    eligible = _old_rows(_PRUNE_TEST_ROWS)
+    assert store.maintenance.import_sessions(eligible).imported == len(eligible)
+
+    monkeypatch.setattr(holder, "_TRANSCRIPT_WRITE_PATIENCE_S", _PRUNE_TEST_WRITER_PATIENCE_S)
+    batch_sizes, first_batch_started = _slow_prune_batches(monkeypatch)
+    prune_thread, outcome, errors = _start_prune(store, tmp_path, first_batch_started)
+    try:
+        result = mutate_worker_execution(
+            holder, **ident(epoch, 1), operation="transcript.append",
+            payload={"messages": [{"role": "user", "content": "receipt during prune"}]})
+    finally:
+        prune_thread.join(timeout=30.0)
+
+    assert not prune_thread.is_alive()
+    assert not errors, errors
+    assert result["count"] == 1
+    assert len(outcome) == 1 and outcome[0].count == len(eligible)
+    assert batch_sizes and max(batch_sizes) <= 100 and sum(batch_sizes) == len(eligible), batch_sizes
+    transcript = store.messages.read_transcript(ident(epoch, 1)["session_id"])
+    assert [row.content for row in transcript] == ["receipt during prune"]
