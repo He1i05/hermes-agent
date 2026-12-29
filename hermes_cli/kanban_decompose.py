@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -310,6 +310,7 @@ class DecomposeOutcome:
     fanout: bool = False
     child_ids: list[str] | None = None
     new_title: Optional[str] = None
+    repairs: list[str] = field(default_factory=list)
 
 
 def _profile_author() -> str:
@@ -428,19 +429,169 @@ def _apply_single(task: kb.Task, parsed: dict, routing: _Routing, author: str) -
     return DecomposeOutcome(task.id, True, "single task (no fanout)", fanout=False, new_title=title_val)
 
 
+_REVIEWER_PROFILE = "reviewer"
+
+# A review/verify/qa/land child judges another sibling's output, so it must
+# wait for that sibling instead of running beside it (incident t_bdaf11fc).
+_REVIEW_TITLE_RE = re.compile(
+    r"(?:\b(?:review|verify|verification|qa|validate|validation|audit)\b)"
+    r"|(?:\bland(?:ing)?\s+(?:the\s+)?(?:pr|fix|change|changes|patch|it|work|branch|commit)\b)",
+    re.IGNORECASE,
+)
+_IMPLEMENT_TITLE_RE = re.compile(
+    r"\b(?:implement|add|build|create|fix|refactor|write|update|patch|edit|modify|"
+    r"migrate|remove|delete|rename|replace|extend|wire|introduce|support|harden|document)\b",
+    re.IGNORECASE,
+)
+_REVIEW_BODY_RE = re.compile(
+    r"\b(?:code review|review the (?:diff|change|changes|pr|patch|work|implementation)|"
+    r"verify the (?:change|changes|fix|implementation|work|diff|patch|output|result)|"
+    r"verification (?:pass|step)|qa (?:pass|check)|"
+    r"kanban_request_review|kanban_request_changes)\b",
+    re.IGNORECASE,
+)
+
+# A child whose body says it edits the Hermes repo must run in its own
+# worktree; read-only children are left on the root's kind.
+_READ_ONLY_RE = re.compile(
+    r"\b(?:read[- ]only|"
+    r"do not (?:edit|modify|change) (?:any |the )?(?:files?|code|repo(?:sitory)?)|"
+    r"don't (?:edit|modify|change) (?:any |the )?(?:files?|code|repo(?:sitory)?)|"
+    r"no (?:edits?|changes?|code changes?)|"
+    r"report[- ]only|inspect[- ]only|analysis[- ]only|"
+    r"without (?:editing|modifying|changing))\b",
+    re.IGNORECASE,
+)
+_EDIT_INTENT_RE = re.compile(
+    r"\b(?:edit|modify|patch|fix|implement|refactor|add|change|update|create|write|"
+    r"commit|apply|rewrite|extend|remove|delete|rename|bump|land)\b",
+    re.IGNORECASE,
+)
+_REPO_TARGET_RE = re.compile(
+    r"(?:hermes[-_ ]agent|hermes_cli|hermes_constants|hermes_platform|tui_gateway|"
+    r"\b(?:tools|agent|gateway|tests|scripts|skills|cron|plugins|docs|apps|evals)/|"
+    r"\.(?:py|ts|tsx|js|mjs|json|ya?ml|toml|md|sh|sql)\b|"
+    r"\b(?:repo(?:sitory)?|codebase|checkout|worktree|source files?|test files?)\b)",
+    re.IGNORECASE,
+)
+_STRONG_REPO_WORK_RE = re.compile(
+    r"(?:git\s+-C[^\n]*worktree\s+add|git\s+(?:commit|checkout|rebase|merge)|"
+    r"\bcarry/[a-z0-9]|\.worktrees/|hermes-agent/)",
+    re.IGNORECASE,
+)
+
+
+def _is_review_child(title: str, body: str) -> bool:
+    """True when the child judges/reviews/verifies/lands another child's work.
+
+    The title is authoritative — an implement child's body mentioning "verify"
+    in its acceptance criteria is still an implement child. The body is read
+    only when the title carries neither a review nor an implement verb.
+    """
+    if _REVIEW_TITLE_RE.search(title):
+        return True
+    if _IMPLEMENT_TITLE_RE.search(title):
+        return False
+    return bool(_REVIEW_BODY_RE.search(body))
+
+
+def _edits_hermes_repo(title: str, body: str) -> bool:
+    """True when the child's text says it edits files in the Hermes repo."""
+    text = f"{title}\n{body}"
+    if _READ_ONLY_RE.search(text):
+        return False
+    if _STRONG_REPO_WORK_RE.search(text):
+        return True
+    return bool(_EDIT_INTENT_RE.search(text) and _REPO_TARGET_RE.search(text))
+
+
+def _child_parent_indices(idx: int, entry: dict, total: int) -> tuple[list[int], Optional[str]]:
+    """Validated, de-duplicated parent indices for ``tasks[idx]``.
+
+    Returns a reason instead of swallowing a bad edge: a graph with a missing
+    dependency is exactly the broken fan-out this validation exists to stop.
+    """
+    raw = entry.get("parents")
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list):
+        return [], f"tasks[{idx}].parents must be a list"
+    parents: list[int] = []
+    for p in raw:
+        if isinstance(p, bool) or not isinstance(p, int) or not 0 <= p < total:
+            return [], (
+                f"tasks[{idx}].parents references out-of-range index {p!r} "
+                f"(tasks has {total} entries)"
+            )
+        if p == idx:
+            return [], f"tasks[{idx}].parents lists itself"
+        if p not in parents:
+            parents.append(p)
+    return parents, None
+
+
+def _record_repair(repairs: list[str], task_id: str, idx: int, message: str) -> None:
+    note = f"tasks[{idx}]: {message}"
+    repairs.append(note)
+    logger.info("decompose: task %s repair %s", task_id, note)
+
+
 def _clean_children(
-    task_id: str, raw_tasks: list, routing: _Routing, *, worktree_anchor: Optional[str] = None,
+    task_id: str, raw_tasks: list, routing: _Routing, *,
+    worktree_anchor: Optional[str] = None,
+    repairs: Optional[list[str]] = None,
 ) -> tuple[list[dict], str]:
     """Validate/normalise the LLM's ``tasks`` list; ``(children, "")`` or ``([], reason)``.
-    Unknown assignees route to the default; never assignee=None."""
-    children: list[dict] = []
+
+    Deterministic post-validation of rules the prompt states but the model does
+    not reliably obey (incident t_bdaf11fc): a review/verify child waits on an
+    implementing sibling, a repo-editing child runs in a worktree, a review
+    child belongs to the ``reviewer`` profile when one exists, and an index the
+    graph cannot resolve rejects the fan-out instead of being silently dropped.
+    Every repair is appended to *repairs* and logged. Unknown assignees route
+    to the default; never assignee=None.
+    """
+    repairs = repairs if repairs is not None else []
+    total = len(raw_tasks)
+    entries: list[dict] = []
     for idx, entry in enumerate(raw_tasks):
         if not isinstance(entry, dict):
             return [], f"tasks[{idx}] is not an object"
         title = entry.get("title")
         if not isinstance(title, str) or not title.strip():
             return [], f"tasks[{idx}].title is missing or empty"
+        parents, err = _child_parent_indices(idx, entry, total)
+        if err:
+            logger.warning("decompose: task %s rejected: %s", task_id, err)
+            return [], err
         body = entry.get("body")
+        body_txt = body.strip() if isinstance(body, str) else ""
+        title_txt = title.strip()
+        entries.append({
+            "entry": entry,
+            "title": title_txt,
+            "body": body_txt,
+            "parents": parents,
+            "is_review": _is_review_child(title_txt, body_txt),
+        })
+
+    children: list[dict] = []
+    for idx, item in enumerate(entries):
+        entry = item["entry"]
+        title = item["title"][:200]
+        body = item["body"]
+        parents = list(item["parents"])
+        is_review = item["is_review"]
+        if is_review:
+            implement_siblings = [
+                j for j, other in enumerate(entries) if j != idx and not other["is_review"]
+            ]
+            if implement_siblings and not any(p in implement_siblings for p in parents):
+                parents = sorted(set(parents) | set(implement_siblings))
+                _record_repair(
+                    repairs, task_id, idx,
+                    f"review task had no implementing parent — inferred parents {parents}",
+                )
         assignee = entry.get("assignee")
         chosen = _normalize_assignee_choice(
             assignee, default_assignee=routing.default_assignee, valid_names=routing.valid_names,
@@ -451,9 +602,12 @@ def _clean_children(
                 "routing to default_assignee %r",
                 task_id, idx, assignee, routing.default_assignee,
             )
-        parents = entry.get("parents") or []
-        if not isinstance(parents, list):
-            parents = []
+        if is_review and _REVIEWER_PROFILE in routing.valid_names and chosen != _REVIEWER_PROFILE:
+            _record_repair(
+                repairs, task_id, idx,
+                f"review task reassigned from {chosen!r} to {_REVIEWER_PROFILE!r}",
+            )
+            chosen = _REVIEWER_PROFILE
         # Workspace overrides: the LLM may ask for a per-child worktree so
         # siblings never share a checkout. Anything unrecognised is dropped and
         # the child inherits the root's kind.
@@ -464,12 +618,26 @@ def _clean_children(
         ws_path = ws_path.strip() if isinstance(ws_path, str) and ws_path.strip() else None
         if ws_kind == "dir" and not ws_path:  # a dir child with no path is unusable
             ws_kind = None
+        inferred_worktree = False
+        if _edits_hermes_repo(title, body) and ws_kind != "worktree":
+            _record_repair(
+                repairs, task_id, idx,
+                f"repo-editing task workspace_kind {ws_kind!r} -> 'worktree'",
+            )
+            ws_kind = "worktree"
+            ws_path = None
+            inferred_worktree = True
         if ws_kind == "worktree":
             # Never trust an LLM path here: the child id does not exist yet, and
             # dispatch only materialises a worktree it can resolve. Anchor on the
             # repo root so dispatch provisions <repo>/.worktrees/<child-id>.
             if worktree_anchor:
                 ws_path = worktree_anchor
+            elif inferred_worktree:
+                # A repo-editing child keeps its kind even when the anchor is
+                # unknown: the rule is deterministic, and the body names the
+                # worktree mechanism dispatch or the worker can resolve.
+                ws_path = None
             else:
                 logger.warning(
                     "decompose: task %s child %d asked for a worktree but no repo "
@@ -479,11 +647,10 @@ def _clean_children(
                 ws_kind = None
                 ws_path = None
         child = {
-            "title": title.strip()[:200],
-            "body": body.strip() if isinstance(body, str) else "",
+            "title": title,
+            "body": body,
             "assignee": chosen,
-            # Drop non-int, out-of-range and self parent indices.
-            "parents": [p for p in parents if isinstance(p, int) and 0 <= p < len(raw_tasks) and p != idx],
+            "parents": parents,
         }
         if ws_kind:
             child["workspace_kind"] = ws_kind
@@ -500,11 +667,12 @@ def _apply_fanout(
     raw_tasks = parsed.get("tasks") or []
     if not isinstance(raw_tasks, list) or not raw_tasks:
         return DecomposeOutcome(task_id, False, "decomposer returned fanout=true with empty tasks list")
+    repairs: list[str] = []
     children, reason = _clean_children(
-        task_id, raw_tasks, routing, worktree_anchor=_worktree_anchor(root_task),
+        task_id, raw_tasks, routing, worktree_anchor=_worktree_anchor(root_task), repairs=repairs,
     )
     if reason:
-        return DecomposeOutcome(task_id, False, reason)
+        return DecomposeOutcome(task_id, False, reason, repairs=repairs)
     try:
         with kbc.connect_closing() as conn:
             child_ids = decompose_triage_task(
@@ -521,9 +689,10 @@ def _apply_fanout(
         logger.exception("decompose: DB error on task %s", task_id)
         return DecomposeOutcome(task_id, False, f"DB error: {type(exc).__name__}")
     if child_ids is None:
-        return DecomposeOutcome(task_id, False, "task already decomposed or moved out of triage")
+        return DecomposeOutcome(task_id, False, "task already decomposed or moved out of triage", repairs=repairs)
     return DecomposeOutcome(
-        task_id, True, f"decomposed into {len(child_ids)} children", fanout=True, child_ids=child_ids,
+        task_id, True, f"decomposed into {len(child_ids)} children", fanout=True,
+        child_ids=child_ids, repairs=repairs,
     )
 
 

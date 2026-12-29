@@ -477,3 +477,203 @@ def test_deploy_tree_state_reports_unknown_without_a_checkout(kanban_home):
     state = decomp._deploy_tree_state()
     assert state.startswith("Deploy checkout:")
     assert "state unknown" in state
+
+
+def _routing(names: list[str], *, default_assignee: str = "builder") -> decomp._Routing:
+    roster = [{"name": n, "description": f"desc for {n}", "has_description": True} for n in names]
+    return decomp._Routing(
+        orchestrator="orchestrator",
+        default_assignee=default_assignee,
+        auto_promote=True,
+        roster=roster,
+        valid_names=set(names),
+    )
+
+
+def test_review_child_with_no_parents_gets_implement_parent():
+    """(a) A review/verify child the LLM left unlinked must wait on the
+    implementing sibling instead of running beside it (incident t_bdaf11fc)."""
+    payload = [
+        {"title": "Implement the decomposer guard", "body": "edit hermes_cli/kanban_decompose.py",
+         "assignee": "builder", "parents": []},
+        {"title": "Verify the guard", "body": "run the decompose tests and report",
+         "assignee": "scout", "parents": []},
+    ]
+    repairs: list[str] = []
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["builder", "reviewer"]), repairs=repairs,
+    )
+    assert reason == ""
+    assert children[1]["parents"] == [0]
+    assert children[0]["parents"] == []
+    assert any("inferred parents [0]" in r for r in repairs)
+
+
+def test_review_child_linked_to_all_implement_siblings():
+    payload = [
+        {"title": "Implement A", "body": "edit hermes_cli/a.py", "assignee": "builder", "parents": []},
+        {"title": "Implement B", "body": "edit hermes_cli/b.py", "assignee": "builder", "parents": []},
+        {"title": "QA pass", "body": "check both changes", "assignee": "scout", "parents": []},
+    ]
+    children, reason = decomp._clean_children("t_x", payload, _routing(["builder", "scout"]))
+    assert reason == ""
+    assert children[2]["parents"] == [0, 1]
+
+
+def test_repo_editing_child_gets_worktree_while_readonly_child_keeps_kind():
+    """(b) Repo-editing body + null/scratch workspace_kind becomes worktree;
+    a genuinely read-only sibling is left alone."""
+    payload = [
+        {"title": "Implement the fix", "body": "Edit hermes_cli/kanban_decompose.py and commit in the worktree.",
+         "assignee": "builder", "parents": [], "workspace_kind": None},
+        {"title": "Research prior art", "body": "Read hermes_cli/kanban_decompose.py and report findings only.",
+         "assignee": "researcher", "parents": [], "workspace_kind": "scratch"},
+    ]
+    repairs: list[str] = []
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["builder", "researcher"]),
+        worktree_anchor="/home/juozas/.hermes/hermes-agent", repairs=repairs,
+    )
+    assert reason == ""
+    assert children[0]["workspace_kind"] == "worktree"
+    assert children[0]["workspace_path"] == "/home/juozas/.hermes/hermes-agent"
+    assert children[1]["workspace_kind"] == "scratch"  # read-only child left alone
+    assert any("repo-editing task" in r for r in repairs)
+    assert not any("tasks[1]" in r for r in repairs)
+
+
+def test_repo_editing_child_with_scratch_kind_becomes_worktree():
+    payload = [
+        {"title": "Patch tests", "body": "Add a regression test to tests/hermes_cli/test_kanban_decompose.py.",
+         "assignee": "builder", "parents": [], "workspace_kind": "scratch"},
+    ]
+    children, reason = decomp._clean_children("t_x", payload, _routing(["builder"]))
+    assert reason == ""
+    assert children[0]["workspace_kind"] == "worktree"
+
+
+def test_review_child_reassigned_to_reviewer_when_profile_exists():
+    """(c) ``reviewer`` in the roster wins over the LLM's assignee choice."""
+    payload = [
+        {"title": "Implement it", "body": "edit hermes_cli/x.py", "assignee": "builder", "parents": []},
+        {"title": "Review the change", "body": "review the diff", "assignee": "builder", "parents": [0]},
+    ]
+    repairs: list[str] = []
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["builder", "reviewer"]), repairs=repairs,
+    )
+    assert reason == ""
+    assert children[1]["assignee"] == "reviewer"
+    assert any("reassigned from 'builder' to 'reviewer'" in r for r in repairs)
+
+
+def test_review_child_keeps_llm_assignee_without_reviewer_profile():
+    payload = [
+        {"title": "Implement it", "body": "edit hermes_cli/x.py", "assignee": "builder", "parents": []},
+        {"title": "Verify it", "body": "check it", "assignee": "scout", "parents": [0]},
+    ]
+    children, reason = decomp._clean_children("t_x", payload, _routing(["builder", "scout"]))
+    assert reason == ""
+    assert children[1]["assignee"] == "scout"
+
+
+def test_implement_title_wins_over_verify_mention_in_body():
+    """An implement child that says 'verify the change' in its acceptance
+    criteria is not a review child; a body-only review child still is."""
+    payload = [
+        {"title": "Implement the guard",
+         "body": "Implement X and run pytest to verify the change works.",
+         "assignee": "builder", "parents": []},
+        {"title": "Final pass", "body": "review the diff and report",
+         "assignee": "scout", "parents": []},
+    ]
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["builder", "scout", "reviewer"]),
+    )
+    assert reason == ""
+    assert children[0]["assignee"] == "builder"
+    assert children[1]["assignee"] == "reviewer"
+    assert children[1]["parents"] == [0]
+
+
+def test_invalid_parent_index_rejects_payload_without_crashing():
+    """(d) Out-of-range/self/malformed parent indices reject the fan-out
+    instead of emitting a graph with a silently missing edge."""
+    for bad_parents in ([99], [-1], [0], ["0"], [True]):
+        payload = [
+            {"title": "Implement it", "body": "edit hermes_cli/x.py", "assignee": "builder",
+             "parents": bad_parents},
+            {"title": "Verify it", "body": "check it", "assignee": "reviewer", "parents": [0]},
+        ]
+        children, reason = decomp._clean_children("t_x", payload, _routing(["builder", "reviewer"]))
+        assert children == []
+        assert "tasks[0]" in reason
+
+    not_a_list = [{"title": "Implement it", "body": "edit hermes_cli/x.py", "assignee": "builder",
+                   "parents": "0"}]
+    children, reason = decomp._clean_children("t_x", not_a_list, _routing(["builder"]))
+    assert children == []
+    assert "must be a list" in reason
+
+
+def test_apply_fanout_rejects_invalid_parent_index_and_leaves_root_in_triage(kanban_home):
+    """The rejected payload never reaches the DB: the root stays in triage so
+    the dispatcher can retry instead of fanning out a broken graph."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="ship it", triage=True)
+    routing = _routing(["builder", "reviewer"])
+    parsed = {
+        "fanout": True,
+        "tasks": [
+            {"title": "Implement it", "body": "edit hermes_cli/x.py", "assignee": "builder",
+             "parents": [7]},
+            {"title": "Verify it", "body": "check it", "assignee": "reviewer", "parents": [0]},
+        ],
+    }
+    outcome = decomp._apply_fanout(tid, parsed, routing, "me")
+    assert outcome.ok is False
+    assert "out-of-range" in outcome.reason
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "triage"
+
+
+def test_decompose_repairs_incident_payload_end_to_end(kanban_home):
+    """Regression for t_bdaf11fc: unlinked review child + wrong assignee +
+    repo child on scratch are all repaired before the graph is created."""
+    repo = _make_repo(kanban_home / "hermes-agent")
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="harden decomposer", triage=True)
+    llm_payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "implement then review",
+        "tasks": [
+            {"title": "Implement guard", "body": "Edit hermes_cli/kanban_decompose.py to add validation.",
+             "assignee": "builder", "parents": [], "workspace_kind": "scratch"},
+            {"title": "Review the guard", "body": "review the diff and report",
+             "assignee": "builder", "parents": []},
+        ],
+    })
+    patches = _patch_list_profiles(["orchestrator", "builder", "reviewer"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(llm_payload):
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok, outcome.reason
+    assert len(outcome.repairs) >= 3
+    with kbc.connect() as conn:
+        impl = kb.get_task(conn, outcome.child_ids[0])
+        review = kb.get_task(conn, outcome.child_ids[1])
+        links = conn.execute(
+            "SELECT parent_id, child_id FROM task_links WHERE child_id IN (?, ?)",
+            (impl.id, review.id),
+        ).fetchall()
+    assert impl.workspace_kind == "worktree"
+    assert Path(impl.workspace_path).resolve() == repo.resolve()
+    assert review.assignee == "reviewer"
+    assert review.status == "todo"  # waits for the implement child
+    assert (impl.id, review.id) in {(row["parent_id"], row["child_id"]) for row in links}
