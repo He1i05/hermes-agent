@@ -135,6 +135,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                              "(default: discord,telegram,slack,whatsapp,signal)")
     parser.add_argument("--root-backup-gate", choices=("require", "skip"), default=None,
                         help="root-store backup precondition (default: config)")
+    parser.add_argument("--verify-backup-integrity", action="store_true",
+                        help="run the root backup's full PRAGMA integrity_check even in a "
+                             "dry run (the G4a activation receipt; can take ~12 min)")
     parser.add_argument("--receipt", type=Path, default=None, help="receipt JSON path")
     parser.add_argument("--manifest", type=Path, default=None, help="victim manifest path")
     parser.add_argument("--json", action="store_true", help="print the receipt JSON on stdout")
@@ -210,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
         store_names=args.store,
         receipt_path=args.receipt,
         manifest_path=args.manifest,
+        verify_backup_integrity=args.verify_backup_integrity,
     )
     if args.json:
         print(json.dumps(receipt, indent=2, sort_keys=True))

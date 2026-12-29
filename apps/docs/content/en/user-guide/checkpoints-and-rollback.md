@@ -374,7 +374,37 @@ retention:
       - /mnt/mainpc/hermes-backup
       - ~/.hermes/backups
     root_backup_verify_integrity: true    # PRAGMA integrity_check = ok on the backup
+    store_overrides:          # per-store backstop override; a missing key inherits the global
+      builder:                # store names: default, builder, scout, wiki-keeper, reviewer, acer-worker
+        max_store_mb: 1200    # effective-bytes ceiling for this store
+        max_sessions: 1150    # total sessions row cap (row count, not just ended)
+        max_messages: 160000  # total messages row cap
+    store_backup_gate:        # per-store backup gate for every live prune (nightly reaper and gateway tick)
+      enabled: true
+      profile_backup_paths: [/mnt/mainpc/hermes-backup]  # off-SD Layer-2 snapshots only
+      profile_backup_max_age_hours: 96                   # carried_at_epoch age limit
+      profile_backup_verify: attested_quick_check        # quick_check=ok in PROFILE-STORES.json
 ```
+
+The ceiling/row-cap backstops are TTL-respecting by construction: the planner's
+age floor is `max(min_age_days, the store's own sessions.retention_days)`, so a
+ceiling or row cap can only select sessions the native TTL pass would take. The
+walk stops only when effective bytes are within the ceiling **and** sessions and
+messages are within their caps, at most 500 victim sessions per store per run; a
+cut that would need more fails open (`insufficient_eligible`, nothing deleted).
+`store_overrides` lets each store carry its own `max_store_mb`, `max_sessions`
+and `max_messages`; a missing key inherits the global value.
+
+Every live prune — the nightly reaper and the gateway's hourly native
+auto-maintenance pass — is preceded by the per-store backup gate: the root store
+by `root_backup_*` (fresh, integrity-checked backup), each profile store by a
+fresh off-SD Layer-2 snapshot copy whose `PROFILE-STORES.json` entry attests
+`quick_check == ok` and a matching `dst_bytes`. A dry run records the gate for
+every store; a failing gate skips that store (`skipped_backup_gate` in the
+nightly receipt, a logged skip with no prune and no throttle stamp on the
+gateway tick). The receipt's `readiness` block carries the activation
+arithmetic: `phase1_ready` is true only when every store is under its ceiling
+and caps, selects zero rows, and passes its backup gate.
 
 
 The pass only scans `profiles/<name>/cache/` and `profiles/<name>/checkpoints/`,

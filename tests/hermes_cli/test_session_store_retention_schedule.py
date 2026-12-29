@@ -32,6 +32,7 @@ import pytest
 
 from hermes_cli.session_store_retention import (
     SessionStorePolicy,
+    StoreBackupGatePolicy,
     receipt_summary_line,
     root_backup_gate,
     run_session_store_retention,
@@ -93,6 +94,22 @@ def home(tmp_path: Path) -> Path:
     root.mkdir()
     now = time.time()
     old = now - 30 * 86400
+    # Pin the store TTL to the suite's 14-day floor and keep every backup path
+    # inside the temp root (the default /mnt/mainpc/hermes-backup is an
+    # autofs mount a test must never touch).
+    no_backups = tmp_path / "no-backups"
+    (root / "config.yaml").write_text(
+        "sessions:\n"
+        "  retention_days: 14\n"
+        "retention:\n"
+        "  sessions:\n"
+        "    root_backup_paths:\n"
+        f"      - {no_backups}\n"
+        "    store_backup_gate:\n"
+        "      profile_backup_paths:\n"
+        f"        - {no_backups}\n",
+        encoding="utf-8",
+    )
     _make_store(root / "state.db", [
         {"id": "old-root", "source": "cli", "started_at": old - 3600,
          "ended_at": old, "last_activity_at": old, "payload": "x" * 400_000},
@@ -119,11 +136,14 @@ def _policy(no_backups: Path) -> SessionStorePolicy:
         min_age_days=14.0,
         headroom_bytes=0,
         root_backup_paths=(str(no_backups),),
+        store_backup_gate=StoreBackupGatePolicy(profile_backup_paths=(str(no_backups),)),
     )
 
 
 def _write_config(home: Path, no_backups: Path, *, enabled: bool) -> None:
     (home / "config.yaml").write_text(
+        "sessions:\n"
+        "  retention_days: 14\n"
         "retention:\n"
         "  sessions:\n"
         f"    enabled: {'true' if enabled else 'false'}\n"
@@ -131,7 +151,10 @@ def _write_config(home: Path, no_backups: Path, *, enabled: bool) -> None:
         "    min_age_days: 14\n"
         "    headroom_mb: 0\n"
         "    root_backup_paths:\n"
-        f"      - {no_backups}\n",
+        f"      - {no_backups}\n"
+        "    store_backup_gate:\n"
+        "      profile_backup_paths:\n"
+        f"        - {no_backups}\n",
         encoding="utf-8",
     )
 

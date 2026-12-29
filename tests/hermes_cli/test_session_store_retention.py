@@ -169,6 +169,11 @@ def build_store(tmp_path, schema_template, request):
         assert db_path.resolve().is_relative_to(tmp_path.resolve()), (
             "fixture stores must be a temp copy under the test root"
         )
+        # The ceiling planner's age floor is max(min_age_days, the store's own
+        # sessions.retention_days); pin the store TTL to the suite's 14-day floor
+        # so every fixture's 14-day expectation stays the contract.
+        (target / "config.yaml").write_text("sessions:\n  retention_days: 14\n",
+                                            encoding="utf-8")
         shutil.copy2(schema_template, db_path)
         _seed_store(db_path, tuple(seeds), now=now)
         # A completed run leaves no store copies behind, whatever pytest's
@@ -295,6 +300,9 @@ def _roomy_fixture_root() -> Path:
 def _build_literal_ceiling_store(home: Path, *, count: int = 1024) -> None:
     """``count`` one-MB sessions, ``s-0000`` oldest; live bytes just over 1,000 MB."""
     home.mkdir(parents=True, exist_ok=True)
+    # The store TTL is the ceiling planner's age floor; pin it to 14 d for the
+    # 30-day-old fixture sessions.
+    (home / "config.yaml").write_text("sessions:\n  retention_days: 14\n", encoding="utf-8")
     with open_persistence(profile_scope(home=home), eager=True):
         pass
     conn = sqlite3.connect(home / "state.db")

@@ -386,10 +386,19 @@ class DatabaseSection(SectionSchema):
             nullable=True,
             hint="Set database.journal_size_limit to an integer or null.",
         ),
+        FieldSpec(
+            "synchronous",
+            None,
+            FieldKind.STR,
+            nullable=True,
+            choices=frozenset({"off", "normal", "full", "extra"}),
+            hint="Set database.synchronous to off, normal, full or extra (or null for the SQLite default).",
+        ),
     )
     journal_mode: str
     wal_autocheckpoint: Optional[int]
     journal_size_limit: Optional[int]
+    synchronous: Optional[str]
 
 
 class RuntimeSection(SectionSchema):
