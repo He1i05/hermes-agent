@@ -67,6 +67,7 @@ _OPERATIONS = {
     "listdir": lambda path: os.listdir(path.parent),
     "scandir": lambda path: list(os.scandir(path.parent)),
     "sqlite": lambda path: sqlite3.connect(path.parent / "state.db").close(),
+    "sqlite-uri": lambda path: sqlite3.connect(f"file:{path.parent}/state.db?mode=ro", uri=True).close(),
 }
 
 
@@ -82,6 +83,39 @@ def test_rename_cannot_overwrite_a_protected_destination(protected_home, tmp_pat
     with pytest.raises((AssertionError, pytest.fail.Exception), match="REAL hermes home"):
         source.replace(protected_home / "file.txt")
     assert source.read_text(encoding="utf-8") == "external"
+
+
+def test_sqlite_uri_cannot_open_or_create_a_protected_database(protected_home, monkeypatch):
+    """A ``file:`` URI is the path sqlite opens; the guard must resolve the URI, not abspath the
+    raw string (which read as a cwd-relative name and never matched a protected root)."""
+    from tests import conftest
+
+    target = protected_home / "kanban.db"
+    with pytest.raises((AssertionError, pytest.fail.Exception), match="REAL hermes home"):
+        sqlite3.connect(f"file:{target}?mode=rwc", uri=True)
+    # Prove nothing was created; unguard long enough to stat it (the tripwire refuses the read).
+    monkeypatch.setattr(conftest, "_REAL_HERMES_ROOT_CANDIDATES", [])
+    assert not target.exists()
+
+
+def test_sqlite_uri_to_an_unprotected_database_still_works(tmp_path):
+    """Positive control: a ``file:`` URI outside every protected root opens normally."""
+    target = tmp_path / "allowed-uri.db"
+    sqlite3.connect(f"file:{target}?mode=rwc", uri=True).close()
+    assert target.exists()
+
+
+@pytest.mark.parametrize(("uri", "expected"), [
+    ("file:/home/u/.hermes/kanban.db?mode=ro", "/home/u/.hermes/kanban.db"),
+    ("file:///C:/Users/u/.hermes/kanban.db", "C:/Users/u/.hermes/kanban.db"),
+    ("file:/tmp/with%20space/state.db", "/tmp/with space/state.db"),
+    ("file://localhost/tmp/state.db?mode=ro#frag", "/tmp/state.db"),
+    ("/plain/path/state.db", "/plain/path/state.db"),
+])
+def test_uri_path_reads_the_file_a_sqlite_uri_names(uri, expected):
+    from tests.home_io_guard import _uri_path
+
+    assert _uri_path(uri) == expected
 
 
 def test_installed_desktop_app_can_be_read_but_never_changed(tmp_path, monkeypatch):

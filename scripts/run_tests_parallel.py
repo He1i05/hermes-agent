@@ -73,6 +73,19 @@ from scripts.run_tests import slots
 from scripts.run_tests.split import plan_chunks
 from scripts.run_tests_launch import start_pytest
 
+#: Per-attempt marker the runner exports into every per-file pytest process (value: its
+#: attempt temp root). ``tests/fixtures/child_env.py`` keeps it in a child env rebuilt from
+#: an allowlist, and ``hermes_cli.kanban_test_isolation`` reads it as "this is a test
+#: process", so a detached child that lost every path-shaped variable is still both
+#: guard-armed and findable by ``_kill_detached_leftovers``. Keep the name in sync with
+#: ``tests/fixtures/child_env.py`` (this script is copied alone into probe roots).
+TEST_ATTEMPT_ENV = "HERMES_TEST_ATTEMPT"
+
+#: Attempts in flight, by their per-attempt temp root: the SIGTERM handler below walks this
+#: to kill each pytest process group and its detached leftovers before the runner exits.
+_ACTIVE_ATTEMPTS: dict[str, tuple[subprocess.Popen, int | None]] = {}
+_ACTIVE_ATTEMPTS_LOCK = threading.Lock()
+
 
 def _sweep_killed_run_roots(root: str) -> None:
     """Remove per-file temp roots older runs left behind. Each attempt deletes its own root
@@ -83,6 +96,21 @@ def _sweep_killed_run_roots(root: str) -> None:
         from hermes_constants_scratch import prune_idle_entries
     except ImportError:  # runner invoked from outside the repo root
         return
+    # An idle root is dead, and so are the processes still naming it: a runner SIGKILLed
+    # mid-attempt skipped that attempt's ``_kill_detached_leftovers``, so a detached
+    # gateway/worker it leaked is reaped here (the next run) before the root is pruned.
+    cutoff = time.time() - 24 * 3600
+    try:
+        entries = list(Path(root).iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        try:
+            idle = entry.is_dir() and entry.stat().st_mtime < cutoff
+        except OSError:
+            continue
+        if idle:
+            _kill_detached_leftovers(str(entry))
     prune_idle_entries(Path(root), 24, frozenset())
 
 
@@ -507,22 +535,32 @@ def _kill_detached_leftovers(temproot: str) -> None:
     used to run forever: 215 orphan gateways (~52 GB RSS) piled up on one host.
     Every descendant carries the attempt's unique temproot in its environment
     (``PYTEST_DEBUG_TEMPROOT``/``TMPDIR``, or a ``HOME``/``HERMES_HOME`` a fixture
-    made under it), so it names exactly this attempt's processes and nothing else.
-    Linux-only (``/proc``); elsewhere the process-group kill is all there is.
+    made under it) — or, when it rebuilt its env from an allowlist and lost every
+    path-shaped value (``tests/fixtures/child_env.py``), the attempt marker
+    (``HERMES_TEST_ATTEMPT``): that is the shape a fake-HOME on-demand gateway
+    leaks in. Either signal names exactly this attempt's processes and nothing
+    else. Linux-only (``/proc``); elsewhere the process-group kill is all there is.
     """
     if not os.path.isdir("/proc"):
         return
     import signal as _signal
 
     root = os.fsencode(temproot)
+    marker = TEST_ATTEMPT_ENV.encode()
     for entry in os.listdir("/proc"):
         if not entry.isdigit() or int(entry) == os.getpid():
             continue
         try:
             with open(f"/proc/{entry}/environ", "rb") as fh:
-                values = [item.partition(b"=")[2] for item in fh.read().split(b"\0")]
-            if not any(v == root or v.startswith(root + b"/") for v in values):
-                continue
+                items = fh.read().split(b"\0")
+        except OSError:
+            continue
+        if not any(
+            (name == marker and value == root) or value == root or value.startswith(root + b"/")
+            for name, _sep, value in (item.partition(b"=") for item in items)
+        ):
+            continue
+        try:
             os.kill(int(entry), _signal.SIGKILL)  # windows-footgun: ok — /proc exists only on Linux
         except OSError:
             continue
@@ -693,10 +731,13 @@ def _run_one_file_once(
     # Every tempfile.* call inside the test process lands in the same per-run root, so the
     # parent's cleanup of ``temproot`` removes them too instead of leaving them in /tmp.
     env["TMPDIR"] = temproot
+    env[TEST_ATTEMPT_ENV] = temproot
     env[slots.WORKER_SLOT_ENV] = "1"
 
     subproc_start = time.monotonic()
     proc, pgid = start_pytest(file, pytest_args, repo_root, env, _runner_scratch_root())
+    with _ACTIVE_ATTEMPTS_LOCK:
+        _ACTIVE_ATTEMPTS[temproot] = (proc, pgid)
 
     try:
         output, _ = proc.communicate(timeout=file_timeout)
@@ -724,6 +765,8 @@ def _run_one_file_once(
 
         output +=  "\n"
     finally:
+        with _ACTIVE_ATTEMPTS_LOCK:
+            _ACTIVE_ATTEMPTS.pop(temproot, None)
         _kill_detached_leftovers(temproot)
         # Delete the temp root for this attempt. Nothing reads it after the
         # subprocess exits. More than 3000 of them fill the disk of the
@@ -1469,6 +1512,40 @@ def _apply_slice_if_requested(files: list[Path], slice_index: int | None, slice_
 _TEST_ENV_LEASE = None
 
 
+def _install_sigterm_cleanup() -> None:
+    """Kill in-flight attempts before a SIGTERM ends the runner.
+
+    A plain SIGTERM terminates Python at once: no ``finally`` runs, so each in-flight
+    attempt's pytest (its own session) and any detached gateway/worker it spawned are
+    orphaned — the shape the post-timeout leaks had (runner exit -15). The handler kills
+    every attempt's process group and the leftovers naming its root, then exits with the
+    signal's code. SIGKILL cannot be caught; ``_sweep_killed_run_roots`` reaps that
+    residue on the next run.
+    """
+    import signal as _signal
+
+    def _stop(signum, _frame):
+        with _ACTIVE_ATTEMPTS_LOCK:
+            active = list(_ACTIVE_ATTEMPTS.items())
+            _ACTIVE_ATTEMPTS.clear()
+        for temproot, (proc, pgid) in active:
+            _kill_tree(proc, pgid=pgid)
+            _kill_detached_leftovers(temproot)
+            try:
+                _rmtree_force(temproot)
+            except OSError:
+                pass
+        os._exit(128 + signum)
+
+    sig = getattr(_signal, "SIGTERM", None)
+    if sig is None:
+        return
+    try:
+        _signal.signal(sig, _stop)
+    except (ValueError, OSError):  # not the main thread, or unsupported on this host
+        pass
+
+
 def _prepare_process() -> None:
     """Make stdio glyph-safe and lease this run's shared test environment.
 
@@ -1491,6 +1568,7 @@ def _prepare_process() -> None:
 
 def main() -> int:
     _prepare_process()
+    _install_sigterm_cleanup()
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,

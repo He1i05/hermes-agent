@@ -11,6 +11,7 @@ opens and writes, and the documented escape hatch still works.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -56,6 +57,86 @@ def fake_production_root(tmp_path, monkeypatch):
 
 def test_guard_is_armed_under_pytest():
     assert kti.in_test_context() is True
+
+
+def test_attempt_marker_alone_arms_the_guard(fake_production_root, kanban_home, monkeypatch):
+    """A child that rebuilt its env from an allowlist keeps ``HERMES_TEST_ATTEMPT`` (its value
+    is the attempt root; the tui-strict ``HERMES_TEST_ISOLATION`` is deliberately not carried).
+    Orphaned away from every pytest ancestor it must still refuse the production board."""
+    for name in ("PYTEST_CURRENT_TEST", "PYTEST_VERSION", "HERMES_TEST_ISOLATION", kti.KANBAN_GUARD_BYPASS_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(kti, "_ANCESTRY", False)
+    monkeypatch.setenv(kti.TEST_ATTEMPT_MARKER_ENV, str(Path(os.environ["HERMES_KANBAN_HOME"])))
+    live = fake_production_root / "kanban.db"
+    with pytest.raises(kti.KanbanLiveBoardRefused, match="production kanban DB"):
+        kti.assert_isolated_db_path(live, op="test")
+    assert not live.exists(), "the guard must refuse BEFORE any file is created"
+
+
+@pytest.mark.platforms("posix")  # reparented child + psutil ancestor walk
+def test_orphaned_child_rebuilt_env_refuses_the_pinned_production_board(tmp_path, monkeypatch):
+    """The real leak shape: a child spawned with ``hermes_child_env`` (rebuilt from an
+    allowlist: no ``PYTEST_*``, no ``HERMES_TEST_ISOLATION``) whose launcher has exited, so the
+    psutil ancestry answer is "no pytest" as well. The carried attempt marker must still make
+    the resolver refuse a pinned production board before any file is created."""
+    import subprocess
+    import sys
+    import textwrap
+
+    from tests.fixtures.child_env import hermes_child_env
+    from tests.waiting import wait_until
+
+    repo = Path(__file__).resolve().parents[2]
+    prod_root = tmp_path / "prod-hermes"
+    prod_root.mkdir()
+    out = tmp_path / "probe.json"
+    probe = tmp_path / "probe.py"
+    probe.write_text(textwrap.dedent("""
+        import json, os, sys, time
+        from pathlib import Path
+
+        launcher, out = int(sys.argv[1]), Path(sys.argv[2])
+        while os.getppid() == launcher:  # wait until reparented: no pytest ancestor left
+            time.sleep(0.01)
+        sys.path.insert(0, os.environ["PROBE_REPO"])
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_test_isolation as kti
+
+        kti._EXTRA_DENY_ROOTS = (Path(os.environ["PROBE_ROOT"]),)
+        refused = False
+        try:
+            kb.kanban_db_path()
+        except kti.KanbanLiveBoardRefused:
+            refused = True
+        out.write_text(json.dumps({"refused": refused, "marker": os.environ.get("HERMES_TEST_ATTEMPT")}),
+                       encoding="utf-8")
+    """), encoding="utf-8")
+    launcher = tmp_path / "launcher.py"
+    launcher.write_text(textwrap.dedent("""
+        import os, subprocess, sys
+        subprocess.Popen([sys.executable, sys.argv[1], str(os.getpid()), sys.argv[2]])
+    """), encoding="utf-8")
+    monkeypatch.delenv(kti.TEST_ISOLATION_MARKER_ENV, raising=False)
+    monkeypatch.delenv(kti.KANBAN_GUARD_BYPASS_ENV, raising=False)
+    monkeypatch.setenv(kti.TEST_ATTEMPT_MARKER_ENV, str(tmp_path / "attempt"))
+    env = hermes_child_env(("PATH", "LANG", "TZ"), PYTHONPATH=str(repo),
+                           HOME=str(tmp_path / "fake-home"), HERMES_HOME=str(tmp_path / "fake-home" / ".hermes"),
+                           HERMES_KANBAN_DB=str(prod_root / "kanban.db"),
+                           PROBE_REPO=str(repo), PROBE_ROOT=str(prod_root))
+    subprocess.run([sys.executable, str(launcher), str(probe), str(out)], env=env, timeout=60, check=True)
+    wait_until(out.exists, timeout=60, what="the orphaned probe's verdict")
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["refused"] is True, result
+    assert not (prod_root / "kanban.db").exists()
+
+
+def test_without_marker_or_ancestry_the_guard_stands_aside(monkeypatch):
+    """Positive control: the marker is what arms the guard for a marker-carrying child; a real
+    non-test process (no PYTEST_*, no marker, no pytest ancestor) is unaffected."""
+    for name in ("PYTEST_CURRENT_TEST", "PYTEST_VERSION", "HERMES_TEST_ISOLATION", kti.TEST_ATTEMPT_MARKER_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(kti, "_ANCESTRY", False)
+    assert kti.in_test_context() is False
 
 
 def test_resolver_refuses_production_root_board(fake_production_root, kanban_home, monkeypatch):
