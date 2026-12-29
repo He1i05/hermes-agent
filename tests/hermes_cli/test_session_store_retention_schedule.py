@@ -32,6 +32,7 @@ import pytest
 
 from hermes_cli.session_store_retention import (
     SessionStorePolicy,
+    StoreBackupGatePolicy,
     receipt_summary_line,
     root_backup_gate,
     run_session_store_retention,
@@ -93,6 +94,22 @@ def home(tmp_path: Path) -> Path:
     root.mkdir()
     now = time.time()
     old = now - 30 * 86400
+    # Pin the store TTL to the suite's 14-day floor and keep every backup path
+    # inside the temp root (the default /mnt/mainpc/hermes-backup is an
+    # autofs mount a test must never touch).
+    no_backups = tmp_path / "no-backups"
+    (root / "config.yaml").write_text(
+        "sessions:\n"
+        "  retention_days: 14\n"
+        "retention:\n"
+        "  sessions:\n"
+        "    root_backup_paths:\n"
+        f"      - {no_backups}\n"
+        "    store_backup_gate:\n"
+        "      profile_backup_paths:\n"
+        f"        - {no_backups}\n",
+        encoding="utf-8",
+    )
     _make_store(root / "state.db", [
         {"id": "old-root", "source": "cli", "started_at": old - 3600,
          "ended_at": old, "last_activity_at": old, "payload": "x" * 400_000},
@@ -119,11 +136,14 @@ def _policy(no_backups: Path) -> SessionStorePolicy:
         min_age_days=14.0,
         headroom_bytes=0,
         root_backup_paths=(str(no_backups),),
+        store_backup_gate=StoreBackupGatePolicy(profile_backup_paths=(str(no_backups),)),
     )
 
 
 def _write_config(home: Path, no_backups: Path, *, enabled: bool) -> None:
     (home / "config.yaml").write_text(
+        "sessions:\n"
+        "  retention_days: 14\n"
         "retention:\n"
         "  sessions:\n"
         f"    enabled: {'true' if enabled else 'false'}\n"
@@ -131,7 +151,10 @@ def _write_config(home: Path, no_backups: Path, *, enabled: bool) -> None:
         "    min_age_days: 14\n"
         "    headroom_mb: 0\n"
         "    root_backup_paths:\n"
-        f"      - {no_backups}\n",
+        f"      - {no_backups}\n"
+        "    store_backup_gate:\n"
+        "      profile_backup_paths:\n"
+        f"        - {no_backups}\n",
         encoding="utf-8",
     )
 
@@ -172,6 +195,77 @@ def test_missing_root_backup_skips_root_store_and_continues(home: Path, tmp_path
     assert receipt["fleet"]["rows_deleted"] == 0
     assert receipt["dry_run"] is False
     assert _store_hashes(home) == before
+
+
+def test_cli_honors_store_overrides_and_store_backup_gate_from_config(home: Path) -> None:
+    """The real CLI ``_policy()`` must keep every ``retention.sessions`` field.
+
+    Regression for the config-drop defect: ``store_overrides`` (per-store
+    ``max_store_mb``/``max_sessions``/``max_messages``) and
+    ``store_backup_gate`` have no CLI flag, so forwarding only the pre-existing
+    fields silently reset them to dataclass defaults on the scheduled cron path.
+    """
+    no_backups = home.parent / "no-backups"
+    (home / "config.yaml").write_text(
+        "sessions:\n"
+        "  retention_days: 14\n"
+        "retention:\n"
+        "  sessions:\n"
+        "    max_store_mb: 900\n"
+        "    min_age_days: 14\n"
+        "    headroom_mb: 0\n"
+        "    root_backup_require: false\n"
+        "    root_backup_paths:\n"
+        f"      - {no_backups}\n"
+        "    store_overrides:\n"
+        "      default:\n"
+        "        max_store_mb: 50\n"
+        "        max_sessions: 2\n"
+        "        max_messages: 10\n"
+        "      builder:\n"
+        "        max_store_mb: 3\n"
+        "        max_sessions: 7\n"
+        "        max_messages: 11\n"
+        "    store_backup_gate:\n"
+        "      enabled: false\n"
+        "      profile_backup_paths:\n"
+        f"        - {no_backups}\n"
+        "      profile_backup_max_age_hours: 12\n"
+        "      profile_backup_verify: attested_quick_check\n",
+        encoding="utf-8",
+    )
+    # A third store with no override proves the global ceiling still applies.
+    _make_store(home / "profiles" / "scout" / "state.db", [])
+
+    proc = _run_cli(home, "--json", "--max-store-mb", "12")
+    assert proc.returncode == 0, proc.stderr
+    receipt = json.loads(proc.stdout)
+
+    policy = receipt["policy"]
+    assert policy["max_store_mb"] == 12  # CLI flag still overrides the global default
+    assert policy["root_backup_require"] is False
+    assert policy["store_overrides"] == {
+        "default": {"max_store_mb": 50, "max_sessions": 2, "max_messages": 10},
+        "builder": {"max_store_mb": 3, "max_sessions": 7, "max_messages": 11},
+    }
+    assert policy["store_backup_gate"] == {
+        "enabled": False,
+        "profile_backup_paths": [str(no_backups)],
+        "profile_backup_max_age_hours": 12.0,
+        "profile_backup_verify": "attested_quick_check",
+    }
+    assert policy["root_backup_paths"] == [str(no_backups)]
+
+    by_store = {store["store"]: store for store in receipt["stores"]}
+    assert by_store["default"]["ceiling"] == 50 * 1024 * 1024
+    assert by_store["default"]["sessions_cap"] == 2
+    assert by_store["default"]["messages_cap"] == 10
+    assert by_store["builder"]["ceiling"] == 3 * 1024 * 1024
+    assert by_store["builder"]["sessions_cap"] == 7
+    assert by_store["builder"]["messages_cap"] == 11
+    assert by_store["scout"]["ceiling"] == 12 * 1024 * 1024
+    assert by_store["scout"]["sessions_cap"] is None
+    assert by_store["scout"]["messages_cap"] is None
 
 
 def test_cli_default_is_dry_run(home: Path) -> None:

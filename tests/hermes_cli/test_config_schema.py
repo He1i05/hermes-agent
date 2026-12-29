@@ -135,3 +135,18 @@ def test_validate_config_structure_and_runtime_readers_share_one_parser(monkeypa
     assert any("database.journal_mode" in m for m in messages)
     assert any("attachments.storage" in m for m in messages)
     assert any("fallback.min_switch_reset_seconds" in m for m in messages)
+
+
+def test_database_section_accepts_synchronous_names_and_nulls():
+    """``database.synchronous`` is a registered nullable enum (synchronous=NORMAL support)."""
+    db = DatabaseSection.parse({"synchronous": " NORMAL "})
+    assert db.synchronous == "normal"
+    assert db.problems == ()
+
+    off = DatabaseSection.parse({"synchronous": None})
+    assert off.synchronous is None and off.problems == ()
+
+    bad = DatabaseSection.parse({"synchronous": "bogus"})
+    assert bad.synchronous is None
+    assert {p.path for p in bad.problems} == {"database.synchronous"}
+    assert {spec.name for spec in DatabaseSection.FIELDS} >= {"synchronous", "journal_mode"}

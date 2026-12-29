@@ -107,6 +107,16 @@ DEFAULT_HEADROOM_BYTES = 8 * MIB
 DEFAULT_KEEP_SOURCES = ("discord", "telegram", "slack", "whatsapp", "signal")
 DEFAULT_ROOT_BACKUP_PATHS = ("/mnt/mainpc/hermes-backup", "~/.hermes/backups")
 DEFAULT_ROOT_BACKUP_MAX_AGE_HOURS = 36.0
+#: The ceiling planner's age floor is the LARGER of ``min_age_days`` and the
+#: store's own ``sessions.retention_days`` (90 when the key is absent), so a
+#: backstop can never evict a session younger than the TTL pass would.
+DEFAULT_STORE_RETENTION_DAYS = 90.0
+DEFAULT_MAX_VICTIMS_PER_STORE = 500
+DEFAULT_PROFILE_BACKUP_PATHS = ("/mnt/mainpc/hermes-backup",)
+DEFAULT_PROFILE_BACKUP_MAX_AGE_HOURS = 96.0
+DEFAULT_PROFILE_BACKUP_VERIFY = "attested_quick_check"
+_PROFILE_BACKUP_STATUSES = frozenset({"carried", "hardlink-unchanged", "carried-forward"})
+_PROFILE_MANIFEST_NAME = "PROFILE-STORES.json"
 KILL_SWITCH_ENV = "HERMES_RETENTION_SESSIONS_DISABLED"
 _TOOL_NAME = "session-store-retention"
 _RECEIPT_VERSION = 1
@@ -140,6 +150,37 @@ _MAX_FACTOR = 8.0
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
+class StoreOverride:
+    """Per-store backstop override (``retention.sessions.store_overrides.<store>``)."""
+
+    max_store_mb: int | None = None
+    max_sessions: int | None = None
+    max_messages: int | None = None
+
+
+@dataclass(frozen=True)
+class StoreBackupGatePolicy:
+    """Per-store backup precondition (``retention.sessions.store_backup_gate``)."""
+
+    enabled: bool = True
+    profile_backup_paths: tuple[str, ...] = DEFAULT_PROFILE_BACKUP_PATHS
+    profile_backup_max_age_hours: float = DEFAULT_PROFILE_BACKUP_MAX_AGE_HOURS
+    profile_backup_verify: str = DEFAULT_PROFILE_BACKUP_VERIFY
+
+
+@dataclass(frozen=True)
+class StoreLimits:
+    """The resolved backstops and age floor for ONE store."""
+
+    max_store_bytes: int
+    max_sessions: int | None
+    max_messages: int | None
+    min_age_days: float
+    store_retention_days: float
+    max_victims: int
+
+
+@dataclass(frozen=True)
 class SessionStorePolicy:
     """Knobs for the per-store session ceiling (``retention.sessions``)."""
 
@@ -151,6 +192,11 @@ class SessionStorePolicy:
     root_backup_max_age_hours: float = DEFAULT_ROOT_BACKUP_MAX_AGE_HOURS
     root_backup_paths: tuple[str, ...] = DEFAULT_ROOT_BACKUP_PATHS
     root_backup_verify_integrity: bool = True
+    max_sessions: int | None = None
+    max_messages: int | None = None
+    max_victims_per_store: int = DEFAULT_MAX_VICTIMS_PER_STORE
+    store_overrides: Mapping[str, StoreOverride] = field(default_factory=dict)
+    store_backup_gate: StoreBackupGatePolicy = field(default_factory=StoreBackupGatePolicy)
 
 
 def _as_int(value: object, default: int) -> int:
@@ -204,6 +250,65 @@ def policy_from_config(section: Mapping[str, object] | None) -> SessionStorePoli
         ),
         root_backup_paths=_as_backup_paths(section.get("root_backup_paths")),
         root_backup_verify_integrity=_as_bool(section.get("root_backup_verify_integrity"), True),
+        max_sessions=_as_optional_int(section.get("max_sessions")),
+        max_messages=_as_optional_int(section.get("max_messages")),
+        max_victims_per_store=max(
+            1, _as_int(section.get("max_victims_per_store"), DEFAULT_MAX_VICTIMS_PER_STORE)
+        ),
+        store_overrides=_as_store_overrides(section.get("store_overrides")),
+        store_backup_gate=_as_store_backup_gate(section.get("store_backup_gate")),
+    )
+
+
+def _as_optional_int(value: object) -> int | None:
+    """A positive int or None (unset / bool / junk = no cap)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return max(1, number)
+
+
+def _as_store_overrides(value: object) -> Mapping[str, StoreOverride]:
+    if not isinstance(value, Mapping):
+        return {}
+    overrides: dict[str, StoreOverride] = {}
+    for raw_name, raw_spec in value.items():
+        name = str(raw_name).strip()
+        if not name or not isinstance(raw_spec, Mapping):
+            continue
+        overrides[name] = StoreOverride(
+            max_store_mb=_as_optional_int(raw_spec.get("max_store_mb")),
+            max_sessions=_as_optional_int(raw_spec.get("max_sessions")),
+            max_messages=_as_optional_int(raw_spec.get("max_messages")),
+        )
+    return overrides
+
+
+def _as_profile_backup_paths(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return DEFAULT_PROFILE_BACKUP_PATHS
+    paths = tuple(str(item).strip() for item in value if str(item).strip())
+    return paths or DEFAULT_PROFILE_BACKUP_PATHS
+
+
+def _as_store_backup_gate(value: object) -> StoreBackupGatePolicy:
+    section = value if isinstance(value, Mapping) else {}
+    return StoreBackupGatePolicy(
+        enabled=_as_bool(section.get("enabled"), True),
+        profile_backup_paths=_as_profile_backup_paths(section.get("profile_backup_paths")),
+        profile_backup_max_age_hours=max(
+            0.0,
+            _as_float(section.get("profile_backup_max_age_hours"),
+                      DEFAULT_PROFILE_BACKUP_MAX_AGE_HOURS),
+        ),
+        profile_backup_verify=str(
+            section.get("profile_backup_verify") or DEFAULT_PROFILE_BACKUP_VERIFY
+        ).strip().lower(),
     )
 
 
@@ -268,6 +373,55 @@ def discover_stores(hermes_home: Path) -> tuple[StoreTarget, ...]:
             if _is_store_file(db_path):
                 stores.append(StoreTarget(name=child.name, home=child, db_path=db_path))
     return tuple(stores)
+
+
+def store_retention_days(store_home: Path) -> float:
+    """The store's own ``sessions.retention_days`` (default 90); never raises.
+
+    The ceiling planner's age floor is ``max(min_age_days, this)``: an override
+    or a bad ``min_age_days`` can only make the floor larger, so a byte ceiling
+    or row cap can never evict a session younger than the store's own TTL pass
+    would take.
+    """
+    path = Path(store_home) / "config.yaml"
+    try:
+        from hermes_cli.config_backend import read_config_doc_readonly
+
+        doc = read_config_doc_readonly(path)
+    except Exception:  # health: allow BLE001 -- an absent/unreadable config falls back to the default TTL
+        return DEFAULT_STORE_RETENTION_DAYS
+    sessions = doc.get("sessions") if isinstance(doc, Mapping) else None
+    raw = sessions.get("retention_days") if isinstance(sessions, Mapping) else None
+    if raw is None or isinstance(raw, bool):
+        return DEFAULT_STORE_RETENTION_DAYS
+    try:
+        days = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_STORE_RETENTION_DAYS
+    if math.isnan(days) or days < 0:
+        return DEFAULT_STORE_RETENTION_DAYS
+    return days
+
+
+def store_limits(target: StoreTarget, policy: SessionStorePolicy) -> StoreLimits:
+    """Resolve one store's backstops (``store_overrides`` wins per key) and age floor."""
+    override = policy.store_overrides.get(target.name)
+    ttl_days = store_retention_days(target.home)
+    max_mb = override.max_store_mb if override is not None else None
+    max_sessions = policy.max_sessions
+    if override is not None and override.max_sessions is not None:
+        max_sessions = override.max_sessions
+    max_messages = policy.max_messages
+    if override is not None and override.max_messages is not None:
+        max_messages = override.max_messages
+    return StoreLimits(
+        max_store_bytes=(max_mb * MIB) if max_mb is not None else policy.max_store_bytes,
+        max_sessions=max_sessions,
+        max_messages=max_messages,
+        min_age_days=max(policy.min_age_days, ttl_days),
+        store_retention_days=ttl_days,
+        max_victims=max(1, policy.max_victims_per_store),
+    )
 
 
 @dataclass(frozen=True)
@@ -530,22 +684,35 @@ class Selection:
 
 
 def select_victims(eligible: Sequence[SessionRow], *, required_payload_bytes: int,
-                   factor: float) -> Selection:
-    """Walk ``eligible`` oldest-first until the required payload is covered.
+                   factor: float, min_sessions: int = 0, min_messages: int = 0,
+                   max_victims: int | None = None) -> Selection:
+    """Walk ``eligible`` oldest-first until every overshoot dimension is covered.
 
     ``eligible`` is already oldest-first.  The last session selected is the
-    one that crosses the target, so the run ends at or just under the ceiling
+    one that crosses the target(s), so the run ends at or just past the ceiling
     rather than leaving a one-session shortfall; ``required_payload_bytes``
-    includes the headroom band.
+    includes the headroom band.  Coverage needs the estimated byte reclaim AND
+    ``min_sessions`` rows AND ``min_messages`` messages, and the walk stops at
+    ``max_victims`` rows (a covering set that needs more is not selected:
+    fail-open, nothing deleted).
     """
-    if required_payload_bytes <= 0 or factor <= 0:
-        return Selection((), max(0, required_payload_bytes), 0, required_payload_bytes <= 0)
+    needed = required_payload_bytes > 0 or min_sessions > 0 or min_messages > 0
+    if not needed:
+        return Selection((), max(0, required_payload_bytes), 0, True)
+    if factor <= 0 and required_payload_bytes > 0:
+        return Selection((), max(0, required_payload_bytes), 0, False)
+    rate = max(factor, 0.0)
     chosen: list[SessionRow] = []
     accumulated = 0
+    messages = 0
     for row in eligible:
+        if max_victims is not None and len(chosen) >= max_victims:
+            break
         chosen.append(row)
         accumulated += row.payload_bytes
-        if accumulated * factor >= required_payload_bytes:
+        messages += row.messages
+        if (accumulated * rate >= required_payload_bytes
+                and len(chosen) >= min_sessions and messages >= min_messages):
             return Selection(tuple(chosen), required_payload_bytes, accumulated, True,
                              cutoff=math.nextafter(chosen[-1].recency, math.inf))
     return Selection((), required_payload_bytes, accumulated, False)
@@ -563,10 +730,24 @@ class StorePlan:
     selection: Selection | None = None
     detail: str = ""
     #: The ``ended_at`` floor the plan was classified and refined at
-    #: (``now - min_age_days``).  The delete path passes it as the engine's
-    #: ``ended_before`` bound, so the 14-day rule is enforced where the rows are
+    #: (``now - effective floor``).  The delete path passes it as the engine's
+    #: ``ended_before`` bound, so the age rule is enforced where the rows are
     #: actually removed, not only in the classifier that builds the manifest.
     min_age_cutoff: float | None = None
+    #: The resolved per-store backstops (ceiling, row caps, effective age floor).
+    limits: StoreLimits | None = None
+    sessions_total: int = 0
+    messages_total: int = 0
+    sessions_over: int = 0
+    messages_over: int = 0
+
+
+def _count_rows(conn: sqlite3.Connection, table: str) -> int:
+    """Total row count of one store table; 0 when the table is absent."""
+    try:
+        return _scalar(conn, f"SELECT COUNT(*) FROM {table}")
+    except sqlite3.Error:
+        return 0
 
 
 def _exact_candidate_ids(target: StoreTarget, cutoff: float, min_age_cutoff: float,
@@ -601,56 +782,83 @@ def _exact_candidate_ids(target: StoreTarget, cutoff: float, min_age_cutoff: flo
     return tuple(str(row.session_id) for row in candidates)
 
 
+def _covers(ids: Sequence[str], reclaim: int, messages: int, *, required: int,
+            min_sessions: int, min_messages: int) -> bool:
+    return (reclaim >= required and len(ids) >= min_sessions
+            and messages >= min_messages)
+
+
 def _refine_selection(target: StoreTarget, classification: Classification,
                       sizes: StoreSizes, *, required: int, min_age_cutoff: float,
-                      policy: SessionStorePolicy) -> tuple[Selection, str]:
+                      policy: SessionStorePolicy, min_sessions: int = 0,
+                      min_messages: int = 0,
+                      max_victims: int | None = None) -> tuple[Selection, str]:
     """Replace the raw prefix with the engine's exact set via binary search.
 
     The raw oldest-first prefix can include compression ancestors that the
     prune verb keeps while their continuation survives, so its reclaim
     over-estimates.  The exact set is monotone in the cutoff, so a binary
     search finds the smallest oldest-first cutoff whose engine selection covers
-    the overshoot — and the dry-run receipt then lists exactly what a live run
-    would delete.
+    every overshoot dimension (byte reclaim, session rows, message rows) — and
+    the dry-run receipt then lists exactly what a live run would delete.
 
     ``probe(k)`` must cover the first k eligible rows, so its cutoff is the
     smallest float strictly above row k's recency (``nextafter``): the engine's
     ``last_active < cutoff`` bound is strict, and using the row's own recency
     selected only k-1 rows (a store whose every eligible row is needed then
-    failed open to ``insufficient_eligible``).
+    failed open to ``insufficient_eligible``).  A covering set larger than
+    ``max_victims`` rows is refused (fail-open: nothing deleted).
     """
     eligible = classification.eligible
     factor = sizes.factor
-    if not eligible or factor is None:
+    if not eligible or (factor is None and required > 0):
         return Selection((), required, 0, False), "no eligible payload"
+    rate = max(factor or 0.0, 0.0)
     payload = {row.session_id: row.payload_bytes for row in eligible}
-    cache: dict[int, tuple[tuple[str, ...], int]] = {}
+    row_messages = {row.session_id: row.messages for row in eligible}
+    cache: dict[int, tuple[tuple[str, ...], int, int]] = {}
 
-    def probe(index: int) -> tuple[tuple[str, ...], int]:
+    def probe(index: int) -> tuple[tuple[str, ...], int, int]:
         if index not in cache:
             cutoff = math.nextafter(eligible[index - 1].recency, math.inf)
             ids = _exact_candidate_ids(target, cutoff, min_age_cutoff, policy)
             if ids is None:
-                cache[index] = ((), -1)
+                cache[index] = ((), -1, -1)
             else:
-                cache[index] = (ids, int(sum(payload.get(sid, 0) for sid in ids) * factor))
+                cache[index] = (
+                    tuple(ids),
+                    int(sum(payload.get(sid, 0) for sid in ids) * rate),
+                    sum(row_messages.get(sid, 0) for sid in ids),
+                )
         return cache[index]
 
-    full_reclaim = probe(len(eligible))[1]
+    full_ids, full_reclaim, full_messages = probe(len(eligible))
     if full_reclaim < 0:
-        raw = select_victims(eligible, required_payload_bytes=required, factor=factor)
+        raw = select_victims(eligible, required_payload_bytes=required, factor=rate,
+                             min_sessions=min_sessions, min_messages=min_messages,
+                             max_victims=max_victims)
+        if not raw.covered and max_victims is not None and len(eligible) > max_victims:
+            return raw, (f"covering the overshoot needs more than the per-store victim cap "
+                         f"({max_victims}); nothing deleted (fail-open)")
         return raw, "engine selector unavailable; raw oldest-first prefix used"
-    if full_reclaim < required:
+    if not _covers(full_ids, full_reclaim, full_messages, required=required,
+                   min_sessions=min_sessions, min_messages=min_messages):
         return Selection((), required, full_reclaim, False), (
             "engine selection cannot cover the overshoot within eligible rows")
     low, high = 1, len(eligible)
     while low < high:
         middle = (low + high) // 2
-        if probe(middle)[1] >= required:
+        ids, reclaim, messages = probe(middle)
+        if _covers(ids, reclaim, messages, required=required,
+                   min_sessions=min_sessions, min_messages=min_messages):
             high = middle
         else:
             low = middle + 1
-    ids, reclaim = probe(low)
+    ids, reclaim, _messages = probe(low)
+    if max_victims is not None and len(ids) > max_victims:
+        return Selection((), required, reclaim, False), (
+            f"covering the overshoot needs {len(ids)} sessions, above the per-store victim "
+            f"cap ({max_victims}); nothing deleted (fail-open)")
     chosen = set(ids)
     victims = tuple(row for row in eligible if row.session_id in chosen)
     return Selection(victims, required, reclaim, True,
@@ -658,12 +866,28 @@ def _refine_selection(target: StoreTarget, classification: Classification,
         f"exact engine set refined over {len(cache)} cutoffs")
 
 
-def plan_store(target: StoreTarget, policy: SessionStorePolicy, *, now: float | None = None) -> StorePlan:
-    """Read one store and decide, without writing, what the ceiling would evict.
+def _rows_over(total: int, cap: int | None) -> int:
+    return max(0, total - cap) if cap is not None else 0
 
-    Under the ceiling the expensive transcript scan is skipped entirely: all
-    four stores are touched by a nightly run, so only a store that is actually
+
+def _insufficient_detail(limits: StoreLimits) -> str:
+    return (f"eligible ended sessions older than the {limits.min_age_days:g} d age floor "
+            f"cannot cover the overshoot within the per-store victim cap "
+            f"({limits.max_victims}); nothing deleted (fail-open)")
+
+
+def plan_store(target: StoreTarget, policy: SessionStorePolicy, *, now: float | None = None) -> StorePlan:
+    """Read one store and decide, without writing, what the backstops would evict.
+
+    Under every backstop (effective bytes <= ceiling AND sessions <= row cap
+    AND messages <= row cap) the expensive transcript scan is skipped entirely:
+    all stores are touched by a nightly run, so only a store that is actually
     over pays for ``dbstat`` and the payload aggregate.
+
+    The backstops are the store's ``retention.sessions.store_overrides`` entry
+    (falling back to the globals per key) and the age floor is
+    ``max(min_age_days, the store's own sessions.retention_days)`` — TTL-first:
+    a ceiling or row cap can only select sessions the TTL pass would take.
     """
     now = time.time() if now is None else now
     if target.db_path.is_symlink():
@@ -671,43 +895,51 @@ def plan_store(target: StoreTarget, policy: SessionStorePolicy, *, now: float | 
                          detail="store file is a symlink; refusing to open it")
     if not target.db_path.is_file():
         return StorePlan(target, "missing", detail="state.db not found")
+    limits = store_limits(target, policy)
     try:
         with closing(_readonly_conn(target.db_path)) as conn:
             light = measure_sizes(conn, full=False)
-            effective = light.effective_bytes
-            if effective <= policy.max_store_bytes:
-                return StorePlan(target, "under_ceiling", sizes=light)
+            sessions_total = _count_rows(conn, "sessions")
+            messages_total = _count_rows(conn, "messages")
+            over_by = max(0, light.effective_bytes - limits.max_store_bytes)
+            sessions_over = _rows_over(sessions_total, limits.max_sessions)
+            messages_over = _rows_over(messages_total, limits.max_messages)
+            if over_by == 0 and sessions_over == 0 and messages_over == 0:
+                return StorePlan(target, "under_ceiling", sizes=light, limits=limits,
+                                 sessions_total=sessions_total,
+                                 messages_total=messages_total)
             sizes = measure_sizes(conn, full=True)
             rows = load_session_rows(conn)
     except (sqlite3.Error, OSError) as exc:
         return StorePlan(target, "error", detail=f"{type(exc).__name__}: {exc}")
-    over_by = max(0, sizes.effective_bytes - policy.max_store_bytes)
+    over_by = max(0, sizes.effective_bytes - limits.max_store_bytes)
     factor = sizes.factor
-    min_age_cutoff = now - policy.min_age_days * 86400.0
+    min_age_cutoff = now - limits.min_age_days * 86400.0
     classification = classify_sessions(rows, min_age_cutoff=min_age_cutoff,
                                        keep_sources=policy.keep_sources)
-    if factor is None:
-        return StorePlan(target, "no_factor", sizes=sizes, over_by=over_by,
-                         classification=classification,
-                         detail="no stored text to derive a reclaim factor from")
-    required = over_by + policy.headroom_bytes
-    selection = select_victims(classification.eligible,
-                               required_payload_bytes=required, factor=factor)
+    base = dict(sizes=sizes, over_by=over_by, classification=classification, limits=limits,
+                sessions_total=sessions_total, messages_total=messages_total,
+                sessions_over=sessions_over, messages_over=messages_over,
+                min_age_cutoff=min_age_cutoff)
+    required = over_by + policy.headroom_bytes if over_by > 0 else 0
+    if factor is None and over_by > 0:
+        return StorePlan(target, "no_factor",
+                         detail="no stored text to derive a reclaim factor from", **base)
+    rate = max(factor or 0.0, 0.0)
+    selection = select_victims(classification.eligible, required_payload_bytes=required,
+                               factor=rate, min_sessions=sessions_over,
+                               min_messages=messages_over, max_victims=limits.max_victims)
     if not selection.covered:
-        return StorePlan(target, "insufficient_eligible", sizes=sizes, over_by=over_by,
-                         classification=classification, selection=selection,
-                         min_age_cutoff=min_age_cutoff,
-                         detail="ended >=min_age_days sessions cannot cover the overshoot; "
-                                "nothing deleted (fail-open)")
+        return StorePlan(target, "insufficient_eligible", selection=selection, **base,
+                         detail=_insufficient_detail(limits))
     refined, detail = _refine_selection(target, classification, sizes, required=required,
-                                        min_age_cutoff=min_age_cutoff, policy=policy)
+                                        min_age_cutoff=min_age_cutoff, policy=policy,
+                                        min_sessions=sessions_over, min_messages=messages_over,
+                                        max_victims=limits.max_victims)
     if not refined.covered:
-        return StorePlan(target, "insufficient_eligible", sizes=sizes, over_by=over_by,
-                         classification=classification, selection=refined,
-                         detail=detail, min_age_cutoff=min_age_cutoff)
-    return StorePlan(target, "planned", sizes=sizes, over_by=over_by,
-                     classification=classification, selection=refined, detail=detail,
-                     min_age_cutoff=min_age_cutoff)
+        return StorePlan(target, "insufficient_eligible", selection=refined, detail=detail,
+                         **base)
+    return StorePlan(target, "planned", selection=refined, detail=detail, **base)
 
 
 # ---------------------------------------------------------------------------
@@ -801,6 +1033,155 @@ def _backup_integrity(path: Path) -> str:
         conn.close()
 
 
+def _safe_glob(base: Path, pattern: str) -> list[Path]:
+    try:
+        return list(base.glob(pattern))
+    except OSError:
+        return []
+
+
+def _profile_manifest_entry(backup_path: Path, name: str) -> Mapping[str, Any] | None:
+    """The ``PROFILE-STORES.json`` entry for ``name`` beside a snapshot copy."""
+    manifest = backup_path.parent.parent / _PROFILE_MANIFEST_NAME
+    try:
+        doc = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    stores = doc.get("stores") if isinstance(doc, Mapping) else None
+    entry = stores.get(name) if isinstance(stores, Mapping) else None
+    return entry if isinstance(entry, Mapping) else None
+
+
+def _profile_entry_epoch(entry: Mapping[str, Any] | None) -> float | None:
+    if entry is None:
+        return None
+    try:
+        epoch = float(entry.get("carried_at_epoch"))
+    except (TypeError, ValueError):
+        return None
+    return epoch if epoch > 0 else None
+
+
+def _quick_check(path: Path) -> str:
+    """Bounded ``PRAGMA quick_check`` on a backup copy, read-only and sidecar-free."""
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, timeout=120.0)
+    except sqlite3.Error as exc:
+        return f"open_failed: {exc}"
+    try:
+        row = conn.execute("PRAGMA quick_check").fetchone()
+        return str(row[0]) if row is not None else "empty"
+    except sqlite3.Error as exc:
+        return f"check_failed: {exc}"
+    finally:
+        conn.close()
+
+
+def profile_backup_gate(
+    target: StoreTarget,
+    gate_policy: StoreBackupGatePolicy,
+    *,
+    now: float | None = None,
+) -> BackupGateResult:
+    """Find the newest attested off-SD Layer-2 snapshot copy for a profile store.
+
+    The copy must be under ``profile_backup_paths`` at
+    ``<snapshot>/hermes/profiles/<name>/state.db``, fresh within
+    ``profile_backup_max_age_hours`` from its manifest ``carried_at_epoch``
+    (file mtime fallback), and attested by its ``PROFILE-STORES.json`` entry:
+    a carried status, ``quick_check == "ok"`` and ``dst_bytes`` equal to the
+    file size.  An unreadable manifest falls back to a direct ``quick_check``
+    on the copy; any other gap fails closed with a coded reason.
+    """
+    if not gate_policy.enabled:
+        return BackupGateResult(checked=False, ok=True, reason="gate disabled by policy")
+    now = time.time() if now is None else now
+    newest: tuple[float, Path] | None = None
+    for root in gate_policy.profile_backup_paths:
+        base = Path(root).expanduser()
+        for pattern in (f"latest/hermes/profiles/{target.name}/state.db",
+                        f"*/hermes/profiles/{target.name}/state.db"):
+            for path in _safe_glob(base, pattern):
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+                if newest is None or mtime > newest[0]:
+                    newest = (mtime, path)
+    if newest is None:
+        return BackupGateResult(
+            checked=True, ok=False,
+            reason=f"profile_backup_missing: no state.db for profile {target.name!r} under "
+                   f"{list(gate_policy.profile_backup_paths)}")
+    path = newest[1]
+    entry = _profile_manifest_entry(path, target.name)
+    epoch = _profile_entry_epoch(entry)
+    if epoch is None:
+        try:
+            epoch = path.stat().st_mtime
+        except OSError:
+            epoch = None
+    if epoch is None:
+        return BackupGateResult(checked=True, ok=False, path=str(path),
+                                reason=f"profile_backup_unreadable: cannot stat {path}")
+    age_hours = max(0.0, (now - epoch) / 3600.0)
+    if age_hours > gate_policy.profile_backup_max_age_hours:
+        return BackupGateResult(
+            checked=True, ok=False, path=str(path), age_hours=age_hours,
+            reason=f"profile_backup_stale: copy is {age_hours:.1f} h old "
+                   f"(max {gate_policy.profile_backup_max_age_hours:g} h)")
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = -1
+    if entry is None:
+        integrity = _quick_check(path)
+        if integrity != "ok":
+            return BackupGateResult(
+                checked=True, ok=False, path=str(path), age_hours=age_hours,
+                integrity=integrity,
+                reason="profile_backup_unattested: manifest entry absent and PRAGMA "
+                       f"quick_check returned {integrity!r}")
+        return BackupGateResult(checked=True, ok=True, path=str(path), age_hours=age_hours,
+                                integrity=integrity, reason="manifest_unreadable_quick_check")
+    status = str(entry.get("status") or "")
+    if status not in _PROFILE_BACKUP_STATUSES:
+        return BackupGateResult(
+            checked=True, ok=False, path=str(path), age_hours=age_hours,
+            reason=f"profile_backup_status: manifest status {status or 'missing'!r} is not a "
+                   f"carried snapshot copy")
+    integrity = str(entry.get("quick_check") or "missing")
+    if integrity != "ok":
+        return BackupGateResult(
+            checked=True, ok=False, path=str(path), age_hours=age_hours, integrity=integrity,
+            reason="profile_backup_unattested: manifest entry has no quick_check=ok attestation "
+                   f"(got {integrity!r})")
+    try:
+        recorded = int(entry.get("dst_bytes"))
+    except (TypeError, ValueError):
+        recorded = None
+    if recorded is None or recorded != size:
+        return BackupGateResult(
+            checked=True, ok=False, path=str(path), age_hours=age_hours, integrity=integrity,
+            reason=f"profile_backup_size_mismatch: manifest dst_bytes={entry.get('dst_bytes')!r} "
+                   f"vs file {size}")
+    return BackupGateResult(checked=True, ok=True, path=str(path), age_hours=age_hours,
+                            integrity=integrity, reason="")
+
+
+def store_backup_gate(
+    target: StoreTarget,
+    policy: SessionStorePolicy,
+    *,
+    now: float | None = None,
+    check_integrity: bool | None = None,
+) -> BackupGateResult:
+    """The per-store backup gate: root uses ``root_backup_*``, a profile its manifest."""
+    if target.is_root:
+        return root_backup_gate(policy, now=now, check_integrity=check_integrity)
+    return profile_backup_gate(target, policy.store_backup_gate, now=now)
+
+
 # ---------------------------------------------------------------------------
 # Apply
 # ---------------------------------------------------------------------------
@@ -840,6 +1221,15 @@ class StoreReport:
     #: a non-empty value means the plan and the delete predicates diverged.
     unlisted_deleted_ids: tuple[str, ...] = ()
     deleted_ids: tuple[str, ...] = ()
+    #: Row counts vs the store's own caps (``None`` cap = no cap) and the age
+    #: floor the plan was classified at (``max(min_age_days, store TTL)``).
+    sessions_total: int = 0
+    messages_total: int = 0
+    sessions_cap: int | None = None
+    messages_cap: int | None = None
+    sessions_over: int = 0
+    messages_over: int = 0
+    age_floor_days: float | None = None
 
 
 def _candidate_rows(rows: Sequence[SessionRow]) -> tuple[dict[str, Any], ...]:
@@ -868,6 +1258,7 @@ def _report_for_plan(plan: StorePlan, policy: SessionStorePolicy, *, dry_run: bo
     factor = sizes.factor if sizes is not None else None
     estimate = int(sum(row.payload_bytes for row in chosen) * factor) if factor else 0
     size_before = max(sizes.fs_bytes, sizes.file_bytes) if sizes is not None else 0
+    limits = plan.limits
     return StoreReport(
         store=plan.target.name,
         path=str(plan.target.db_path),
@@ -877,7 +1268,7 @@ def _report_for_plan(plan: StorePlan, policy: SessionStorePolicy, *, dry_run: bo
         freelist_bytes=sizes.freelist_bytes if sizes is not None else 0,
         size_after=size_after,
         effective_after=effective_after,
-        ceiling=policy.max_store_bytes,
+        ceiling=limits.max_store_bytes if limits is not None else policy.max_store_bytes,
         over_by=plan.over_by,
         factor=factor,
         rows_considered=classification.total if classification is not None else 0,
@@ -897,6 +1288,13 @@ def _report_for_plan(plan: StorePlan, policy: SessionStorePolicy, *, dry_run: bo
         refused_ids=tuple(refused_ids),
         unlisted_deleted_ids=tuple(unlisted_deleted_ids),
         deleted_ids=tuple(deleted_ids),
+        sessions_total=plan.sessions_total,
+        messages_total=plan.messages_total,
+        sessions_cap=limits.max_sessions if limits is not None else policy.max_sessions,
+        messages_cap=limits.max_messages if limits is not None else policy.max_messages,
+        sessions_over=plan.sessions_over,
+        messages_over=plan.messages_over,
+        age_floor_days=limits.min_age_days if limits is not None else policy.min_age_days,
     )
 
 
@@ -917,16 +1315,63 @@ def _exact_candidates(store: Any, cutoff: float, min_age_cutoff: float,
     )
 
 
+def _try_acquire_store_lock(target: StoreTarget) -> tuple[str, Any]:
+    """Acquire the store's auto-maintenance flock through the admin door.
+
+    ``("held", (admin, handle))`` / ``("busy", None)`` when another maintenance
+    pass holds it / ``("unavailable", None)`` when the backend has no physical
+    admin (the prune proceeds; the prune verb keeps its own write guards).
+    """
+    from persistence.core.admin import AdminUnsupported
+    from persistence_assembly import open_store_admin, profile_scope
+
+    admin = open_store_admin(profile_scope(home=target.home), read_only=False)
+    if isinstance(admin, AdminUnsupported):
+        return "unavailable", None
+    handle = admin.try_acquire_auto_maintenance_lock()
+    if handle is None:
+        return "busy", None
+    return "held", (admin, handle)
+
+
+def _release_store_lock(held: Any) -> None:
+    if held is not None:
+        admin, handle = held
+        admin.release_auto_maintenance_lock(handle)
+
+
 def apply_store_plan(plan: StorePlan, policy: SessionStorePolicy, *,
                      now: float | None = None) -> StoreReport:
     """Delete one planned victim set through the persistence prune verb.
 
     The manifest is written by the caller before this runs (it covers every
-    store); this function only mutates the one store it was given.
+    store); this function only mutates the one store it was given.  The pass
+    holds the store's ``<db>.auto-maintenance.lock`` flock — the same lock the
+    native auto-prune takes — so a held lock is ``skipped_lock_held``, never a
+    blocking wait.
     """
     if plan.status != "planned" or plan.selection is None:
         return _report_for_plan(plan, policy, dry_run=False,
                                 status=plan.status if plan.status != "planned" else "no_victims")
+    try:
+        state, held = _try_acquire_store_lock(plan.target)
+    except Exception as exc:  # health: allow BLE001 -- a failing admin door must skip the store, never write lock-free
+        return _report_for_plan(
+            plan, policy, dry_run=False, status="skipped_lock_held",
+            detail=f"auto-maintenance lock unavailable: {type(exc).__name__}: {exc}")
+    if state == "busy":
+        return _report_for_plan(
+            plan, policy, dry_run=False, status="skipped_lock_held",
+            detail="another maintenance pass holds the store's auto-maintenance lock")
+    try:
+        return _apply_store_plan_locked(plan, policy, now=now)
+    finally:
+        _release_store_lock(held)
+
+
+def _apply_store_plan_locked(plan: StorePlan, policy: SessionStorePolicy, *,
+                             now: float | None = None) -> StoreReport:
+    """``apply_store_plan`` body, run while the store's maintenance flock is held."""
     cutoff = plan.selection.cutoff
     if cutoff is None:
         cutoff = math.nextafter(plan.selection.victims[-1].recency, math.inf)
@@ -1081,6 +1526,35 @@ def _over_ceiling(report: StoreReport) -> bool:
     return measured > report.ceiling
 
 
+def readiness(reports: Sequence[StoreReport]) -> dict[str, Any]:
+    """The G3b/G5b gate arithmetic: ready only with no breach, no victim and every gate ok.
+
+    ``phase1_ready`` and ``phase2_ready`` carry the same predicate — a dry run
+    is evaluated under whichever candidate policy it was invoked with — so a
+    receipt that reports ``true`` is the activation evidence for that policy.
+    """
+    not_ready: list[dict[str, Any]] = []
+    for report in reports:
+        reasons: list[str] = []
+        if report.status not in {"under_ceiling", "dry_run"}:
+            reasons.append(f"status={report.status}")
+        if report.over_by:
+            reasons.append(f"over_by={report.over_by}")
+        if report.sessions_over:
+            reasons.append(f"sessions_over={report.sessions_over}")
+        if report.messages_over:
+            reasons.append(f"messages_over={report.messages_over}")
+        if report.rows_selected:
+            reasons.append(f"rows_selected={report.rows_selected}")
+        gate = report.backup_gate or {}
+        if gate.get("checked") and not gate.get("ok"):
+            reasons.append("backup_gate")
+        if reasons:
+            not_ready.append({"store": report.store, "reasons": reasons})
+    ready = bool(reports) and not not_ready
+    return {"phase1_ready": ready, "phase2_ready": ready, "stores_not_ready": not_ready}
+
+
 def build_receipt(reports: Sequence[StoreReport], policy: SessionStorePolicy, *,
                   now: float, started: float, dry_run: bool,
                   kill_switch: bool) -> dict[str, Any]:
@@ -1100,6 +1574,13 @@ def build_receipt(reports: Sequence[StoreReport], policy: SessionStorePolicy, *,
             "root_backup_require": policy.root_backup_require,
             "root_backup_max_age_hours": policy.root_backup_max_age_hours,
             "root_backup_paths": list(policy.root_backup_paths),
+            "max_sessions": policy.max_sessions,
+            "max_messages": policy.max_messages,
+            "max_victims_per_store": policy.max_victims_per_store,
+            "store_overrides": {
+                name: asdict(override) for name, override in policy.store_overrides.items()
+            },
+            "store_backup_gate": asdict(policy.store_backup_gate),
         },
         "fleet": {
             "stores": len(reports),
@@ -1113,6 +1594,7 @@ def build_receipt(reports: Sequence[StoreReport], policy: SessionStorePolicy, *,
             "rows_refused": sum(report.rows_refused for report in reports),
             "rows_deleted": sum(report.rows_deleted for report in reports),
         },
+        "readiness": readiness(reports),
         "stores": [asdict(report) for report in reports],
     }
 
@@ -1196,8 +1678,8 @@ def _log_receipt(receipt: Mapping[str, Any]) -> None:
         if store.get("status") == "skipped_backup_gate":
             gate = store.get("backup_gate") or {}
             logger.warning(
-                "session-retention: store %s skipped — root backup gate: %s",
-                store.get("store"), gate.get("reason") or "no fresh integrity-checked backup",
+                "session-retention: store %s skipped — backup gate: %s",
+                store.get("store"), gate.get("reason") or "no fresh attested backup",
             )
 
 
@@ -1215,7 +1697,7 @@ def run_session_store_retention(
     store_names: Sequence[str] | None = None,
     receipt_path: Path | None = None,
     manifest_path: Path | None = None,
-    check_root_backup: bool | None = None,
+    verify_backup_integrity: bool = False,
 ) -> dict[str, Any]:
     """Plan every store, write the manifest, apply (or not), write the receipt.
 
@@ -1257,24 +1739,30 @@ def run_session_store_retention(
         return receipt
 
     plans = [plan_store(target, policy, now=now) for target in targets]
-    gate_checked = (not dry_run) if check_root_backup is None else bool(check_root_backup)
+    # The per-store backup gate is recorded for EVERY store in every mode: a dry
+    # run attests at age/manifest level (no multi-minute integrity scan), a live
+    # run also runs the root full integrity check, and either mode forces it on
+    # with verify_backup_integrity (the G4a activation receipt).
+    check_integrity: bool | None = None
+    if verify_backup_integrity:
+        check_integrity = True
+    elif dry_run:
+        check_integrity = False
     manifest_reports: list[StoreReport] = []
     ready: list[StorePlan] = []
     gates: dict[str, dict[str, Any]] = {}
     for plan in plans:
-        gate: dict[str, Any] = {"checked": False, "reason": "dry_run"}
-        if plan.target.is_root and gate_checked and plan.status == "planned":
-            result = root_backup_gate(policy, now=now)
-            gate = {"checked": result.checked, "ok": result.ok, "path": result.path,
-                    "age_hours": result.age_hours, "integrity": result.integrity,
-                    "reason": result.reason}
-            gates[plan.target.name] = gate
-            if not result.ok:
+        result = store_backup_gate(plan.target, policy, now=now, check_integrity=check_integrity)
+        gate: dict[str, Any] = {"checked": result.checked, "ok": result.ok, "path": result.path,
+                                "age_hours": result.age_hours, "integrity": result.integrity,
+                                "reason": result.reason}
+        gates[plan.target.name] = gate
+        if plan.status == "planned" and plan.selection is not None:
+            if not dry_run and not result.ok:
                 manifest_reports.append(_report_for_plan(
                     plan, policy, dry_run=dry_run, status="skipped_backup_gate",
                     backup_gate=gate))
                 continue
-        if plan.status == "planned" and plan.selection is not None:
             manifest_reports.append(_report_for_plan(
                 plan, policy, dry_run=dry_run,
                 status="dry_run" if dry_run else "planned",
@@ -1323,13 +1811,20 @@ def run_session_store_retention(
 __all__ = [
     "DEFAULT_KEEP_SOURCES",
     "DEFAULT_MAX_STORE_BYTES",
+    "DEFAULT_MAX_VICTIMS_PER_STORE",
     "DEFAULT_MIN_AGE_DAYS",
+    "DEFAULT_PROFILE_BACKUP_MAX_AGE_HOURS",
+    "DEFAULT_PROFILE_BACKUP_PATHS",
+    "DEFAULT_STORE_RETENTION_DAYS",
     "KILL_SWITCH_ENV",
     "BackupGateResult",
     "Classification",
     "Selection",
     "SessionRow",
     "SessionStorePolicy",
+    "StoreBackupGatePolicy",
+    "StoreLimits",
+    "StoreOverride",
     "StorePlan",
     "StoreReport",
     "StoreSizes",
@@ -1347,10 +1842,15 @@ __all__ = [
     "plan_store",
     "policy_from_config",
     "policy_line",
+    "profile_backup_gate",
+    "readiness",
     "receipt_summary_line",
     "root_backup_gate",
     "run_session_store_retention",
     "select_victims",
+    "store_backup_gate",
+    "store_limits",
+    "store_retention_days",
     "write_manifest",
     "write_receipt",
 ]

@@ -1394,14 +1394,16 @@ disables) runs at gateway startup after boot recovery:
   closes turns nobody came back for.
 
 **Admission-row retention** (`sessions.admission_retention_days`, default `30`, minimum `8`, `0`
-disables) runs on the automatic-maintenance pass (`sessions.auto_prune: true` or
-`sessions.auto_archive: true`): one bounded batch (at most 200 rows per pass) of terminal
-`session_admissions` rows settled longer than the window ago is deleted together with their stored
-results (`gateway.admission.result.v1.*` `state_meta` keys, the largest part of a settled turn's
+disables) runs on the automatic-maintenance pass only when `sessions.auto_prune: true`;
+`sessions.auto_archive: true` alone only archives idle sessions and does not prune admission rows:
+one bounded batch (at most 200 rows per pass) of terminal `session_admissions` rows settled longer
+than the window ago is deleted together with their stored results
+(`gateway.admission.result.v1.*` `state_meta` keys, the largest part of a settled turn's
 bytes) and recorded waits, and the pass's `VACUUM` trigger counts the freed rows. Unsettled rows
 (`queued`/`started`/`unknown`) and in-flight `steering` results are never pruned, and the 7-day
-exact-retry horizon is never cut: `admission_retention_days` below `8` is refused. The session
-transcript stays — it is the audit history; admission rows are delivery machinery.
+exact-retry horizon is never cut: `admission_retention_days` below `8` (including `0`, `None`, or
+a boolean) is treated as disabled, not an error. The session transcript stays — it is the audit
+history; admission rows are delivery machinery.
 
 **Lost async-completion replays.** A delegated background child's completion whose delivery was
 dropped before it reached its parent (attempt budget spent, or past the 48 h startup replay window)

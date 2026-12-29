@@ -2,3 +2,4 @@
 # A new line needs a persistence-owner review (see Making storage changes in the session storage guide).
 hermes_cli/backup_sqlite.py	integrity check of the emergency snapshot copy; stdlib-only so Desktop runs it without app imports
 hermes_cli/session_store_retention.py	bounded session-store retention measures each store read-only (PRAGMA/dbstat sizes and the session-row scan) before planning; the prune itself goes through the persistence prune_sessions verb, and moving the read-only measures onto a contract verb is follow-up work
+scripts/state_db_hygiene.py	one-off offline migration: delivery_obligations parity DDL on profile state.db stores and orphan lock-file cleanup (dry-run default, live-holder refusal, per-store backup, 0 rows created)

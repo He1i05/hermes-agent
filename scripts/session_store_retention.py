@@ -50,6 +50,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -135,6 +136,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                              "(default: discord,telegram,slack,whatsapp,signal)")
     parser.add_argument("--root-backup-gate", choices=("require", "skip"), default=None,
                         help="root-store backup precondition (default: config)")
+    parser.add_argument("--verify-backup-integrity", action="store_true",
+                        help="run the root backup's full PRAGMA integrity_check even in a "
+                             "dry run (the G4a activation receipt; can take ~12 min)")
     parser.add_argument("--receipt", type=Path, default=None, help="receipt JSON path")
     parser.add_argument("--manifest", type=Path, default=None, help="victim manifest path")
     parser.add_argument("--json", action="store_true", help="print the receipt JSON on stdout")
@@ -154,7 +158,11 @@ def _policy(args: argparse.Namespace) -> SessionStorePolicy:
         gate = True
     elif args.root_backup_gate == "skip":
         gate = False
-    return SessionStorePolicy(
+    # ``replace`` keeps every field parsed from ``retention.sessions`` that has
+    # no CLI flag (row caps, per-store overrides, per-store backup gate, backup
+    # age/path/integrity knobs); only the flags below override the config.
+    return replace(
+        policy,
         max_store_bytes=(policy.max_store_bytes if args.max_store_mb is None
                          else max(1, args.max_store_mb) * 1024 * 1024),
         min_age_days=policy.min_age_days if args.min_age_days is None else max(0.0, args.min_age_days),
@@ -162,9 +170,6 @@ def _policy(args: argparse.Namespace) -> SessionStorePolicy:
                         else max(0, args.headroom_mb) * 1024 * 1024),
         keep_sources=policy.keep_sources if sources is None else sources,
         root_backup_require=gate,
-        root_backup_max_age_hours=policy.root_backup_max_age_hours,
-        root_backup_paths=policy.root_backup_paths,
-        root_backup_verify_integrity=policy.root_backup_verify_integrity,
     )
 
 
@@ -210,6 +215,7 @@ def main(argv: list[str] | None = None) -> int:
         store_names=args.store,
         receipt_path=args.receipt,
         manifest_path=args.manifest,
+        verify_backup_integrity=args.verify_backup_integrity,
     )
     if args.json:
         print(json.dumps(receipt, indent=2, sort_keys=True))

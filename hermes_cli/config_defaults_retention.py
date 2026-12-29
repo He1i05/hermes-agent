@@ -60,5 +60,22 @@ RETENTION_DEFAULTS: dict[str, Any] = {
         "root_backup_max_age_hours": 36,
         "root_backup_paths": ["/mnt/mainpc/hermes-backup", "~/.hermes/backups"],
         "root_backup_verify_integrity": True,
+        # Per-store backstop override: `store_overrides.<store>` carries any of
+        # max_store_mb / max_sessions / max_messages; a missing key inherits the
+        # global value (max_sessions / max_messages unset = no row cap).  The
+        # planner's age floor is never lowered by an override: it is the larger
+        # of min_age_days and that store's own `sessions.retention_days`.
+        "store_overrides": {},
+        # Per-store backup gate: every live prune (this tool and the gateway's
+        # native auto-maintenance pass) must be preceded by a fresh, attested
+        # backup of THAT store.  Root uses root_backup_*; a profile store uses
+        # an off-SD Layer-2 snapshot copy under profile_backup_paths, attested
+        # `quick_check=ok` in its PROFILE-STORES.json manifest entry.
+        "store_backup_gate": {
+            "enabled": True,
+            "profile_backup_paths": ["/mnt/mainpc/hermes-backup"],
+            "profile_backup_max_age_hours": 96,
+            "profile_backup_verify": "attested_quick_check",
+        },
     },
 }

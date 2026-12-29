@@ -182,8 +182,8 @@ database:
   # `hermes sessions set-journal-mode delete` (see Sessions).
   journal_mode: wal
 
-  # Durability level for every state.db connection: OFF, NORMAL, FULL,
-  # EXTRA (or 0-3). Unset leaves SQLite's compile-time default, which
+  # Durability level (`database.synchronous`) for every state.db connection: OFF, NORMAL,
+  # FULL, EXTRA (or 0-3). Unset leaves SQLite's compile-time default, which
   # differs between interpreter builds. On macOS this is a floor, not a
   # pin: values below FULL are refused to protect against Darwin fsync
   # reordering; EXTRA is honored.

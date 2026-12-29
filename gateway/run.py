@@ -3986,6 +3986,29 @@ def _profile_sessions_dir(launch: Optional[tuple[Path, Path]]) -> Path:
     return home / "sessions"
 
 
+def _state_db_backup_gate(scope) -> Optional[str]:
+    """Why the per-store backup gate refuses a live native pass, or ``None`` when it passes.
+
+    ``sessions.auto_prune`` deletes rows, so every live write is gated on a
+    fresh, attested backup of THAT store (root: ``retention.sessions.root_backup_*``;
+    a profile: the Layer-2 ``PROFILE-STORES.json`` attestation).  A refusing
+    gate performs no prune and stamps no throttle, so the next tick retries.
+    """
+    from hermes_cli.config import load_config as _load_full_config
+    from hermes_cli.session_store_retention import StoreTarget, policy_from_config, store_backup_gate
+
+    retention = _load_full_config().get("retention") or {}
+    section = retention.get("sessions") if isinstance(retention, dict) else None
+    policy = policy_from_config(section)
+    target = StoreTarget(name=scope.name, home=scope.profile_dir,
+                         db_path=scope.profile_dir / "state.db",
+                         is_root=scope.name == "default")
+    gate = store_backup_gate(target, policy)
+    if gate.checked and not gate.ok:
+        return gate.reason or "backup gate failed"
+    return None
+
+
 def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None) -> None:
     """Stale-session auto-archive plus auto-prune/VACUUM for ONE profile's state.db; both are gated
     by sessions.min_interval_hours (VACUUM additionally by its own throttles). Opens its own handle
@@ -3996,7 +4019,10 @@ def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = Non
     the LAUNCH profile's retention settings and a multiplexed secondary was never archived, pruned
     or vacuumed by anyone — the dashboard/serve trigger defers to the gateway for every profile a
     gateway owns (``web_server_sessions``). *launch* carries the launch home's configured transcript
-    dir (:func:`_launch_sessions_dir`) so its override still governs its own profile."""
+    dir (:func:`_launch_sessions_dir`) so its override still governs its own profile.
+
+    The prune still evaluates the per-store backup gate first (:func:`_state_db_backup_gate`):
+    a failing gate logs the skip and returns before any prune or admission delete."""
     from hermes_cli.config import load_config as _load_full_config
     _sess_cfg = (_load_full_config().get("sessions") or {})
     if not (_sess_cfg.get("auto_archive", False) or _sess_cfg.get("auto_prune", False)):
@@ -4012,6 +4038,11 @@ def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = Non
                 store, idle_days=float(_sess_cfg.get("auto_archive_days", 3)),
                 min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)))
         if _sess_cfg.get("auto_prune", False):
+            gate_reason = _state_db_backup_gate(scope)
+            if gate_reason is not None:
+                logger.warning("state.db auto-maintenance skipped: backup gate failed (%s)",
+                               gate_reason)
+                return
             run_auto_prune_and_vacuum(
                 store, open_store_admin(scope, read_only=False), store_home=scope.profile_dir,
                 media_root=str(native_inputs_root()),
