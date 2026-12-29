@@ -2,19 +2,28 @@
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.messages import _decode_display_metadata, _encode_display_metadata
 
+# One statement, hoisted so its plan is inspectable (tests assert it stays a bounded index search
+# on ``idx_messages_display_page``: ``settle_reply_visibility`` runs on the gateway reply path).
+_SETTLE_ROWS_SQL = (
+    "SELECT id, display_metadata, display_kind FROM messages WHERE session_id = ? "
+    "AND role = 'assistant' AND (active = 1 OR compacted = 1) AND (? IS NULL OR id = ?) "
+    "AND json_valid(display_metadata) AND (json_extract(display_metadata, '$.pending_silence_turn') = ? "
+    "OR json_extract(display_metadata, '$.settled_silence_turn') = ?)"
+)
+_SETTLE_ROW_SQL = "UPDATE messages SET display_kind = ?, display_metadata = ? WHERE id = ? AND session_id = ?"
+
 
 def settle_reply_visibility(holder: StoreHolder, session_id: str, message_id: int | None, *, turn_id: str, hidden: bool) -> bool:
     """Settle one addressed row, or every hold-owned row of the exact turn."""
     def _do(conn):
-        rows = conn.execute(
-            "SELECT id, display_metadata, display_kind FROM messages WHERE session_id = ? "
-            "AND role = 'assistant' AND (active = 1 OR compacted = 1) AND (? IS NULL OR id = ?) "
-            "AND json_valid(display_metadata) AND (json_extract(display_metadata, '$.pending_silence_turn') = ? "
-            "OR json_extract(display_metadata, '$.settled_silence_turn') = ?)",
-            (session_id, message_id, message_id, turn_id, turn_id)).fetchall()
+        rows = conn.execute(_SETTLE_ROWS_SQL,
+                            (session_id, message_id, message_id, turn_id, turn_id)).fetchall()
         if not rows or not turn_id:
             return False
         kind = 'hidden' if hidden else None
+        # Decode each matched row's metadata once, then reuse it for the write: the decode is a
+        # JSON parse per row and used to run twice for every row that settled.
+        matched = []
         for row in rows:
             metadata = _decode_display_metadata(row[1]) or {}
             if metadata.get('pending_silence_turn') != turn_id:
@@ -22,13 +31,14 @@ def settle_reply_visibility(holder: StoreHolder, session_id: str, message_id: in
                     return False
             elif row[2] != 'hidden':
                 return False
-        for row in rows:
-            metadata = _decode_display_metadata(row[1]) or {}
+            matched.append((row[0], metadata))
+        for row_id, metadata in matched:
             metadata.pop('pending_silence_turn', None)
             metadata['settled_silence_turn'] = turn_id
-            conn.execute("UPDATE messages SET display_kind = ?, display_metadata = ? WHERE id = ? AND session_id = ?",
-                         (kind, _encode_display_metadata(metadata), row[0], session_id))
+            conn.execute(_SETTLE_ROW_SQL, (kind, _encode_display_metadata(metadata), row_id, session_id))
         return True
+    # Presentation settlement is not turn-aborting: settle_local_reply catches a failure and leaves
+    # the hold pending for the durable receipt to retry, so it keeps the routine write patience.
     return holder._execute_write(_do)
 
 

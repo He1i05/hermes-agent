@@ -614,3 +614,45 @@ def acer_preflight_gate(
     return _handle_acer_unavailable(
         conn, task, result, snapshot, lease, settings.unreachable_fallback, failure_limit
     )
+
+
+def run_spawn_preflight(
+    conn,
+    task,
+    workspace,
+    result,
+    *,
+    board: Optional[str],
+    failure_limit: int,
+    spawn_fn,
+    overflow_routed: bool = False,
+    acer_gate=None,
+    ssh_gate=None,
+) -> Optional[AcerGateDecision]:
+    """Acer availability preflight, then the SSH spawn preflight for one claimed task.
+
+    ``None`` means the spawn was refused and a failure was already booked; otherwise the
+    returned gate carries any keep-awake lease acquired for the spawn.  The gates are injected
+    so the dispatcher's ``kanban_db_dispatch`` module remains the monkeypatch seam.
+    """
+    from hermes_cli.kanban_ssh_preflight import SSH_FALLBACK_LOCAL, ssh_preflight_gate
+
+    gate = acer_gate or acer_preflight_gate
+    ssh = ssh_gate or ssh_preflight_gate
+    acer = gate(
+        conn, task, workspace, result, board=board, failure_limit=failure_limit, spawn_fn=spawn_fn,
+    )
+    if acer.action == ACER_GATE_ABORT:
+        return None
+    if acer.action == ACER_GATE_FALLBACK_LOCAL:
+        return acer
+    ssh_decision = ssh(
+        conn, task, workspace, result, board=board, failure_limit=failure_limit, spawn_fn=spawn_fn,
+        overflow_routed=overflow_routed,
+    )
+    if ssh_decision is None:
+        release_owned_lease(acer.lease)
+        return None
+    if ssh_decision == SSH_FALLBACK_LOCAL:
+        release_owned_lease(acer.lease)
+    return acer

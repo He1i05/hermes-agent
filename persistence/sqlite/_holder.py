@@ -287,7 +287,10 @@ class StoreHolder:
     # writer connection it made every queued writer wait out a checkpoint of a 1.0-1.6 GB store
     # (measured p50 15 s, max 202 s), and the delegation-ledger sweep's 10 s patience
     # (LEDGER_PATIENCE_S) was the first waiter refused (StoreContention, 2026-12-01..04).
-    _CHECKPOINT_EVERY_N_WRITES = 50
+    # 10 (was 50): the writer connection now runs with wal_autocheckpoint=0, so the only thing
+    # bounding WAL growth between passes is this cadence; the cooldown still rates the actual
+    # checkpoint to at most one per _CHECKPOINT_COOLDOWN_S.
+    _CHECKPOINT_EVERY_N_WRITES = 10
     # Never checkpoint a store whose WAL has not reached this. A WAL keeps its high-water file
     # size after a checkpoint, so past this floor the cooldown below is the real rate limit.
     _CHECKPOINT_MIN_WAL_BYTES = 1 << 20
@@ -517,7 +520,7 @@ class StoreHolder:
         if not _fts_table_probe(self, conn.cursor(), "messages_fts"):
             raise StoreContention("full-text search is off")
         self._wal_active = _on_disk_journal_mode(conn) == "wal"
-        apply_database_pragmas(conn, db_label="state.db")
+        apply_database_pragmas(conn, db_label="state.db", writer=True)
         conn.execute("PRAGMA foreign_keys=ON")
         _init_schema(self, for_fts_repair=True)
         self._protect_writer()
@@ -616,7 +619,9 @@ class StoreHolder:
             # Existing WAL/SHM files may predate the main-file hardening;
             # normalize any sidecars that became visible during WAL setup.
             _secure_state_db_files(self.db_path)
-            apply_database_pragmas(conn, db_label="state.db")
+            # writer=True: disable SQLite's commit-time auto-checkpoint unless configured; the holder
+            # checkpoints PASSIVE off the writer mutex (see _maybe_wal_checkpoint).
+            apply_database_pragmas(conn, db_label="state.db", writer=True)
             conn.execute("PRAGMA foreign_keys=ON")
         except BaseException:
             self._close_connection_quietly(conn)
@@ -1500,10 +1505,12 @@ class StoreHolder:
         Called after every ``_CHECKPOINT_EVERY_N_WRITES`` commits. The cooldown is what bounds
         a busy store: a WAL keeps its high-water file size after a checkpoint, so once a store
         has passed the size floor this checkpoints roughly every ``_CHECKPOINT_COOLDOWN_S`` of
-        writes. Small increments are the point — they keep the WAL clear of SQLite's own
-        1000-page auto-checkpoint, which fires inside ``commit()``, i.e. inside the writer
-        mutex, where it cannot be moved; the floor only spares stores whose WAL never got that
-        big. Never raises; a skipped checkpoint is retried at the next interval.
+        writes. Small increments are the point — the writer connection runs with
+        ``wal_autocheckpoint=0`` (see ``apply_database_pragmas(writer=True)``), so SQLite no
+        longer fires its own 1000-page checkpoint inside ``commit()``, i.e. inside the writer
+        mutex, where it stalled every queued writer; this pass is what keeps the WAL small. The
+        floor only spares stores whose WAL never got big. Never raises; a skipped checkpoint is
+        retried at the next interval.
         """
         if self.read_only or not self._wal_active:
             return

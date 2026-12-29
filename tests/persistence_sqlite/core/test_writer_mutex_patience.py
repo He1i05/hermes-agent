@@ -7,7 +7,9 @@ damage). The cases pin it end to end:
 * best-effort activity and lease-shaped writes give up inside their patience while the mutex is held;
 * the refusal is classified as in-process contention, not a foreign SQLite writer;
 * the refusal names the in-process holder (thread, call site, held-for) without SQL or values;
-* queued token accounting that hits the refusal keeps the delta and applies it once the mutex frees.
+* queued token accounting that hits the refusal keeps the delta and applies it once the mutex frees;
+* the turn-aborting dispatch record waits out the transcript budget, not the routine one;
+* a dispatch prune checks the ledger boundary by read, so nothing due takes no writer lock.
 """
 
 import logging
@@ -17,6 +19,7 @@ import time
 
 import pytest
 
+from persistence.conversation.messages import NewMessage
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence.sqlite._state.write import WriterMutexTimeout
 from storage_errors import is_sqlite_lock_error
@@ -152,3 +155,57 @@ def test_queued_token_delta_survives_a_mutex_refusal(db, monkeypatch, caplog):
     assert db.flush_token_counts(timeout=10.0)
     row = get_session(db, "owned")
     assert (row["input_tokens"], row["output_tokens"]) == (7, 3), "queued token delta was lost"
+
+
+def test_record_tool_attempt_uses_transcript_patience(backend, scope_a, monkeypatch):
+    """A dispatch record is a turn-aborting write: it gets the transcript budget, not the routine one."""
+    store = backend.open(scope_a)
+    holder = store.holder()
+    session_id = "attempts"
+    create_session(holder, session_id, "test")
+    store.messages.append_batch(session_id, [NewMessage(
+        role="assistant", content="", message_uid="req",
+        tool_calls=({"id": "call-1", "type": "function",
+                     "function": {"name": "terminal", "arguments": "{}"}},),
+        tool_call_uids={"call-1": "uid-1"},
+    )])
+    assert store.coordination.try_acquire_turn_lease(session_id=session_id, holder="turn", ttl_seconds=300.0)
+    monkeypatch.setattr(StoreHolder, "_WRITE_PATIENCE_S", 0.05)
+    monkeypatch.setattr(StoreHolder, "_TRANSCRIPT_WRITE_PATIENCE_S", 0.5)
+    writer, release = _hold_writer_mutex(holder, hold_s=0.2)
+    try:
+        assert store.messages.record_tool_attempt(
+            session_id, message_uid="req", call_id="call-1", call_uid="uid-1",
+            attempt_uid="attempt-1", turn_lease_holder="turn") is True
+    finally:
+        release.set()
+        writer.join(5)
+    assert store.messages.tool_attempt_counts(session_id, "req") == {"uid-1": 1}
+
+
+def test_prune_not_run_when_under_threshold(monkeypatch):
+    """A recent ledger under the terminal cap: the dispatch prune reads, finds nothing due, and takes no writer lock."""
+    import persistence.sqlite.authority.coordination as coordination_module
+    from agent.subagents import background as ad
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+
+    ad._reset_for_tests()
+    try:
+        ad._persist_dispatch({"delegation_id": "recent-1", "session_key": "s", "origin_ui_session_id": "ui",
+                              "parent_session_id": "p", "dispatched_at": time.time()})
+        store = open_persistence(profile_scope())
+        try:
+            holder = raw_holder(store)
+            monkeypatch.setattr(coordination_module, "LEDGER_PATIENCE_S", 0.1)
+            writer, release = _hold_writer_mutex(holder, hold_s=5)
+            try:
+                # A prune here would block on the held mutex and refuse within the 0.1 s ledger wait.
+                ad._prune_durable_records()
+            finally:
+                release.set()
+                writer.join(5)
+        finally:
+            store.close()
+    finally:
+        ad._reset_for_tests()

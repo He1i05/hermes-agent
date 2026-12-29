@@ -56,6 +56,9 @@ _setup_lock = threading.Lock()
 
 _HANDOFF_FAIL_SQL = "UPDATE sessions SET handoff_state = 'failed', handoff_error = ? WHERE "
 
+# The prune's settled set: terminal rows that are not pending report promises, minus the protected routes.
+_SETTLED_DELEGATIONS_SQL = "state!='running' AND delivery_state!='pending'" + KEEP_PROTECTED_ROUTES_SQL
+
 
 def _require_settled(holder, conn, session_id: str) -> None:
     """Refuse a handoff while durable work owns ``session_id``'s runtime lineage: a queued, started or unknown
@@ -191,9 +194,10 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
 
-    def _ledger_write(self, fn):
+    def _ledger_write(self, fn, *, warn_on_timeout: bool = True):
         """One ledger transaction on the store's writer (BEGIN IMMEDIATE) with the ledgers' lock wait."""
-        return self._store.holder()._execute_write(fn, patience_s=LEDGER_PATIENCE_S)
+        return self._store.holder()._execute_write(fn, patience_s=LEDGER_PATIENCE_S,
+                                                   warn_on_timeout=warn_on_timeout)
 
     def _ledger_read(self, read):
         """``read(conn)`` on a read connection with the ledgers' lock wait."""
@@ -359,6 +363,9 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                 "DELETE FROM session_turn_leases WHERE conversation_id = ? AND holder = ?",
                 (conversation_id, holder))
         with translated():
+            # Turn cleanup, not turn-aborting: TurnLease.release catches a refusal and retries on the
+            # scheduler until it lands or the row expires (then any acquirer reclaims it), so the
+            # routine write patience is intentional.
             store._execute_write(_do)
 
     def turn_lease_expires_at(self, *, session_id: SessionId, holder: str) -> Optional[float]:
@@ -549,7 +556,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         (``KEEP_PROTECTED_ROUTES_SQL``)."""
         cutoff = time.time() - DELEGATION_RETENTION_SECONDS
         keep = KEEP_PROTECTED_ROUTES_SQL
-        settled = "state!='running' AND delivery_state!='pending'" + keep
+        settled = _SETTLED_DELEGATIONS_SQL
         def _do(conn):
             conn.execute(
                 "DELETE FROM async_delegations WHERE delivery_state='delivered' AND updated_at < ?" + keep, (cutoff,))
@@ -660,8 +667,14 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                     continue
                 orphans.append((delegation_id, payload, completed_at, dispatched_at))
             return _replay_pending(conn, orphans, now)
-        with translated():
-            return self._ledger_write(_do)
+        try:
+            with translated():
+                # Best-effort sweep: the caller (agent/subagents/background.py) already swallows
+                # and debug-logs a refused sweep, so a busy writer is a skipped sweep, not an
+                # alarming writer-owner WARNING in the logs.
+                return self._ledger_write(_do, warn_on_timeout=False)
+        except StoreContention:
+            return ()
 
     def _update_delivery(self, sql: str, params: tuple) -> bool:
         """Run one UPDATE on the ledger; True iff exactly one row changed."""
@@ -879,6 +892,20 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                                 _startup_replay_params(time.time())).fetchone()
         with translated():
             return self._ledger_read(_read) is not None
+
+    def delegation_prune_due(self) -> bool:
+        """One read matching :meth:`prune_delegation_ledger`'s delete and cap predicates, without the writer mutex."""
+        cutoff = time.time() - DELEGATION_RETENTION_SECONDS
+        keep = KEEP_PROTECTED_ROUTES_SQL
+        settled = _SETTLED_DELEGATIONS_SQL
+        def _read(conn):
+            if conn.execute("SELECT 1 FROM async_delegations WHERE delivery_state='delivered' AND updated_at < ?"
+                            + keep + " LIMIT 1", (cutoff,)).fetchone():
+                return True
+            count = conn.execute("SELECT COUNT(*) FROM async_delegations WHERE " + settled).fetchone()[0]
+            return count > DELEGATION_MAX_RETAINED_TERMINAL
+        with translated():
+            return self._ledger_read(_read)
 
     # The owner stamps of the completions ``sweep_orphaned_completions`` would consider.
     def list_orphan_completion_owners(self, *, now: float) -> frozenset[RecordedOwner]:

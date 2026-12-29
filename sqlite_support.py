@@ -763,32 +763,45 @@ def _apply_synchronous_pragma(conn: sqlite3.Connection, raw_value: Any, *, db_la
         conn.execute(f"PRAGMA synchronous={level}")
 
 
-def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.db") -> None:
+def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.db", writer: bool = False) -> None:
     """Apply optional performance and WAL-sizing PRAGMAs from ``config.yaml``.
 
     Journal mode is NOT handled here (owned by :func:`apply_wal_with_fallback`). ``database:`` keys: ``cache_size``
     (negative = KiB, positive = pages), ``mmap_size`` (bytes, 0 = off), ``temp_store`` (0-3), ``wal_autocheckpoint``
     (pages), ``journal_size_limit`` (bytes), ``synchronous`` (unset leaves the compile-time default, which differs
     between bundled/distro/Homebrew builds). Best-effort: failures are ignored so DB init never breaks on a
-    malformed section. Applied to ALL connection types: writer, read_only, WAL readers."""
+    malformed section. Applied to ALL connection types: writer, read_only, WAL readers.
+
+    ``writer=True`` (the store holder's writer connection only) turns SQLite's commit-time
+    auto-checkpoint OFF (``wal_autocheckpoint=0``) when ``database.wal_autocheckpoint`` is unset. That
+    auto-checkpoint copies pages inside ``commit()``, i.e. while the writer mutex is held, so on a large
+    store it stalls every queued writer; the holder's own PASSIVE checkpoint runs off the mutex
+    (``StoreHolder._maybe_wal_checkpoint``). An explicitly configured value is honoured."""
     try:
         from hermes_cli.config import cfg_get, load_config_readonly  # local: avoids a circular import
         cfg = load_config_readonly()
     except Exception:
-        return
-    for pragma_name in ("cache_size", "mmap_size", "temp_store", "wal_autocheckpoint", "journal_size_limit"):
-        if (raw_value := cfg_get(cfg, "database", pragma_name, default=None)) is None:
-            continue
-        try:
-            value = int(str(raw_value).strip())
-        except (TypeError, ValueError):
-            logger.warning("%s: ignoring non-integer database.%s=%r", db_label, pragma_name, raw_value)
-            continue
+        cfg = None
+    wal_autocheckpoint_applied = False
+    if cfg is not None:
+        for pragma_name in ("cache_size", "mmap_size", "temp_store", "wal_autocheckpoint", "journal_size_limit"):
+            if (raw_value := cfg_get(cfg, "database", pragma_name, default=None)) is None:
+                continue
+            try:
+                value = int(str(raw_value).strip())
+            except (TypeError, ValueError):
+                logger.warning("%s: ignoring non-integer database.%s=%r", db_label, pragma_name, raw_value)
+                continue
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute(f"PRAGMA {pragma_name}={value}")
+                if pragma_name == "wal_autocheckpoint":
+                    wal_autocheckpoint_applied = True
+        # Last: sizing pragmas cannot change durability (see _apply_synchronous_pragma).
+        if (raw_synchronous := cfg_get(cfg, "database", "synchronous", default=None)) is not None:
+            _apply_synchronous_pragma(conn, raw_synchronous, db_label=db_label)
+    if writer and not wal_autocheckpoint_applied:
         with contextlib.suppress(sqlite3.OperationalError):
-            conn.execute(f"PRAGMA {pragma_name}={value}")
-    # Last: sizing pragmas cannot change durability (see _apply_synchronous_pragma).
-    if (raw_synchronous := cfg_get(cfg, "database", "synchronous", default=None)) is not None:
-        _apply_synchronous_pragma(conn, raw_synchronous, db_label=db_label)
+            conn.execute("PRAGMA wal_autocheckpoint=0")
 
 
 def _version_tuple(parts: Iterable[object]) -> tuple[int, int, int]:

@@ -274,3 +274,50 @@ class TestPerformancePragmasEndToEnd:
             assert self._read(ro._conn) == defaults
         finally:
             ro.close()
+
+
+class TestWriterAutoCheckpointDefault:
+    """The writer connection runs with SQLite's commit-time auto-checkpoint off unless configured.
+
+    With ``database:`` unset, SQLite's compile default (1000 pages) fires a checkpoint inside
+    ``commit()`` while the writer mutex is held; on a large store that stalls every queued writer.
+    The holder checkpoints PASSIVE on a dedicated connection off the mutex instead, and an explicit
+    ``database.wal_autocheckpoint`` is still honoured.
+    """
+
+    @staticmethod
+    def _home(tmp_path, monkeypatch, config_text=None):
+        monkeypatch.setattr(
+            sqlite_support, "is_sqlite_wal_reset_vulnerable",
+            lambda version_info=None: False,
+        )
+        home = tmp_path / "hermes_home"
+        home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        if config_text is not None:
+            (home / "config.yaml").write_text(config_text)
+        return home
+
+    @staticmethod
+    def _wal_autocheckpoint(conn):
+        return conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+
+    def test_writer_autocheckpoint_off_by_default(self, tmp_path, monkeypatch):
+        from persistence.sqlite._holder import StoreHolder
+
+        home = self._home(tmp_path, monkeypatch)
+        db = StoreHolder(db_path=home / "state.db")
+        try:
+            assert self._wal_autocheckpoint(db._conn) == 0
+        finally:
+            db.close()
+
+    def test_writer_autocheckpoint_honors_explicit_config(self, tmp_path, monkeypatch):
+        from persistence.sqlite._holder import StoreHolder
+
+        home = self._home(tmp_path, monkeypatch, "database:\n  wal_autocheckpoint: 250\n")
+        db = StoreHolder(db_path=home / "state.db")
+        try:
+            assert self._wal_autocheckpoint(db._conn) == 250
+        finally:
+            db.close()

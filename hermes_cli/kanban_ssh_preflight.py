@@ -82,13 +82,16 @@ def ssh_profile_settings(profile_home: str | os.PathLike[str]) -> Optional[SshPr
     )
 
 
-def ssh_base_argv(*, host: str, user: str, port: int, key: str) -> list[str]:
+def ssh_base_argv(
+    *, host: str, user: str, port: int, key: str, connect_timeout: Optional[float] = None,
+) -> list[str]:
     """Shared ``ssh`` option/target prefix (no remote command)."""
+    timeout = 10 if connect_timeout is None else connect_timeout
     cmd = [
         "ssh",
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=accept-new",
-        "-o", "ConnectTimeout=10",
+        "-o", f"ConnectTimeout={timeout:g}",
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",
     ]
@@ -100,10 +103,13 @@ def ssh_base_argv(*, host: str, user: str, port: int, key: str) -> list[str]:
     return cmd
 
 
-def preflight_argv(settings: SshProfileSettings, remote_workspace: str) -> list[str]:
+def preflight_argv(
+    settings: SshProfileSettings, remote_workspace: str, *, connect_timeout: Optional[float] = None,
+) -> list[str]:
     """The single preflight ssh invocation: prints the marker and creates the remote workspace."""
     return ssh_base_argv(
         host=settings.host, user=settings.user, port=settings.port, key=settings.key,
+        connect_timeout=connect_timeout,
     ) + [f"printf ACER_SSH_OK && mkdir -p -- {shlex.quote(remote_workspace)}"]
 
 
@@ -140,6 +146,7 @@ def spawn_callable(spawn_fn):
 
 def ssh_preflight_gate(
     conn, task, workspace, result, *, board=None, failure_limit, spawn_fn=None,
+    overflow_routed: bool = False,
 ):
     """Dispatcher spawn-time check for an SSH-backend worker profile.
 
@@ -149,13 +156,17 @@ def ssh_preflight_gate(
     integrations are untouched. Non-ssh profiles and ssh profiles without a remote
     workspace root return ``True`` without any ssh call.
 
+    ``overflow_routed`` skips the gate: an Acer-routed row already passed the authoritative
+    per-card overflow preflight against its cached endpoint, so a tunnel-only outage here must not
+    write ``ssh_fallback_local`` and offload the card back to the Pi (design §2.3).
+
     The fallback decision is recorded as a run-scoped ``ssh_fallback_local`` event, never in
     the worker client's environment: the client strips ``HERMES_KANBAN_*`` before its owner
     RPC, so the worker turn reads the event through ``build_kanban_policy`` into
     ``context['fallback_backend']`` and ``bind_worker_context`` exports
     ``HERMES_KANBAN_FALLBACK_BACKEND=local`` in the worker's own environment.
     """
-    if spawn_fn is not None:
+    if spawn_fn is not None or overflow_routed:
         return True
     from hermes_cli import kanban_db as _kb
     from hermes_cli.kanban_db_dispatch import _record_task_failure
@@ -187,7 +198,8 @@ def ssh_preflight_gate(
 
 def run_ssh_preflight(
     profile_home: str | os.PathLike[str], *, workspace: str, board: Optional[str] = None,
-    timeout: float = 15,
+    timeout: float = 15, settings_override: Optional[SshProfileSettings] = None,
+    connect_timeout: Optional[float] = None,
 ) -> Optional[SshPreflightResult]:
     """Run the one-shot preflight for *workspace*.
 
@@ -196,21 +208,27 @@ def run_ssh_preflight(
     policy: the spawn path owns those errors). Otherwise an :class:`SshPreflightResult` with
     status ``ok``, ``unreachable``, ``refused`` or ``error`` (configuration problems, missing
     ssh binary, unmappable workspace).
+
+    ``settings_override`` pins the host/port to the endpoint the overflow probe cached (design
+    §2.3); the profile stays the single source of every other credential.
     """
     from hermes_cli.config_backend import ConfigBackendUnavailable
     from terminal_backends.terminal_scope import TerminalPolicyUnavailable
 
-    try:
-        settings = ssh_profile_settings(profile_home)
-    except ConfigBackendUnavailable:
-        # Config-plane outage: the spawn path binds the profile scope and defers the card as an
-        # infrastructure failure; preflight must not turn an unavailable config into an ssh refusal.
-        return None
-    except TerminalPolicyUnavailable:
-        # An unreadable profile policy is left to the owner, exactly as model preflight does.
-        return None
-    except Exception as exc:  # health: allow BLE001 -- a refused preflight is reported as status=error and never crashes the dispatcher
-        return SshPreflightResult(status="error", reason=f"ssh profile settings unavailable: {exc}")
+    if settings_override is not None:
+        settings: Optional[SshProfileSettings] = settings_override
+    else:
+        try:
+            settings = ssh_profile_settings(profile_home)
+        except ConfigBackendUnavailable:
+            # Config-plane outage: the spawn path binds the profile scope and defers the card as an
+            # infrastructure failure; preflight must not turn an unavailable config into an ssh refusal.
+            return None
+        except TerminalPolicyUnavailable:
+            # An unreadable profile policy is left to the owner, exactly as model preflight does.
+            return None
+        except Exception as exc:  # health: allow BLE001 -- a refused preflight is reported as status=error and never crashes the dispatcher
+            return SshPreflightResult(status="error", reason=f"ssh profile settings unavailable: {exc}")
     if settings is None or not settings.remote_workspace_root:
         return None
     root = settings.remote_workspace_root
@@ -240,7 +258,7 @@ def run_ssh_preflight(
         return SshPreflightResult(
             status="error", remote_workspace=remote, reason="ssh binary not found on PATH", fallback=fallback,
         )
-    cmd = preflight_argv(settings, remote)
+    cmd = preflight_argv(settings, remote, connect_timeout=connect_timeout)
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",

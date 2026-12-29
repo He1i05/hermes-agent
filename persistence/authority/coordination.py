@@ -515,7 +515,7 @@ class CoordinationRepository(SubagentLedger, Protocol):
         ...
 
     def release_turn_lease(self, *, session_id: SessionId, holder: str) -> None:
-        """Delete the conversation's row while it names ``holder``; idempotent; empty arguments do nothing."""
+        """Delete the conversation's row while it names ``holder``; idempotent; empty arguments do nothing. Cleanup, not turn-aborting: the turn-lease release retries a refusal on its scheduler until it lands or the row expires."""
         ...
 
     # ── hygiene streak ──
@@ -717,6 +717,10 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     def has_replayable_completions(self) -> bool:
         """One read: whether :meth:`take_replayable_completions` has a row to return or drop."""
+        ...
+
+    def delegation_prune_due(self) -> bool:
+        """One read: whether :meth:`prune_delegation_ledger` would delete a row (a delivered row past :data:`DELEGATION_RETENTION_SECONDS`, or more settled rows than :data:`DELEGATION_MAX_RETAINED_TERMINAL`), counting only rows outside the protected report routes. The caller checks it before taking the writer lock for a prune."""
         ...
 
     def list_orphan_completion_owners(self, *, now: float) -> frozenset[RecordedOwner]:

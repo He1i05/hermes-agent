@@ -31,6 +31,7 @@ from persistence.sqlite._state.common import (
     escape_like as _escape_like, fts_rebuild_admission,
 )
 from persistence.sqlite._state.holders import _read_proc_argv
+from persistence.sqlite._state.write import merge_fts_pass, writer_mutex_until
 from storage_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
 
 from ._schema_ddl import (
@@ -708,7 +709,9 @@ def retry_deferred_fts_recovery(holder: StoreHolder) -> bool:
         max(interval, _FTS_STALE_RETRY_SECONDS, 1.0) * 2.0, _FTS_STALE_RETRY_MAX_SECONDS,
     )
     try:
-        with holder._lock:
+        deadline = time.monotonic() + holder._WRITE_PATIENCE_S
+        with writer_mutex_until(holder._lock, deadline, db=holder,
+                                site=(retry_deferred_fts_recovery.__code__, None)):
             if holder._conn is None or not holder._fts_stale:
                 return False
             cursor = holder._conn.cursor()
@@ -1708,7 +1711,8 @@ def _enter_fts_fail_open(
         # lock, and nothing may be committed on a quarantined handle.
         holder._raise_if_db_corrupt(storage=True)
         try:
-            with holder._lock:
+            with writer_mutex_until(holder._lock, deadline, db=holder,
+                                    site=(_enter_fts_fail_open.__code__, None)):
                 holder._raise_if_db_replaced()
                 conn = holder._conn if holder._conn is not None else holder._reopen_after_close_locked(context="write")
                 conn.execute("BEGIN IMMEDIATE")
@@ -1876,37 +1880,23 @@ def _present_fts_tables(holder: StoreHolder) -> list[str]:
     return [tbl for tbl in _FTS_TABLES if _fts_table_exists(holder, tbl)]
 
 
-def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_commands: Optional[int] = None) -> int:
+def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_commands: Optional[int] = None,
+                             pass_budget_s: Optional[float] = None) -> int:
     """Run bounded FTS5 ``'merge'`` commands against each present index. A positive merge rank
     stops after ~that many output pages, so each command holds the write lock for
     milliseconds regardless of index size (``'optimize'`` takes 9-18 s per index on a
-    10 GB DB). ``usermerge`` is lowered to its minimum of 2 (persisted in ``%_config``,
-    once per instance) so a merge acts on ANY level with >= 2 segments; at the default
-    4 a fragmented index cannot converge. Up to *max_commands* per index, stopping on
-    the no-progress signal ``total_changes`` delta < 2 (the INSERT itself is 1). Each
-    command is its own implicit transaction, so processes interleave mid-pass. Missing
-    tables are skipped (optimize_fts_storage drops + backfills them live); other SQLite
-    errors propagate. Returns commands executed."""
+    10 GB DB). Up to *max_commands* per index, stopping on the no-progress signal
+    ``total_changes`` delta < 2 (the INSERT itself is 1). Missing tables are skipped
+    (optimize_fts_storage drops + backfills them live); other SQLite errors propagate.
+    Returns commands executed. The pass itself (per-command tracked writer-mutex grants, the
+    wall-clock budget and the busy-writer skip) is :func:`_state.write.merge_fts_pass`."""
     _positive_int("max_pages", max_pages)
     if max_commands is None:
         max_commands = holder._FTS_MERGE_COMMANDS_PER_PASS
     _positive_int("max_commands", max_commands)
-    executed = 0
-    with holder._lock:
-        conn = holder._conn
-        if conn is None:
-            return 0
-        for tbl in _present_fts_tables(holder):
-            if not holder._fts_usermerge_floor_applied:
-                conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('usermerge', 2)")
-            for _ in range(max_commands):
-                before = conn.total_changes
-                conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('merge', ?)", (max_pages,))
-                executed += 1
-                if conn.total_changes - before < 2:
-                    break
-        holder._fts_usermerge_floor_applied = True
-    return executed
+    return merge_fts_pass(holder, max_pages=max_pages, max_commands=max_commands,
+                          present_tables=_present_fts_tables, pass_budget_s=pass_budget_s,
+                          site=(_merge_fts_incrementally.__code__, None))
 
 
 def _title_rank(source: Optional[str]) -> int:
