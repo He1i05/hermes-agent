@@ -234,9 +234,12 @@ def policy_from_config(section: Mapping[str, object] | None) -> SessionStorePoli
 
     Anything missing or odd falls back to the approved defaults; ``enabled`` is
     deliberately not part of this dataclass (the scheduler owns it), so this
-    function never reads it.
+    function never reads it. Raises :class:`ValueError` when the per-store
+    ceilings exceed the fleet ceiling (see :func:`fleet_cap_violation`).
     """
     section = section if isinstance(section, Mapping) else {}
+    if (violation := fleet_cap_violation(section)) is not None:
+        raise ValueError(violation)
     max_mb = _as_int(section.get("max_store_mb"), DEFAULT_MAX_STORE_BYTES // MIB)
     headroom_mb = _as_int(section.get("headroom_mb"), DEFAULT_HEADROOM_BYTES // MIB)
     return SessionStorePolicy(
@@ -285,6 +288,41 @@ def _as_store_overrides(value: object) -> Mapping[str, StoreOverride]:
             max_messages=_as_optional_int(raw_spec.get("max_messages")),
         )
     return overrides
+
+
+def _fleet_cap_terms(section: Mapping[str, object] | None) -> tuple[int, int, int, int]:
+    """``(cap_sum_mb, ceiling_mb, base_mb, override_count)`` for ``retention.sessions``."""
+    section = section if isinstance(section, Mapping) else {}
+    base_mb = max(1, _as_int(section.get("max_store_mb"), DEFAULT_MAX_STORE_BYTES // MIB))
+    overrides = _as_store_overrides(section.get("store_overrides"))
+    caps = [override.max_store_mb if override.max_store_mb is not None else base_mb
+            for override in overrides.values()]
+    return sum(caps), base_mb * len(overrides), base_mb, len(overrides)
+
+
+def fleet_cap_sum_mb(section: Mapping[str, object] | None) -> tuple[int, int]:
+    """Return ``(cap_sum_mb, ceiling_mb)`` for the ``retention.sessions`` section.
+
+    Each configured ``store_overrides.<store>`` ceiling counts at its ``max_store_mb``
+    (or the global ``max_store_mb`` when the override omits it); the fleet ceiling is
+    the same global ceiling times the number of configured stores. Overrides therefore
+    redistribute the fleet budget instead of raising its total: for any fleet the
+    sum of resolved caps stays within ``max_store_mb x stores`` iff the overrides stay
+    within ``max_store_mb x number of overrides``.
+    """
+    cap_sum_mb, ceiling_mb, _base_mb, _override_count = _fleet_cap_terms(section)
+    return cap_sum_mb, ceiling_mb
+
+
+def fleet_cap_violation(section: Mapping[str, object] | None) -> str | None:
+    """Error text when the per-store ceilings exceed the fleet ceiling, else ``None``."""
+    cap_sum_mb, ceiling_mb, base_mb, store_count = _fleet_cap_terms(section)
+    if cap_sum_mb <= ceiling_mb:
+        return None
+    return (
+        f"retention.sessions store_overrides caps sum to {cap_sum_mb} MiB, exceeding the "
+        f"{ceiling_mb} MiB fleet ceiling (max_store_mb {base_mb} MiB x {store_count} stores)"
+    )
 
 
 def _as_profile_backup_paths(value: object) -> tuple[str, ...]:
@@ -1589,6 +1627,8 @@ def build_receipt(reports: Sequence[StoreReport], policy: SessionStorePolicy, *,
             "bytes_after": sum((report.size_after if report.size_after is not None
                                 else report.size_before) for report in reports),
             "ceiling_bytes": policy.max_store_bytes * len(reports),
+            "cap_sum_mb": sum(report.ceiling for report in reports) // MIB,
+            "ceiling_mb": policy.max_store_bytes * len(reports) // MIB,
             "reclaimed_bytes": sum(report.reclaimed_bytes_estimate for report in reports),
             "rows_selected": sum(report.rows_selected for report in reports),
             "rows_refused": sum(report.rows_refused for report in reports),

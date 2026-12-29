@@ -764,6 +764,38 @@ def test_cli_apply_refuses_when_the_policy_is_not_enabled(
     assert _sha256(home / "state.db") == before
 
 
+def test_cli_refuses_a_config_whose_store_caps_exceed_the_fleet_ceiling(
+    build_store, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "cli-home"))
+    cli_home = tmp_path / "cli-home"
+    cli_home.mkdir()
+    (cli_home / "config.yaml").write_text(
+        "retention:\n"
+        "  sessions:\n"
+        "    max_store_mb: 1000\n"
+        "    store_overrides:\n"
+        "      default: {max_store_mb: 1500}\n"
+        "      builder: {max_store_mb: 2400}\n"
+        "      scout: {max_store_mb: 2100}\n"
+        "      wiki-keeper: {max_store_mb: 500}\n"
+        "      reviewer: {max_store_mb: 250}\n"
+        "      acer-worker: {max_store_mb: 30}\n",
+        encoding="utf-8",
+    )
+    home = build_store([Seed("s-a", 60)])
+    before = _sha256(home / "state.db")
+    receipt_path = tmp_path / "out" / "capped.json"
+
+    rc = _load_cli().main(["--hermes-home", str(home), "--json", "--receipt", str(receipt_path)])
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "6780" in err and "6000" in err
+    assert not receipt_path.exists()
+    assert _sha256(home / "state.db") == before
+
+
 # ---------------------------------------------------------------------------
 # Root backup gate
 # ---------------------------------------------------------------------------

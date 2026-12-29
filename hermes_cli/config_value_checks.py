@@ -78,6 +78,29 @@ def _container_slots() -> dict[str, str]:
     return slots
 
 
+def _validate_retention_caps(config: dict[str, Any], issues: list[ConfigIssue]) -> None:
+    """Per-store session-store retention ceilings must fit the fleet ceiling.
+
+    ``retention.sessions.store_overrides.<store>.max_store_mb`` redistributes the fleet
+    budget (``max_store_mb`` x stores); a sum above it can never satisfy the fleet
+    ceiling, so the live retention planner refuses to run. Surface it here for doctor
+    and the startup check too.
+    """
+    retention = config.get("retention")
+    if not isinstance(retention, dict):
+        return
+    sessions = retention.get("sessions")
+    if not isinstance(sessions, dict):
+        return
+    from hermes_cli.session_store_retention import fleet_cap_violation  # late: avoids a facade cycle
+    violation = fleet_cap_violation(sessions)
+    if violation is None:
+        return
+    _issue(issues, "error", violation,
+           "Lower store_overrides.<store>.max_store_mb so the per-store ceilings sum to at most "
+           "max_store_mb x the number of configured stores, or raise retention.sessions.max_store_mb.")
+
+
 def _validate_quoted_containers(config: dict[str, Any], issues: list[ConfigIssue]) -> None:
     """A container slot holding ONE quoted string (``enabled: '["a","b"]'``) is skipped by every
     isinstance-gated reader while ``config get`` echoes it back, so plugins silently unmount and

@@ -208,9 +208,14 @@ def main(argv: list[str] | None = None) -> int:
             return 3
     if kill_switch_active():
         print(f"{KILL_SWITCH_ENV} is set: every store will be skipped", file=sys.stderr)
+    try:
+        policy = _policy(args)
+    except ValueError as exc:
+        print(f"invalid retention configuration: {exc}", file=sys.stderr)
+        return 2
     receipt = run_session_store_retention(
         home,
-        policy=_policy(args),
+        policy=policy,
         dry_run=dry_run,
         store_names=args.store,
         receipt_path=args.receipt,

@@ -384,7 +384,8 @@ class DatabaseSection(SectionSchema):
             None,
             FieldKind.INT,
             nullable=True,
-            hint="Set database.journal_size_limit to an integer or null.",
+            min_value=1,
+            hint="Set database.journal_size_limit to a positive byte count (null uses the 24 MiB bounded default).",
         ),
         FieldSpec(
             "synchronous",

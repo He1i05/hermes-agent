@@ -143,7 +143,7 @@ The second command changes the number of saved output files per job. Use `hermes
 | `context.memory_trim.cooldown_seconds` | `60.0` | Minimum interval between normal trim attempts, in seconds. |
 | `context.memory_trim.info_log_min_delta_mb` | `0.0` | Skip informational entries for smaller memory changes in MiB. |
 | `context.memory_trim.log_every_n` | `1` | Log every Nth periodic trim; forced trims are separate. |
-| `database.journal_size_limit` | `null` | SQLite journal size limit in bytes. Null leaves the normal database policy in effect. |
+| `database.journal_size_limit` | `null` | SQLite journal size limit in bytes, ≥ 1. Null uses the bounded 24 MiB default. |
 | `database.synchronous` | `null` | Per-connection durability: `off`, `normal`, `full` or `extra` (or 0–3). Null keeps SQLite's compile-time default; macOS refuses values below `full`. |
 | `database.wal_autocheckpoint` | `null` | WAL page threshold for automatic checkpoints. Null leaves the normal policy in effect. |
 | `doctor.live_probe_timeout` | `10` | Seconds per real service probe with `hermes doctor --live`. |
