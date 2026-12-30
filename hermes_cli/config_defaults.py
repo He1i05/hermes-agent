@@ -1848,11 +1848,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_api_calls": 120,
             "max_tool_calls": 400,
             "max_wall_seconds": 3600,
+            # Opt-in overrides keyed by worker profile / task workspace_kind; each entry maps a cap
+            # name to a value (0 disables). Precedence: per_profile > per_workspace_kind > the
+            # global caps above. No profile ships a raised value: tune only after the 24h
+            # guardrail-stop measurement (`hermes kanban guardrail-report`).
+            "per_profile": {},
+            "per_workspace_kind": {},
         },
         # Hard context ceiling (tokens) enforced on worker requests. Over the ceiling the
         # worker compacts through the existing compressor; if it still does not fit it
         # checkpoints and stops instead of resending a growing prompt. 0 disables.
         "worker_context_ceiling_tokens": 160_000,
+        # Worker guardrail stops (worker_budget / worker_context_ceiling) are resumable
+        # checkpoints: the card requeues to ready without charging consecutive_failures, up to
+        # this many continuations. The next guardrail stop past the bound parks the card
+        # blocked + gave_up (guardrail_continuations_exhausted) for triage. 0 escalates the
+        # first stop. Does not touch failure_limit or the worker caps above.
+        "guardrail_max_continuations": 3,
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
         # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",

@@ -48,11 +48,22 @@ resending a growing prompt.
 
 A guardrail stop is graceful, never a silent truncation. The worker writes a resume
 checkpoint to its board card — a `kanban_comment` with the reason, usage, session id,
-workspace, **deliverables preserved on disk**, last step and resume hint, plus a
-`worker_guardrail_stop` payload on the run's terminal `timed_out` record — and returns
-that handoff as the final response. The workspace and written files are left untouched;
-the card is requeued (or blocked after `failure_limit`) and the next attempt reads the
-checkpoint from `build_worker_context()` and continues instead of starting over.
+workspace, **deliverables preserved on disk**, uncommitted workspace diff, last step and
+resume hint, plus a `worker_guardrail_stop` payload on the run's terminal `timed_out`
+record — and returns that handoff as the final response. The run record carries a
+machine-readable stop reason (`stop_reason`: `worker_budget` or `worker_context_ceiling`),
+so a guardrail stop is distinguishable from a genuine crash or non-guardrail timeout (which
+carry no `stop_reason` and keep charging `consecutive_failures` toward `failure_limit`).
+
+Guardrail stops are **resumable infrastructure checkpoints**, not failures: the dispatcher
+does not increment `consecutive_failures`, releases the claim, and requeues the card to its
+source phase with the workspace and written files left untouched (a worktree is never
+cleaned up or reset), so the next attempt reads the checkpoint from `build_worker_context()`
+and continues instead of starting over. Continuations are bounded by
+`kanban.guardrail_max_continuations` (default `3`; `0` escalates the first stop): when the
+next guardrail stop would exceed the bound, the dispatcher deliberately parks the card
+`blocked` + `gave_up` (sticky) with reason `guardrail_continuations_exhausted` so it
+escalates to triage.
 
 When a card pins `max_runtime_seconds`, the dispatcher's `enforce_max_runtime` SIGTERMs the
 worker at `task_runs.started_at + max_runtime_seconds`. The worker's wall cap is anchored to
@@ -62,9 +73,46 @@ runtime — plus any spawn-to-init lag, so the graceful stop and its resume chec
 strictly before the dispatcher's SIGTERM.
 
 Rollback: set individual caps or `kanban.worker_context_ceiling_tokens` to `0` via
-`hermes config set`, unset the `HERMES_WORKER_*` env overrides, or restore
-`kanban.worker_budget` defaults; no code change or restart of finished work is needed.
-The checkpoint/compaction path never deletes files, so rollback cannot lose deliverables.
+`hermes config set`, set `kanban.guardrail_max_continuations: 0` to escalate on the first
+stop, unset the `HERMES_WORKER_*` env overrides, or restore `kanban.worker_budget` defaults;
+no code change or restart of finished work is needed. The checkpoint/compaction path never
+deletes files, so rollback cannot lose deliverables.
+
+**Measuring before tuning caps (24h procedure).** No profile ships a raised cap: caps are
+tuned only after a full **24-hour measurement**, never from a single stop. Leave the shipped
+defaults in place for 24 h of normal dispatch, then run the read-only report against the
+live board:
+
+```bash
+hermes kanban guardrail-report --db ~/.hermes/kanban.db --days 1
+hermes kanban guardrail-report --db ~/.hermes/kanban.db --since 2026-01-15T00:00:00Z \
+    --until 2026-01-16T00:00:00Z --json
+```
+
+`hermes kanban guardrail-report` opens the DB `mode=ro` with `PRAGMA query_only=ON` — it
+never creates, migrates or writes a board — and prints guardrail stops by reason, what each
+stopped run had consumed at stop (tokens, api calls, tool calls, wall seconds), the
+`blocked` / `gave_up` outcomes by failure class, and breakdowns by `profile` and
+`workspace_kind`. Only when that measurement shows the same profile or workspace kind
+repeatedly hitting one cap should you add an opt-in override under
+`kanban.worker_budget.per_profile` or `kanban.worker_budget.per_workspace_kind`:
+
+```yaml
+kanban:
+  worker_budget:
+    per_profile:
+      builder:
+        max_tokens: 12000000
+    per_workspace_kind:
+      worktree:
+        max_tokens: 10000000
+```
+
+Each map is keyed by profile name (the worker's `HERMES_PROFILE`) or workspace kind
+(`scratch` / `dir` / `worktree`) and maps individual cap names to values (`0` disables that
+cap at the winning level). Precedence: `HERMES_WORKER_*` env > `per_profile` >
+`per_workspace_kind` > the global `kanban.worker_budget` cap > built-in default. Both maps
+default to `{}` — no profile ships a raised value.
 
 **Shared worker prelude.** The repeated Step-0 knowledge-lookup block and kanban-lifecycle
 boilerplate are rendered once by the worker prelude instead of being copied into every card
@@ -1994,7 +2042,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `heartbeat` | `{note?}` | Worker called `hermes kanban heartbeat $TASK` to signal liveness during long operations. |
 | `reclaimed` | `{stale_lock}` | Claim TTL expired without a completion; task goes back to `ready`. An automatic reclaim counts as one non-successful attempt toward the `gave_up` breaker (a claim that never spawned a worker would otherwise loop claim → reclaim → claim forever); an operator `reclaim` resets the counter instead. |
 | `crashed` | `{pid, claimer, exit_kind?, exit_code?, worker_output?}` | Worker PID no longer alive but TTL hadn't expired yet. `worker_output` is the tail of the worker's own log (its final response or the rendered provider error, chrome stripped, ≤ 400 chars) and is also appended to the task's `last_failure_error`, so the board shows *why* instead of only the exit code. |
-| `timed_out` | `{pid, elapsed_seconds, limit_seconds, sigkill}` | `max_runtime_seconds` exceeded; dispatcher SIGTERM'd (then SIGKILL'd after 5 s grace) and re-queued. |
+| `timed_out` | `{pid, elapsed_seconds, limit_seconds, sigkill}` | `max_runtime_seconds` exceeded; dispatcher SIGTERM'd (then SIGKILL'd after 5 s grace) and re-queued. A worker guardrail checkpoint also closes its run as `timed_out`, carrying `stop_reason` (`worker_budget`/`worker_context_ceiling`), `guardrail_continuation`, `guardrail_max_continuations` and `resume_state`; it requeues without charging `consecutive_failures`. |
 | `stale` | `{elapsed_seconds, last_heartbeat_at, heartbeat_age_seconds, timeout_seconds, pid, terminated}` | Task ran longer than `kanban.dispatch_stale_timeout_seconds` (default 4 h) AND no `kanban_heartbeat` arrived in the last hour. Dispatcher SIGTERM'd the host-local worker (if any), reset the task to `ready` for re-dispatch. Does NOT tick the failure counter (stale is dispatcher-side absence detection, not a worker fault). Workers running long operations should call `kanban_heartbeat` at least once an hour to avoid this. |
 | `reconciled` | `{reason, claim_lock, claim_expires, worker_pid}` | Orphaned-card reconciliation: the card was `running` with broken claim bookkeeping (`claim_lock` or `claim_expires` NULL — crash mid-claim, manual SQL, DB restore) and no live worker, so none of the TTL/crash/stale paths could ever recover it. The dispatcher requeued it to `ready` with an explanatory comment. Gated by `kanban.reconcile_orphans` in config.yaml (default `true`). |
 | `respawn_guarded` | `{reason}` | Dispatcher refused to re-spawn this ready or review task this tick. Reasons: `infrastructure_cooldown` (the host refused the last spawn — no restart-safe systemd scope — and the cooldown has not elapsed; never counted against the card), `rate_limit_cooldown` (the last run hit a quota wall; same cooldown, never counted), `blocker_auth` (the latest ended run — or, with none, the card's last failure — recorded a quota/auth/429 error that has not been cleared; crashes and rate-limit requeues don't count. It does not expire: it lifts when a newer run ends without such an error (a failed spawn, timeout or give-up with a NULL error still falls back to the last failure) or the stamp is cleared by completion, unblocking a blocked or scheduled card, a manual reclaim or reassignment to another agent), `recent_success` (ready lane only: a completed run happened in the last hour — wait for review before re-running), `active_pr` (ready lane only: a GitHub PR URL appears in a recent comment — a prior worker already opened a PR). The task stays in its lane; the next tick gets another chance to spawn. A guarded tick is not a failure: `consecutive_failures` and the `gave_up` breaker only advance on real spawn or run failures. |
@@ -2011,7 +2059,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `skipped_nonspawnable` | `{assignee}` | Dispatcher refused to spawn because the assignee profile does not exist in this home (or is not in `kanban.dispatch_profiles`). Written once per card — repeated only when another event landed in between — so `show`/`tail` name the missing profile without a row per tick. The card stays in `ready`; reassign it or install the profile. |
 | `protocol_violation` | `{pid, claimer, exit_code, protocol_violation, worker_output?}` | A clean exit (`rc=0`) while the task was still `running` with **no** cause and **no** evidence: the dispatcher books a provider quota wall as `rate_limited` and a run that left artifacts in its workspace as `work_present` first, so this row means neither was found. The message names all five terminal tools (`kanban_complete`, `kanban_block`, `kanban_schedule`, `kanban_request_review`, `kanban_request_changes`). Emitted on every violation (the payload's `protocol_violation: true` marker is copied into the run metadata and feeds the violation-only retry budget). Below the budget — up to `_PROTOCOL_VIOLATION_FAILURE_LIMIT` (default 3) *consecutive* violations, per-task `max_retries` overriding — the task simply returns to `ready` for another attempt; when the streak reaches the bound the dispatcher also emits `gave_up` and auto-blocks. `worker_output` carries the worker's own last printed text (usually its explanation of why it stopped), also folded into `last_failure_error` and shown to the retry worker as the prior-attempt error. |
 | `work_present` | `{pid, claimer, exit_code, work_present, evidence[], retry_status}` | The worker exited cleanly (`rc=0`) after leaving artifacts **inside its run window** but filed no landed terminal call. The run closes with `outcome=work_present` (not `crashed`), the card returns to its source phase (`ready`, or `review` for a reviewer run), `consecutive_failures` is untouched, and the violation-only streak still counts it +1 — so a card that keeps landing work and never files still reaches `gave_up`, with a message telling the operator to inspect the workspace. `evidence` lists up to five workspace-relative paths (a dirty worktree through `git status`, a scratch workspace through a bounded mtime walk) and is also folded into `last_failure_error`, so the retry verifies those files instead of redoing the work. |
-| `gave_up` | `{failures, effective_limit, limit_source, error, terminal_provider?}` | Circuit breaker fired after N consecutive non-successful attempts. Task auto-blocks with the last error. The effective limit resolves as task `max_retries`, then dispatcher `failure_limit` / `kanban.failure_limit`, then the built-in default. `terminal_provider: true` means the worker exited `78` on a provider error a retry cannot fix (credential revoked, model gone) — including a startup credential failure that explicitly requires re-login (`hermes auth` / `setup`), which exits `78` before the first turn; other startup failures exit `1` — and the breaker fired on that first attempt, sticky, regardless of the limit. |
+| `gave_up` | `{failures, effective_limit, limit_source, error, terminal_provider?}` | Circuit breaker fired after N consecutive non-successful attempts. Task auto-blocks with the last error. The effective limit resolves as task `max_retries`, then dispatcher `failure_limit` / `kanban.failure_limit`, then the built-in default. `terminal_provider: true` means the worker exited `78` on a provider error a retry cannot fix (credential revoked, model gone) — including a startup credential failure that explicitly requires re-login (`hermes auth` / `setup`), which exits `78` before the first turn; other startup failures exit `1` — and the breaker fired on that first attempt, sticky, regardless of the limit. A guardrail escalation carries `guardrail_continuations_exhausted: true`, `exhausted_reason: guardrail_continuations_exhausted`, `stop_reason` and `sticky: true`: the card used its `kanban.guardrail_max_continuations` checkpoints and parks for triage without charging `consecutive_failures`. |
 
 `hermes kanban tail <id>` shows these for a single task. `hermes kanban watch` streams them board-wide.
 

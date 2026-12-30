@@ -46,11 +46,14 @@ The second command changes the number of saved output files per job. Use `hermes
 | `delegation.inherit_mcp_toolsets` | `true` | Keep parental MCP toolsets when an integration narrows the child's tool list. |
 | `delegation.max_summary_chars` | `24000` | Static limit on returned summary characters. Zero removes this limit, not the parent's context budget. |
 | `delegation.subagent_auto_approve` | `false` | Let the noninteractive worker callback approve commands without asking. Leave off for untrusted work. |
+| `kanban.guardrail_max_continuations` | `3` | Resumable guardrail checkpoints (worker budget or context ceiling stop) allowed per card before the next stop parks it blocked for triage; `0` escalates the first stop. |
 | `kanban.notify_in_gateway` | `true` | Poll and deliver board subscriptions. This is separate from dispatching work. |
 | `kanban.worker_budget.max_api_calls` | `120` | Per-run API-call cap for a dispatched worker; `0` disables it. |
 | `kanban.worker_budget.max_tokens` | `8000000` | Per-run cumulative prompt + completion token cap for a worker; `0` disables it. |
 | `kanban.worker_budget.max_tool_calls` | `400` | Per-run tool-call cap for a dispatched worker; `0` disables it. |
 | `kanban.worker_budget.max_wall_seconds` | `3600` | Per-run wall-clock cap for a dispatched worker; `0` disables it. |
+| `kanban.worker_budget.per_profile` | `{}` | Per-profile cap overrides (`<profile>: {max_tokens, max_api_calls, max_tool_calls, max_wall_seconds}`); precedence env > per_profile > per_workspace_kind > global. Empty by default — raise caps only after the 24h `hermes kanban guardrail-report` measurement. |
+| `kanban.worker_budget.per_workspace_kind` | `{}` | Per-workspace-kind cap overrides (`scratch` / `dir` / `worktree`); same opt-in shape, precedence and 24h measurement rule. |
 | `kanban.worker_context_ceiling_tokens` | `160000` | Hard request-token ceiling for worker sessions; over it the worker compacts or checkpoints and stops. `0` disables it. |
 | `kanban.worker_log_backup_count` | `1` | Rotated log copies per worker. Zero keeps no previous copy. |
 | `kanban.worker_log_rotate_bytes` | `2097152` | Rotate a worker log above this size in bytes (2 MiB by default). |

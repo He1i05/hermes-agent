@@ -58,6 +58,7 @@ from hermes_cli.kanban_dispatch_health import (
     base_per_profile_cap as _base_per_profile_cap,
     effective_per_profile_cap as _effective_per_profile_cap,
     parse_per_profile_overrides_config as _parse_per_profile_overrides,
+    positive_int as _positive_int,
 )
 from hermes_cli import kanban_worker_command as _wcmd
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
@@ -1253,6 +1254,7 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    guardrail_stop_reason: Optional[str] = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1272,9 +1274,13 @@ def _record_task_failure(
     ``infrastructure: true`` but ``consecutive_failures`` is left alone and the
     breaker never trips; the card stays retryable and
     :func:`check_respawn_guard` spaces the retries.
+
+    ``guardrail_stop_reason`` (``worker_budget`` / ``worker_context_ceiling``) books a
+    resumable checkpoint instead of a failure (see :mod:`hermes_cli.kanban_db_guardrail`).
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
+    guardrail_reason = _kg.resumable_guardrail_reason(guardrail_stop_reason)
     error = error[:500]
     with _kb.write_txn(conn):
         row = conn.execute(
@@ -1288,6 +1294,12 @@ def _record_task_failure(
             if release_claim
             else ("review" if row["status"] == "review" else "ready")
         )
+        if guardrail_reason is not None:
+            return _kg.book_guardrail_checkpoint(
+                conn, task_id, row, error=error, outcome=outcome, reason=guardrail_reason,
+                retry_status=retry_status, release_claim=release_claim, end_run=end_run,
+                event_payload_extra=event_payload_extra,
+            )
         failures = int(row["consecutive_failures"]) + (0 if infrastructure else 1)
 
         # Per-task override wins over caller-supplied and default thresholds.
@@ -1634,18 +1646,9 @@ def resolve_max_in_progress(configured: Optional[int]) -> Optional[int]:
     return derive_default_max_in_progress()
 
 
-def _kanban_config() -> dict:
-    try:
-        from hermes_cli.config import load_config_readonly
-        section = (load_config_readonly() or {}).get("kanban")
-    except Exception:  # health: allow BLE001 -- an unreadable config must not stop a dispatch tick
-        return {}
-    return section if isinstance(section, dict) else {}
-
-
 def resolve_dispatch_caps(max_spawn: Optional[int] = None) -> dict:
     """Configured ``dispatch_once`` caps (``None`` = uncapped) for every manual entry point (#143222)."""
-    cfg = _kanban_config()  # explicit max_spawn (--max / ?max=) replaces kanban.max_spawn only
+    cfg = _kg.kanban_config()  # explicit max_spawn (--max / ?max=) replaces kanban.max_spawn only
     if max_spawn is None and type(raw_spawn := cfg.get("max_spawn")) is int:
         max_spawn = raw_spawn  # 0 pauses spawning, as the gateway reads it; a bool is a typo, not a cap
     return {"max_spawn": max_spawn,
@@ -2230,7 +2233,7 @@ def _dispatch_once_locked(
     # byte-identical).
     overflow_tick: Optional[AcerOverflowTick] = None
     if spawn_fn is None and not dry_run:
-        kanban_cfg = _kanban_config()
+        kanban_cfg = _kg.kanban_config()
         acer_cfg = load_acer_overflow_config(kanban_cfg)
         raw_mip = kanban_cfg.get("max_in_progress")
         explicit_base = bool(
@@ -2313,14 +2316,6 @@ def _dispatch_once_locked(
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
     return result
-
-
-def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return parsed if parsed >= minimum else default
 
 
 def _resolve_hermes_argv() -> list[str]:
@@ -2548,6 +2543,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
     env["HERMES_KANBAN_WORKSPACE"] = workspace
+    env["HERMES_KANBAN_WORKSPACE_KIND"] = task.workspace_kind
     # Tag the session `kanban` so session-browsing surfaces filter it out by
     # source instead of rendering one sidebar row per attempt.
     env["HERMES_SESSION_SOURCE"] = "kanban"
@@ -2708,6 +2704,10 @@ from hermes_cli import kanban_db_workspace as _kbw
 # (it is defined once, in the module that owns the guard).
 from hermes_cli.kanban_db_respawn_guard import check_respawn_guard
 from hermes_cli.kanban_db_respawn_guard import _coerce_infrastructure_cooldown
+
+# Sibling guardrail-checkpoint module (imported last: it reaches back to ``kanban_db``
+# late-bound as ``_kb``, so it binds even while ``kanban_db`` is mid-import).
+from hermes_cli import kanban_db_guardrail as _kg
 
 # Sibling crash-sweep module (imported last: it reaches back here late-bound via ``_kbd``).
 from hermes_cli.kanban_db_dispatch_crash import (

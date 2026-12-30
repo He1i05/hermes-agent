@@ -152,6 +152,7 @@ def build_kanban_policy(connection, params, config):
         overflow_override = True
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
+        workspace_kind=task.workspace_kind,
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
@@ -306,6 +307,7 @@ def bind_worker_context(frame):
     if workspace and os.path.isabs(workspace) and os.path.isdir(workspace):
         env['TERMINAL_CWD'] = workspace
     for key, value in (('HERMES_KANBAN_BRANCH', context['branch']), ('HERMES_TENANT', context['tenant']),
+                       ('HERMES_KANBAN_WORKSPACE_KIND', context.get('workspace_kind')),
                        ('HERMES_KANBAN_FALLBACK_BACKEND', context.get('fallback_backend'))):
         if value:
             env[key] = value

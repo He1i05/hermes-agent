@@ -6,7 +6,10 @@ for the dispatcher-owned worker (``agent.delegation_context.owned_kanban_task()`
 ordinary chat, cron and in-process ``delegate_task`` children are unchanged.
 
 Defaults (override with ``kanban.worker_budget.*`` / ``kanban.worker_context_ceiling_tokens``
-in ``config.yaml`` or per-run ``HERMES_WORKER_*`` env vars; ``0`` disables one cap):
+in ``config.yaml`` or per-run ``HERMES_WORKER_*`` env vars; ``0`` disables one cap). An opt-in
+``kanban.worker_budget.per_profile.<profile>`` or ``per_workspace_kind.<kind>`` map overrides
+individual caps for one profile / workspace kind without changing the global defaults;
+precedence is env > per_profile > per_workspace_kind > global default:
 
 * ``max_tokens`` 8_000_000 (cumulative prompt + completion tokens)
 * ``max_api_calls`` 120
@@ -19,9 +22,15 @@ in ``config.yaml`` or per-run ``HERMES_WORKER_*`` env vars; ``0`` disables one c
 At 80% of any cap a one-time wrap-up notice is appended to the newest tool result (cache
 safe — never a synthetic user/system row). At a hard cap the turn stops BEFORE the next model
 call: a resume checkpoint (usage, session id, workspace, deliverables preserved on disk, last
-step, resume hint) is written as a board comment plus a ``worker_guardrail_stop`` payload on
-the run's terminal ``timed_out`` record, and the final response is that handoff. Nothing is
-truncated silently and the workspace/deliverables are never cleaned up by this path.
+step, remaining uncommitted diff, resume hint) is written as a board comment plus a
+``worker_guardrail_stop`` payload on the run's terminal ``timed_out`` record, and the final
+response is that handoff. The run record carries a machine-readable ``stop_reason``
+(``worker_budget`` / ``worker_context_ceiling``, see :func:`classify_guardrail_stop`) so the
+dispatcher books it as a resumable checkpoint instead of a crash: ``consecutive_failures`` is
+not charged, the card requeues to ``ready`` up to ``kanban.guardrail_max_continuations``
+(default 3) continuations, and past the bound it parks ``blocked`` + ``gave_up`` with reason
+``guardrail_continuations_exhausted`` for triage. Nothing is truncated silently and the
+workspace/deliverables are never cleaned up or reset by this path.
 
 Over the worker context ceiling the existing compressor is asked to compact the request first
 (through the same ``_compress_context`` seam); if the request still does not fit (or
@@ -34,6 +43,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +59,16 @@ DEFAULT_CONTEXT_CEILING_TOKENS = 160_000
 SOFT_LIMIT_RATIO = 0.8
 MAX_WORKER_CEILING_COMPACTIONS = 2
 MAX_RESUME_DELIVERABLES = 20
+
+# Machine-readable stop reasons for a graceful guardrail checkpoint. The dispatcher keys its
+# resumable-checkpoint branch on these (``kanban_db_guardrail.book_guardrail_checkpoint``);
+# a crash or a non-guardrail timeout carries no stop reason and keeps the failure circuit.
+STOP_REASON_WORKER_BUDGET = "worker_budget"
+STOP_REASON_WORKER_CONTEXT_CEILING = "worker_context_ceiling"
+RESUMABLE_GUARDRAIL_STOP_REASONS = frozenset({
+    STOP_REASON_WORKER_BUDGET,
+    STOP_REASON_WORKER_CONTEXT_CEILING,
+})
 
 # Graceful wall-clock checkpoint headroom. The dispatcher's ``enforce_max_runtime`` SIGTERMs a
 # worker at ``task_runs.started_at + max_runtime_seconds``. The worker's own wall cap is anchored
@@ -119,6 +139,25 @@ def _first_set(*candidates: Any, as_int: bool = True) -> Optional[float | int]:
         parsed = _positive_number(candidate, as_int=as_int)
         return parsed  # explicit 0/off returns None and stops the search
     return None
+
+
+def _first_env(environ: Mapping[str, str], names: Iterable[str]) -> str:
+    for name in names:
+        value = str(environ.get(name, "") or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _override_entry(budget_cfg: Mapping[str, Any], section: str, key: str) -> Mapping[str, Any]:
+    """One override entry (``worker_budget.<section>.<key>``) as a mapping, else ``{}``."""
+    if not key:
+        return {}
+    section_map = budget_cfg.get(section)
+    if not isinstance(section_map, Mapping):
+        return {}
+    entry = section_map.get(key)
+    return entry if isinstance(entry, Mapping) else {}
 
 
 @dataclass
@@ -212,18 +251,25 @@ def resolve_worker_budget(
     *,
     config: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
+    profile: Optional[str] = None,
+    workspace_kind: Optional[str] = None,
     task_max_runtime: Any = None,
     run_started_at: Any = None,
     now_epoch: Optional[float] = None,
 ) -> WorkerBudget:
-    """Build the per-run caps from defaults < config ``kanban.worker_budget`` < env overrides.
+    """Build the per-run caps from defaults < config ``kanban.worker_budget`` < per_workspace_kind
+    < per_profile < env overrides.
 
-    ``HERMES_WORKER_*`` env values override config; an explicit off/0 disables that cap.
-    ``task_max_runtime`` (or ``HERMES_KANBAN_MAX_RUNTIME_SECONDS``) tightens wall-clock: the
-    worker stops ``graceful_checkpoint_headroom(runtime)`` plus any spawn-to-init lag (measured
-    from ``run_started_at`` / ``HERMES_KANBAN_RUN_STARTED_AT``) BEFORE the dispatcher's
-    ``enforce_max_runtime`` SIGTERM at ``task_runs.started_at + max_runtime_seconds``. An
-    explicitly disabled wall cap (``0``/off) stays disabled.
+    ``profile`` defaults to the dispatcher-pinned ``HERMES_PROFILE_NAME``/``HERMES_PROFILE`` and
+    ``workspace_kind`` to ``HERMES_KANBAN_WORKSPACE_KIND`` (both set at worker spawn), so the
+    ``worker_budget.per_profile`` / ``per_workspace_kind`` maps resolve without extra config
+    plumbing. ``HERMES_WORKER_*`` env values override everything; an explicit off/0 disables that
+    cap at the winning level. ``task_max_runtime`` (or ``HERMES_KANBAN_MAX_RUNTIME_SECONDS``)
+    tightens wall-clock: the worker stops ``graceful_checkpoint_headroom(runtime)`` plus any
+    spawn-to-init lag (measured from ``run_started_at`` / ``HERMES_KANBAN_RUN_STARTED_AT``) BEFORE
+    the dispatcher's ``enforce_max_runtime`` SIGTERM at
+    ``task_runs.started_at + max_runtime_seconds``. An explicitly disabled wall cap (``0``/off)
+    stays disabled.
     """
     environ = os.environ if env is None else env
     section = _config_section(config)
@@ -235,10 +281,22 @@ def resolve_worker_budget(
         "max_tool_calls": DEFAULT_MAX_TOOL_CALLS,
         "max_wall_seconds": DEFAULT_MAX_WALL_SECONDS,
     }
+    resolved_profile = (
+        str(profile if profile is not None else _first_env(environ, ("HERMES_PROFILE_NAME", "HERMES_PROFILE"))).strip()
+    )
+    resolved_kind = str(
+        workspace_kind if workspace_kind is not None else _first_env(environ, ("HERMES_KANBAN_WORKSPACE_KIND",))
+    ).strip()
+    per_profile = _override_entry(budget_cfg, "per_profile", resolved_profile)
+    per_workspace_kind = _override_entry(budget_cfg, "per_workspace_kind", resolved_kind)
     values: dict[str, Any] = {}
     for name, (cfg_key, env_key) in _BUDGET_KEYS.items():
         if str(environ.get(env_key, "")).strip() != "":
             raw = environ.get(env_key)
+        elif cfg_key in per_profile:
+            raw = per_profile.get(cfg_key)
+        elif cfg_key in per_workspace_kind:
+            raw = per_workspace_kind.get(cfg_key)
         elif cfg_key in budget_cfg:
             raw = budget_cfg.get(cfg_key)
         else:
@@ -522,6 +580,83 @@ def _clip(text: Any, limit: int) -> str:
     return value if len(value) <= limit else value[: limit - 1] + "…"
 
 
+def _metadata_mapping(metadata: Any) -> Mapping[str, Any]:
+    """Run-record metadata as a mapping (dict or JSON text); anything else is empty."""
+    if isinstance(metadata, Mapping):
+        return metadata
+    if isinstance(metadata, str) and metadata.strip():
+        try:
+            parsed = json.loads(metadata)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, Mapping) else {}
+    return {}
+
+
+def classify_guardrail_stop(outcome: Any, metadata: Any) -> Optional[str]:
+    """Machine-readable stop reason for a guardrail checkpoint run, else ``None``.
+
+    A guardrail stop is a closed run whose metadata names one of the resumable stop reasons
+    (``stop_reason``, or the legacy ``guardrail`` key) and whose outcome is ``timed_out``
+    (the checkpoint was requeued) or ``gave_up`` (the continuation bound was exhausted). A
+    genuine crash, a non-guardrail timeout, or a completed run never classifies.
+    """
+    meta = _metadata_mapping(metadata)
+    reason = meta.get("stop_reason") or meta.get("guardrail")
+    if not isinstance(reason, str) or reason not in RESUMABLE_GUARDRAIL_STOP_REASONS:
+        return None
+    if str(outcome or "") not in {"timed_out", "gave_up"}:
+        return None
+    return reason
+
+
+def collect_workspace_diff_summary(workspace: Optional[str], *, timeout: float = 5.0) -> str:
+    """Bounded read-only summary of uncommitted work in the worker workspace ('' if unknown).
+
+    Feeds the resume comment so the next attempt sees what is already on disk and what is
+    still uncommitted. Never mutates the tree and fails open (non-git workspace, missing git,
+    timeout -> ``""``).
+    """
+    if not workspace:
+        return ""
+    if not os.path.exists(os.path.join(str(workspace), ".git")):
+        return ""  # not a git checkout (scratch dir): skip the subprocess entirely
+
+    def _git(*args: str) -> Optional[str]:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(workspace), *args],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return result.stdout if result.returncode == 0 else None
+
+    status = _git("status", "--porcelain", "--untracked-files=normal")
+    if status is None:
+        return ""
+    entries = [line for line in status.splitlines() if line.strip()]
+    if not entries:
+        return "working tree clean"
+    tracked = sum(1 for line in entries if not line.startswith("??"))
+    untracked = len(entries) - tracked
+    added = deleted = 0
+    for extra in ((), ("--cached",)):
+        numstat = _git("diff", "--numstat", *extra)
+        for row in (numstat or "").splitlines():
+            parts = row.split("\t")
+            if len(parts) >= 2:
+                added += int(parts[0]) if parts[0].isdigit() else 0
+                deleted += int(parts[1]) if parts[1].isdigit() else 0
+    bits: list[str] = []
+    if tracked:
+        bits.append(f"{tracked} changed (+{added}/-{deleted})")
+    if untracked:
+        bits.append(f"{untracked} untracked")
+    return _clip("; ".join(bits) or f"{len(entries)} entries", 180)
+
+
 def build_worker_stop_checkpoint(
     agent: Any, *, kind: str, reason: str, messages: Any, usage: Optional[Mapping[str, Any]] = None
 ) -> dict[str, Any]:
@@ -538,6 +673,7 @@ def build_worker_stop_checkpoint(
     return {
         "version": 1,
         "kind": kind,
+        "stop_reason": kind,
         "reason": _clip(reason, 400),
         "task_id": owned_kanban_task() or None,
         "session_id": getattr(agent, "session_id", None),
@@ -574,6 +710,7 @@ def render_worker_stop_comment(state: Mapping[str, Any]) -> str:
         f"- usage: tokens {_pair('tokens')}, api_calls {_pair('api_calls')}, "
         f"tool_calls {_pair('tool_calls')}, wall {_pair('wall_seconds')}s\n"
         f"- deliverables preserved on disk: {_clip(files, 500)}\n"
+        f"- uncommitted workspace diff: {_clip(state.get('workspace_diff'), 160) or '(not captured — run `git status` in the workspace)'}\n"
         f"- last assistant step: {_clip(state.get('last_assistant_excerpt'), 260) or '(none)'}\n"
         f"- last tool: {_clip(state.get('last_tool_excerpt'), 160) or '(none)'}\n"
         f"- resume: {_clip(state.get('resume_hint'), 260)}\n"
@@ -593,6 +730,7 @@ def render_worker_stop_handoff(state: Mapping[str, Any]) -> str:
         f"- session: `{state.get('session_id')}`\n"
         f"- workspace: `{state.get('workspace')}`\n"
         f"- deliverables preserved on disk:\n{files}\n"
+        f"- uncommitted workspace diff: {_clip(state.get('workspace_diff'), 160) or '(not captured — run `git status` in the workspace)'}\n"
         f"- {state.get('resume_hint')}"
     )
 
@@ -603,6 +741,9 @@ def persist_worker_stop_checkpoint(agent: Any, state: dict[str, Any]) -> bool:
         return True
     if not state.get("task_id"):
         return False
+    if "workspace_diff" not in state:
+        state["workspace_diff"] = collect_workspace_diff_summary(state.get("workspace"))
+    stop_reason = state.get("stop_reason") or state.get("kind")
     try:
         from hermes_cli import kanban_db as kb
         from hermes_cli import kanban_db_connect as kbc
@@ -614,12 +755,14 @@ def persist_worker_stop_checkpoint(agent: Any, state: dict[str, Any]) -> bool:
                            render_worker_stop_comment(state))
             _record_task_failure(
                 conn, state["task_id"],
-                error=_clip(f"Worker guardrail stop ({state['kind']}): {state.get('reason')}", 480),
+                error=_clip(f"Worker guardrail stop ({stop_reason}): {state.get('reason')}", 480),
                 outcome="timed_out",
                 release_claim=True,
                 end_run=True,
+                guardrail_stop_reason=stop_reason,
                 event_payload_extra={
                     "guardrail": state["kind"],
+                    "stop_reason": stop_reason,
                     "resume_state": state,
                     "deliverables": state.get("deliverables") or [],
                 },
@@ -639,11 +782,13 @@ def persist_worker_stop_checkpoint(agent: Any, state: dict[str, Any]) -> bool:
 def _record_guardrail_stop(agent: Any, state: dict[str, Any], persisted: bool) -> dict[str, Any]:
     meta = {
         "kind": state.get("kind"),
+        "stop_reason": state.get("stop_reason") or state.get("kind"),
         "reason": state.get("reason"),
         "persisted": bool(persisted),
         "session_id": state.get("session_id"),
         "deliverables": list(state.get("deliverables") or []),
         "usage": state.get("usage") or {},
+        "workspace_diff": state.get("workspace_diff") or "",
     }
     agent._worker_guardrail_stop = meta
     return meta
@@ -651,7 +796,7 @@ def _record_guardrail_stop(agent: Any, state: dict[str, Any], persisted: bool) -
 
 def finish_worker_budget_stop(agent: Any, *, messages: Any, reason: str) -> str:
     """Build + persist the resume handoff for a hard per-run budget cap."""
-    state = build_worker_stop_checkpoint(agent, kind="worker_budget", reason=reason, messages=messages)
+    state = build_worker_stop_checkpoint(agent, kind=STOP_REASON_WORKER_BUDGET, reason=reason, messages=messages)
     persisted = persist_worker_stop_checkpoint(agent, state)
     _record_guardrail_stop(agent, state, persisted)
     logger.warning(
@@ -667,7 +812,7 @@ def finish_worker_context_ceiling_stop(
     """Build + persist the checkpoint for a request that still exceeds the context ceiling."""
     reason = f"context ceiling {int(ceiling):,} tokens exceeded (~{int(request_tokens):,} request tokens)"
     state = build_worker_stop_checkpoint(
-        agent, kind="worker_context_ceiling", reason=reason, messages=messages
+        agent, kind=STOP_REASON_WORKER_CONTEXT_CEILING, reason=reason, messages=messages
     )
     persisted = persist_worker_stop_checkpoint(agent, state)
     _record_guardrail_stop(agent, state, persisted)
@@ -755,12 +900,17 @@ __all__ = [
     "GRACEFUL_CHECKPOINT_HEADROOM_MAX_SECONDS",
     "GRACEFUL_CHECKPOINT_HEADROOM_MIN_SECONDS",
     "GRACEFUL_CHECKPOINT_HEADROOM_RATIO",
+    "RESUMABLE_GUARDRAIL_STOP_REASONS",
     "SOFT_LIMIT_RATIO",
+    "STOP_REASON_WORKER_BUDGET",
+    "STOP_REASON_WORKER_CONTEXT_CEILING",
     "WorkerBudget",
     "build_worker_budget_wrapup_notice",
     "build_worker_stop_checkpoint",
     "check_worker_budget_for_iteration",
+    "classify_guardrail_stop",
     "collect_worker_deliverables",
+    "collect_workspace_diff_summary",
     "effective_worker_context_ceiling",
     "enforce_worker_context_ceiling",
     "finish_worker_budget_stop",

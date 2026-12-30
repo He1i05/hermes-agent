@@ -402,6 +402,14 @@ _SPECS = [
         _arg("--interval", type=float, default=0.5, help="Poll interval in seconds (default: 0.5)"),
     ], help="Live-stream task_events to the terminal (Ctrl+C to exit)"),
     _cmd("stats", [_json_flag()], help="Per-status + per-assignee counts + oldest-ready age"),
+    _cmd("guardrail-report", [
+        _arg("--db", help="Kanban SQLite DB path (default: the active board's DB); opened read-only"),
+        _arg("--days", type=float, default=1.0,
+             help="Trailing window in days (default 1 = the 24h guardrail measurement)"),
+        _arg("--since", help="Window start as ISO-8601 (UTC when naive); overrides --days"),
+        _arg("--until", help="Window end as ISO-8601 (default: now)"),
+        _json_flag(help="Emit JSON instead of the human report"),
+    ], help="Read-only guardrail-stop measurement report (by reason, consumption, profile, workspace kind)"),
     _cmd("notify-subscribe", [
         _TASK_ID,
         *_NOTIFY_TARGET,
