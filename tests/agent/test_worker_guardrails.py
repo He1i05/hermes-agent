@@ -771,3 +771,107 @@ def test_config_defaults_declare_worker_guardrail_keys():
     assert kanban["worker_budget"]["max_wall_seconds"] > 0
     assert kanban["worker_context_ceiling_tokens"] > 0
     assert kanban["guardrail_max_continuations"] == 3
+
+
+def test_worker_budget_override_precedence_profile_over_kind_over_global():
+    """Opt-in per-profile and per-workspace_kind caps resolve profile > kind > global; env wins."""
+    config = {"kanban": {"worker_budget": {
+        "max_tokens": 7_000_000,
+        "max_api_calls": 100,
+        "max_tool_calls": 300,
+        "max_wall_seconds": 3000,
+        "per_workspace_kind": {
+            "worktree": {"max_tokens": 9_000_000, "max_api_calls": 150},
+            "scratch": {"max_tokens": 4_000_000, "max_tool_calls": 0},
+        },
+        "per_profile": {
+            "builder": {"max_tokens": 12_000_000, "max_tool_calls": 500},
+        },
+    }}}
+    env = {"HERMES_PROFILE": "builder", "HERMES_KANBAN_WORKSPACE_KIND": "worktree"}
+    budget = wg.resolve_worker_budget(config=config, env=env)
+    assert budget.max_tokens == 12_000_000  # per_profile beats per_workspace_kind and global
+    assert budget.max_api_calls == 150  # per_workspace_kind beats the global config cap
+    assert budget.max_tool_calls == 500  # per_profile beats the global config cap
+    assert budget.max_wall_seconds == 3000  # set by neither override map -> global config
+
+    # A profile without an entry falls back to its workspace_kind entry.
+    kind_only = wg.resolve_worker_budget(
+        config=config, env={"HERMES_PROFILE": "reviewer", "HERMES_KANBAN_WORKSPACE_KIND": "worktree"}
+    )
+    assert kind_only.max_tokens == 9_000_000
+    assert kind_only.max_api_calls == 150
+    assert kind_only.max_tool_calls == 300
+
+    # Neither override matches -> the global config caps apply.
+    global_only = wg.resolve_worker_budget(
+        config=config, env={"HERMES_PROFILE": "reviewer", "HERMES_KANBAN_WORKSPACE_KIND": "dir"}
+    )
+    assert (
+        global_only.max_tokens, global_only.max_api_calls,
+        global_only.max_tool_calls, global_only.max_wall_seconds,
+    ) == (7_000_000, 100, 300, 3000)
+
+    # Explicit 0 at the winning level disables that cap instead of falling through.
+    disabled = wg.resolve_worker_budget(
+        config=config, env={"HERMES_PROFILE": "reviewer", "HERMES_KANBAN_WORKSPACE_KIND": "scratch"}
+    )
+    assert disabled.max_tokens == 4_000_000
+    assert disabled.max_tool_calls is None
+
+    # Explicit arguments resolve over the env fallback; HERMES_WORKER_* still wins over maps.
+    explicit = wg.resolve_worker_budget(config=config, env={}, profile="builder", workspace_kind="worktree")
+    assert explicit.max_tokens == 12_000_000
+    enved = wg.resolve_worker_budget(config=config, env={**env, "HERMES_WORKER_MAX_TOKENS": "2000000"})
+    assert enved.max_tokens == 2_000_000
+
+    # With no overrides configured, the shipped global defaults are returned unchanged.
+    defaults = wg.resolve_worker_budget(config={"kanban": {"worker_budget": {}}}, env={})
+    assert (
+        defaults.max_tokens, defaults.max_api_calls,
+        defaults.max_tool_calls, defaults.max_wall_seconds,
+    ) == (8_000_000, 120, 400, 3600)
+
+
+def test_worker_budget_overrides_are_opt_in_and_global_defaults_unchanged(tmp_path, monkeypatch):
+    """No profile ships a raised cap: DEFAULT_CONFIG keeps today's caps and empty override maps."""
+    from hermes_cli.config import load_config
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    kanban = DEFAULT_CONFIG["kanban"]
+    budget = kanban["worker_budget"]
+    assert (
+        budget["max_tokens"], budget["max_api_calls"],
+        budget["max_tool_calls"], budget["max_wall_seconds"],
+    ) == (8_000_000, 120, 400, 3600)
+    assert kanban["worker_context_ceiling_tokens"] == 160_000
+    assert budget["per_profile"] == {}
+    assert budget["per_workspace_kind"] == {}
+
+    # A user config.yaml override loads through the same loader the worker init path
+    # receives and resolves for the spawned profile / workspace_kind.
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    (home / "config.yaml").write_text(
+        "kanban:\n"
+        "  worker_budget:\n"
+        "    per_profile:\n"
+        "      builder:\n"
+        "        max_tokens: 10000000\n"
+        "    per_workspace_kind:\n"
+        "      scratch:\n"
+        "        max_tokens: 6000000\n",
+        encoding="utf-8",
+    )
+    config = load_config()
+    assert config["kanban"]["worker_budget"]["max_tokens"] == 8_000_000  # global default preserved
+    builder_scratch = wg.resolve_worker_budget(
+        config=config, env={"HERMES_PROFILE": "builder", "HERMES_KANBAN_WORKSPACE_KIND": "scratch"}
+    )
+    assert builder_scratch.max_tokens == 10_000_000
+    scout_scratch = wg.resolve_worker_budget(
+        config=config, env={"HERMES_PROFILE": "scout", "HERMES_KANBAN_WORKSPACE_KIND": "scratch"}
+    )
+    assert scout_scratch.max_tokens == 6_000_000

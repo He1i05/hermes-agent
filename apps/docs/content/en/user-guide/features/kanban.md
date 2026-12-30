@@ -78,6 +78,42 @@ stop, unset the `HERMES_WORKER_*` env overrides, or restore `kanban.worker_budge
 no code change or restart of finished work is needed. The checkpoint/compaction path never
 deletes files, so rollback cannot lose deliverables.
 
+**Measuring before tuning caps (24h procedure).** No profile ships a raised cap: caps are
+tuned only after a full **24-hour measurement**, never from a single stop. Leave the shipped
+defaults in place for 24 h of normal dispatch, then run the read-only report against the
+live board:
+
+```bash
+hermes kanban guardrail-report --db ~/.hermes/kanban.db --days 1
+hermes kanban guardrail-report --db ~/.hermes/kanban.db --since 2026-01-15T00:00:00Z \
+    --until 2026-01-16T00:00:00Z --json
+```
+
+`hermes kanban guardrail-report` opens the DB `mode=ro` with `PRAGMA query_only=ON` — it
+never creates, migrates or writes a board — and prints guardrail stops by reason, what each
+stopped run had consumed at stop (tokens, api calls, tool calls, wall seconds), the
+`blocked` / `gave_up` outcomes by failure class, and breakdowns by `profile` and
+`workspace_kind`. Only when that measurement shows the same profile or workspace kind
+repeatedly hitting one cap should you add an opt-in override under
+`kanban.worker_budget.per_profile` or `kanban.worker_budget.per_workspace_kind`:
+
+```yaml
+kanban:
+  worker_budget:
+    per_profile:
+      builder:
+        max_tokens: 12000000
+    per_workspace_kind:
+      worktree:
+        max_tokens: 10000000
+```
+
+Each map is keyed by profile name (the worker's `HERMES_PROFILE`) or workspace kind
+(`scratch` / `dir` / `worktree`) and maps individual cap names to values (`0` disables that
+cap at the winning level). Precedence: `HERMES_WORKER_*` env > `per_profile` >
+`per_workspace_kind` > the global `kanban.worker_budget` cap > built-in default. Both maps
+default to `{}` — no profile ships a raised value.
+
 **Shared worker prelude.** The repeated Step-0 knowledge-lookup block and kanban-lifecycle
 boilerplate are rendered once by the worker prelude instead of being copied into every card
 body. Card bodies that still carry the canonical `## Step 0 — KNOWLEDGE LOOKUP` block (or

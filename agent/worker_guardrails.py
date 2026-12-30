@@ -6,7 +6,10 @@ for the dispatcher-owned worker (``agent.delegation_context.owned_kanban_task()`
 ordinary chat, cron and in-process ``delegate_task`` children are unchanged.
 
 Defaults (override with ``kanban.worker_budget.*`` / ``kanban.worker_context_ceiling_tokens``
-in ``config.yaml`` or per-run ``HERMES_WORKER_*`` env vars; ``0`` disables one cap):
+in ``config.yaml`` or per-run ``HERMES_WORKER_*`` env vars; ``0`` disables one cap). An opt-in
+``kanban.worker_budget.per_profile.<profile>`` or ``per_workspace_kind.<kind>`` map overrides
+individual caps for one profile / workspace kind without changing the global defaults;
+precedence is env > per_profile > per_workspace_kind > global default:
 
 * ``max_tokens`` 8_000_000 (cumulative prompt + completion tokens)
 * ``max_api_calls`` 120
@@ -138,6 +141,25 @@ def _first_set(*candidates: Any, as_int: bool = True) -> Optional[float | int]:
     return None
 
 
+def _first_env(environ: Mapping[str, str], names: Iterable[str]) -> str:
+    for name in names:
+        value = str(environ.get(name, "") or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _override_entry(budget_cfg: Mapping[str, Any], section: str, key: str) -> Mapping[str, Any]:
+    """One override entry (``worker_budget.<section>.<key>``) as a mapping, else ``{}``."""
+    if not key:
+        return {}
+    section_map = budget_cfg.get(section)
+    if not isinstance(section_map, Mapping):
+        return {}
+    entry = section_map.get(key)
+    return entry if isinstance(entry, Mapping) else {}
+
+
 @dataclass
 class WorkerBudget:
     """Per-run cumulative caps for one Kanban worker process."""
@@ -229,18 +251,25 @@ def resolve_worker_budget(
     *,
     config: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
+    profile: Optional[str] = None,
+    workspace_kind: Optional[str] = None,
     task_max_runtime: Any = None,
     run_started_at: Any = None,
     now_epoch: Optional[float] = None,
 ) -> WorkerBudget:
-    """Build the per-run caps from defaults < config ``kanban.worker_budget`` < env overrides.
+    """Build the per-run caps from defaults < config ``kanban.worker_budget`` < per_workspace_kind
+    < per_profile < env overrides.
 
-    ``HERMES_WORKER_*`` env values override config; an explicit off/0 disables that cap.
-    ``task_max_runtime`` (or ``HERMES_KANBAN_MAX_RUNTIME_SECONDS``) tightens wall-clock: the
-    worker stops ``graceful_checkpoint_headroom(runtime)`` plus any spawn-to-init lag (measured
-    from ``run_started_at`` / ``HERMES_KANBAN_RUN_STARTED_AT``) BEFORE the dispatcher's
-    ``enforce_max_runtime`` SIGTERM at ``task_runs.started_at + max_runtime_seconds``. An
-    explicitly disabled wall cap (``0``/off) stays disabled.
+    ``profile`` defaults to the dispatcher-pinned ``HERMES_PROFILE_NAME``/``HERMES_PROFILE`` and
+    ``workspace_kind`` to ``HERMES_KANBAN_WORKSPACE_KIND`` (both set at worker spawn), so the
+    ``worker_budget.per_profile`` / ``per_workspace_kind`` maps resolve without extra config
+    plumbing. ``HERMES_WORKER_*`` env values override everything; an explicit off/0 disables that
+    cap at the winning level. ``task_max_runtime`` (or ``HERMES_KANBAN_MAX_RUNTIME_SECONDS``)
+    tightens wall-clock: the worker stops ``graceful_checkpoint_headroom(runtime)`` plus any
+    spawn-to-init lag (measured from ``run_started_at`` / ``HERMES_KANBAN_RUN_STARTED_AT``) BEFORE
+    the dispatcher's ``enforce_max_runtime`` SIGTERM at
+    ``task_runs.started_at + max_runtime_seconds``. An explicitly disabled wall cap (``0``/off)
+    stays disabled.
     """
     environ = os.environ if env is None else env
     section = _config_section(config)
@@ -252,10 +281,22 @@ def resolve_worker_budget(
         "max_tool_calls": DEFAULT_MAX_TOOL_CALLS,
         "max_wall_seconds": DEFAULT_MAX_WALL_SECONDS,
     }
+    resolved_profile = (
+        str(profile if profile is not None else _first_env(environ, ("HERMES_PROFILE_NAME", "HERMES_PROFILE"))).strip()
+    )
+    resolved_kind = str(
+        workspace_kind if workspace_kind is not None else _first_env(environ, ("HERMES_KANBAN_WORKSPACE_KIND",))
+    ).strip()
+    per_profile = _override_entry(budget_cfg, "per_profile", resolved_profile)
+    per_workspace_kind = _override_entry(budget_cfg, "per_workspace_kind", resolved_kind)
     values: dict[str, Any] = {}
     for name, (cfg_key, env_key) in _BUDGET_KEYS.items():
         if str(environ.get(env_key, "")).strip() != "":
             raw = environ.get(env_key)
+        elif cfg_key in per_profile:
+            raw = per_profile.get(cfg_key)
+        elif cfg_key in per_workspace_kind:
+            raw = per_workspace_kind.get(cfg_key)
         elif cfg_key in budget_cfg:
             raw = budget_cfg.get(cfg_key)
         else:

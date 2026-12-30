@@ -1848,6 +1848,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_api_calls": 120,
             "max_tool_calls": 400,
             "max_wall_seconds": 3600,
+            # Opt-in overrides keyed by worker profile / task workspace_kind; each entry maps a cap
+            # name to a value (0 disables). Precedence: per_profile > per_workspace_kind > the
+            # global caps above. No profile ships a raised value: tune only after the 24h
+            # guardrail-stop measurement (`hermes kanban guardrail-report`).
+            "per_profile": {},
+            "per_workspace_kind": {},
         },
         # Hard context ceiling (tokens) enforced on worker requests. Over the ceiling the
         # worker compacts through the existing compressor; if it still does not fit it

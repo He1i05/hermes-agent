@@ -186,6 +186,10 @@ def kanban_command(args: argparse.Namespace) -> int:
         # KanbanDbCorruptError, which would turn every repair into "could not initialize database".
         if action == "repair":
             return _cmd_repair(args)
+        # `guardrail-report` is read-only: dispatch BEFORE auto-init so inspecting a board
+        # never creates or migrates its DB (the report helper opens it with `mode=ro`).
+        if action == "guardrail-report":
+            return _cmd_guardrail_report(args)
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
         try:
@@ -1279,6 +1283,21 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_guardrail_report(args: argparse.Namespace) -> int:
+    """Read-only guardrail-stop measurement report (never opens the DB for writing)."""
+    from hermes_cli import kanban_guardrail_report as report
+
+    db_path = getattr(args, "db", None) or kb.kanban_db_path()
+    argv = ["--db", str(db_path), "--days", str(getattr(args, "days", report.DEFAULT_WINDOW_DAYS))]
+    for flag in ("since", "until"):
+        value = getattr(args, flag, None)
+        if value:
+            argv += [f"--{flag}", str(value)]
+    if getattr(args, "json", False):
+        argv.append("--json")
+    return report.main(argv)
+
+
 def _caller_identity_for_target(platform: str, chat_id: str, thread_id, user_id, user_id_alt) -> tuple:
     """``(user_id, user_id_alt)`` for a subscription, the calling gateway session's sender filled
     in when the target IS that session's chat and no id was given. An agent running this command
@@ -1480,6 +1499,7 @@ _HANDLERS = {
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
     "archive": _cmd_archive, "abandon": _cmd_abandon, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
+    "guardrail-report": _cmd_guardrail_report,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-unsubscribe": _cmd_notify_unsubscribe,
