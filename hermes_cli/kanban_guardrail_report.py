@@ -18,7 +18,7 @@ import json
 import sqlite3
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
@@ -49,7 +49,7 @@ def _parse_iso(value: str, *, label: str) -> float:
     except ValueError as exc:
         raise ValueError(f"{label}: not an ISO-8601 date/time: {value!r}") from exc
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     return parsed.timestamp()
 
 
@@ -247,8 +247,8 @@ def _fmt_number(value: Any) -> str:
 def render_guardrail_report(report: Mapping[str, Any]) -> str:
     """Human-readable rendering of :func:`build_guardrail_report`'s dict."""
     window = report["window"]
-    since = datetime.fromtimestamp(window["since"], tz=timezone.utc).isoformat()
-    until = datetime.fromtimestamp(window["until"], tz=timezone.utc).isoformat()
+    since = datetime.fromtimestamp(window["since"], tz=UTC).isoformat()
+    until = datetime.fromtimestamp(window["until"], tz=UTC).isoformat()
     stops = report["guardrail_stops"]
     lines = [
         f"Guardrail-stop report — {report['db']}",

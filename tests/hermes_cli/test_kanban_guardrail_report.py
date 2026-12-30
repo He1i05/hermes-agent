@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -20,7 +20,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_guardrail_report as report
 
-BASE = int(datetime(2026, 1, 15, tzinfo=timezone.utc).timestamp())
+BASE = int(datetime(2026, 1, 15, tzinfo=UTC).timestamp())
 SINCE = "2026-01-15T00:00:00Z"
 UNTIL = "2026-01-16T00:00:00Z"
 
