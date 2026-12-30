@@ -21,6 +21,9 @@ logger = logging.getLogger("gateway.run")
 class GatewayScaleToZeroMixin:
     """Idle detection, dormant-quiesce and redial-hold methods for GatewayRunner."""
 
+    # Owned by GatewayRunner (gateway/run_runtime_init.py); declared for the mixin's own type check.
+    _running: bool
+
     # Scale-to-zero idle detection / dormant-quiesce
     def _scale_to_zero_has_live_background_work(self) -> bool:
         """Live background work (delegations, processes, pending watchers) that must block a suspend.

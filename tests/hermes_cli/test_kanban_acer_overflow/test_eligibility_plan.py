@@ -576,3 +576,14 @@ def test_policy_override_terminal_json(overflow_home, tmp_path, monkeypatch):
             _policy_for(conn, tid, builder_home)
         assert excinfo.value.reason == "invalid_params"
         assert excinfo.value.field == "acer_overflow"
+
+
+# ---------------------------------------------------------------------------
+# Windows footgun regression: BOM-prefixed state JSON still parses
+# ---------------------------------------------------------------------------
+
+def test_read_json_accepts_bom_prefixed_state(tmp_path):
+    """Windows tooling BOMs JSON files; the availability state reader must parse them."""
+    path = tmp_path / "availability.json"
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"paused_until": 1.0}).encode("utf-8"))
+    assert acer._read_json(path) == {"paused_until": 1.0}

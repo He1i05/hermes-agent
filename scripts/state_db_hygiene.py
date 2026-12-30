@@ -532,7 +532,7 @@ def _inspect_meta(conn: sqlite3.Connection) -> tuple[dict[str, Any], list[dict[s
             "SELECT COUNT(*), COALESCE(SUM(LENGTH(value)), 0) FROM state_meta WHERE key GLOB ?",
             (prefix + "*",),
         ).fetchone()
-        orphans = [
+        orphans: list[dict[str, Any]] = [
             {"key": str(key), "family": family, "admission_id": str(key)[len(prefix):], "bytes": int(length)}
             for key, length in conn.execute(
                 _META_ORPHAN_SQL, (prefix + "*", len(prefix) + 1, ADMISSION_TOMBSTONE_PREFIX, len(prefix) + 1)

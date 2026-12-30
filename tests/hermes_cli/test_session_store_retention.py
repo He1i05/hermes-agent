@@ -36,6 +36,7 @@ from hermes_cli.session_store_retention import (
     DEFAULT_MIN_AGE_DAYS,
     KILL_SWITCH_ENV,
     SessionStorePolicy,
+    _profile_manifest_entry,
     discover_stores,
     plan_store,
     run_session_store_retention,
@@ -849,3 +850,14 @@ def test_fixture_helpers_refuse_live_store_paths():
         _refuse_live_store_path(
             Path.home() / ".hermes" / "profiles" / "builder" / "state.db"
         )
+
+
+def test_profile_manifest_entry_accepts_bom(tmp_path):
+    """A BOM-prefixed PROFILE-STORES.json still resolves its store entry."""
+    root = tmp_path / "snapshot"
+    (root / "profiles").mkdir(parents=True)
+    entry = {"carried_at_epoch": NOW}
+    (root / "PROFILE-STORES.json").write_bytes(
+        b"\xef\xbb\xbf" + json.dumps({"stores": {"default": entry}}).encode("utf-8")
+    )
+    assert _profile_manifest_entry(root / "profiles" / "state.db", "default") == entry

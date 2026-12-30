@@ -488,7 +488,7 @@ def _lock_path(cfg: AcerOverflowConfig) -> Path:
 
 def _read_json(path: Path) -> Any:
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8-sig")
     except OSError:
         return None
     try:

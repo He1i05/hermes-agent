@@ -1082,7 +1082,7 @@ def _profile_manifest_entry(backup_path: Path, name: str) -> Mapping[str, Any] |
     """The ``PROFILE-STORES.json`` entry for ``name`` beside a snapshot copy."""
     manifest = backup_path.parent.parent / _PROFILE_MANIFEST_NAME
     try:
-        doc = json.loads(manifest.read_text(encoding="utf-8"))
+        doc = json.loads(manifest.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     stores = doc.get("stores") if isinstance(doc, Mapping) else None

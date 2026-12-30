@@ -143,6 +143,10 @@ class GatewayShutdownMixin(
 ):
     """Stop/drain/restart, scale-to-zero and active-work accounting methods for GatewayRunner."""
 
+    # Owned by GatewayRunner (gateway/run.py); declared for the mixin's own type check.
+    _running_agents: Any
+    async_session_store: Any
+
     @dataclasses.dataclass
     class _StopContext:
         """State threaded through the ``_stop_*`` phases of one ``stop()`` run."""
