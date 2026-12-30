@@ -475,6 +475,75 @@ def test_eligibility_reviewer_in_allowlist_and_default_roles(overflow_home):
     assert not acer.acer_overflow_eligible({**base, "body": "ACER-ELIGIBLE: yes\nsystemctl\n"}, cfg=cfg)
 
 
+def test_eligibility_remote_opt_in_opens_repo_refs_only(overflow_home):
+    """``ACER-ELIGIBLE: remote`` is the explicit opt-in for a scratch card citing repo/wiki paths."""
+    cfg = acer.load_acer_overflow_config({"acer_overflow": _stage3_block()})
+    base = {"id": "t_x", "assignee": "builder", "workspace_kind": "scratch",
+            "workspace_path": None}
+    repo_ref = "read /home/juozas/.hermes/hermes-agent/hermes_cli/kanban_dispatch_health.py\n"
+    # Plain ``yes`` still refuses repo/wiki references: the audit's 0/178 routing gate.
+    plain = acer.acer_overflow_eligibility(
+        {**base, "body": "ACER-ELIGIBLE: yes\nsee ~/.hermes/hermes-agent/x\n"}, cfg=cfg,
+    )
+    assert not plain.eligible and plain.reason == "deny-token:~/.hermes/hermes-agent"
+    plain_abs = acer.acer_overflow_eligibility(
+        {**base, "body": "ACER-ELIGIBLE: yes\n" + repo_ref}, cfg=cfg,
+    )
+    assert not plain_abs.eligible and plain_abs.reason.startswith("foreign-home-path:")
+    # Explicit remote opt-in allows read-only repo/wiki roots, tilde or absolute form.
+    remote = acer.acer_overflow_eligibility(
+        {**base, "body": "ACER-ELIGIBLE: remote\nread ~/.hermes/hermes-agent/x and "
+                         "/home/juozas/knowledge/wiki/y\n"},
+        cfg=cfg,
+    )
+    assert remote.eligible and remote.opt_in == "remote"
+    # It never relaxes a hard-deny host/control-plane/secret token.
+    for token in acer._HARD_DENY_TOKENS:
+        verdict = acer.acer_overflow_eligibility(
+            {**base, "body": f"ACER-ELIGIBLE: remote\nsee {token}\n"}, cfg=cfg,
+        )
+        assert not verdict.eligible and verdict.reason == f"deny-token:{token}", token
+    # The operator-only local marker still wins, and foreign home paths stay refused.
+    local = acer.acer_overflow_eligibility(
+        {**base, "body": "ACER-ELIGIBLE: remote\nACER-LOCAL: yes\n" + repo_ref}, cfg=cfg,
+    )
+    assert not local.eligible and local.reason == "local-marker"
+    foreign = acer.acer_overflow_eligibility(
+        {**base, "body": "ACER-ELIGIBLE: remote\nuse /home/juozas/notes.txt\n"}, cfg=cfg,
+    )
+    assert not foreign.eligible and foreign.reason.startswith("foreign-home-path:")
+    # An unrecognized marker is not an opt-in and the refusal names it.
+    typo = acer.acer_overflow_eligibility({**base, "body": "ACER-ELIGIBLE: maybe\n"}, cfg=cfg)
+    assert not typo.eligible and typo.reason == "marker-unrecognized:maybe"
+
+
+def test_eligibility_worktree_marker_requires_remote_mappable_workspace(overflow_home, tmp_path):
+    """``ACER-ELIGIBLE: worktree`` only admits a worktree whose workspace maps onto the remote root."""
+    cfg = acer.load_acer_overflow_config({"acer_overflow": _stage3_block()})
+    _acer_profile(overflow_home, tmp_path)
+    body = ("ACER-ELIGIBLE: worktree\nedit "
+            "/home/juozas/.hermes/hermes-agent/hermes_cli/foo.py\n")
+    mapped_ws = str(kb.workspaces_root() / "t_x")
+    repo_ws = "/home/juozas/.hermes/hermes-agent/.worktrees/t_x"
+    refused = acer.acer_overflow_eligibility(
+        {"id": "t_x", "assignee": "builder", "workspace_kind": "worktree",
+         "workspace_path": repo_ws, "body": body}, cfg=cfg,
+    )
+    assert not refused.eligible and refused.reason == "worktree-not-remotely-mappable"
+    mapped = acer.acer_overflow_eligibility(
+        {"id": "t_x", "assignee": "builder", "workspace_kind": "worktree",
+         "workspace_path": mapped_ws, "body": body}, cfg=cfg,
+    )
+    assert mapped.eligible and mapped.opt_in == "worktree"
+    # A worktree card never rides on the plain or remote marker.
+    for marker in ("yes", "remote"):
+        verdict = acer.acer_overflow_eligibility(
+            {"id": "t_x", "assignee": "builder", "workspace_kind": "worktree",
+             "workspace_path": mapped_ws, "body": f"ACER-ELIGIBLE: {marker}\n"}, cfg=cfg,
+        )
+        assert not verdict.eligible and verdict.reason == "workspace-not-scratch"
+
+
 # ---------------------------------------------------------------------------
 # Row 3: availability cache TTL / backoff / disarm / single-flight
 # ---------------------------------------------------------------------------

@@ -16,6 +16,7 @@ from gateway import kanban_watchers_dispatcher as kwd
 from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb
 from hermes_cli.config import load_config
+from hermes_cli.kanban_acer_overflow import OverflowTickSummary
 
 
 def _home(tmp_path, monkeypatch, text):
@@ -91,9 +92,74 @@ def test_builder_2_of_2_with_scout_idle_emits_capacity_warning_not_stuck(tmp_pat
     msg = capacity[0]
     assert "builder 2/2 active (3 queued)" in msg
     assert "queued=3" in msg
-    assert "Overflow target: none" in msg
+    # No overflow planner ran for a stub result: the warning says so instead of claiming
+    # a hardcoded "Overflow target: none (cap-only ...)".
+    assert "overflow: not-evaluated" in msg
+    assert "Overflow target: none" not in msg
+    assert "cap-only" not in msg
     assert "dispatcher stuck" not in msg
     assert "profile-health failure" in msg  # says it is NOT one
+
+
+def test_capacity_warning_reports_live_overflow_state_not_hardcoded_constant(
+    tmp_path, monkeypatch, caplog,
+):
+    """Failing case: unavailable/ineligible reports the real reason; old constant is gone."""
+    result = kb.DispatchResult(
+        skipped_per_profile_capped=[("t1", "builder", 2), ("t2", "builder", 2)],
+        skipped_per_profile_limits={"builder": 2},
+        ready_queued=2,
+        overflow=OverflowTickSummary(
+            enabled=True, available=False, reason="probe-timeout",
+            eligible_ready=1, ineligible_ready=1,
+            routed_limit=1, routed_running=0, routed_headroom=0,
+            overflow_room=0, routed_this_tick=0,
+        ),
+    )
+    caplog.set_level(logging.WARNING, logger="gateway.run")
+    _run_watcher(monkeypatch, tmp_path, lambda: result)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    capacity = [msg for msg in warnings if "capacity saturated" in msg]
+    assert len(capacity) == 1, warnings
+    msg = capacity[0]
+    assert "overflow: enabled=true available=false reason=probe-timeout" in msg
+    assert "routed=0/1" in msg
+    assert "eligible_ready=1 ineligible_ready=1" in msg
+    assert "headroom=0" in msg
+    assert "Overflow target: none" not in msg
+    assert "cap-only" not in msg
+    assert "dispatcher stuck" not in msg
+
+
+def test_capacity_warning_reports_available_eligible_routed_headroom(
+    tmp_path, monkeypatch, caplog,
+):
+    """Positive control: live available state surfaces eligible/routed/headroom counts."""
+    result = kb.DispatchResult(
+        skipped_per_profile_capped=[("t1", "builder", 2)],
+        skipped_per_profile_limits={"builder": 2},
+        ready_queued=1,
+        overflow=OverflowTickSummary(
+            enabled=True, available=True, reason="lan",
+            eligible_ready=1, ineligible_ready=0,
+            routed_limit=1, routed_running=1, routed_headroom=0,
+            overflow_room=0, routed_this_tick=0,
+        ),
+    )
+    caplog.set_level(logging.WARNING, logger="gateway.run")
+    _run_watcher(monkeypatch, tmp_path, lambda: result)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    capacity = [msg for msg in warnings if "capacity saturated" in msg]
+    assert len(capacity) == 1, warnings
+    msg = capacity[0]
+    assert "overflow: enabled=true available=true reason=lan" in msg
+    assert "routed=1/1" in msg
+    assert "eligible_ready=1" in msg
+    assert "headroom=0" in msg
+    assert "Overflow target: none" not in msg
+    assert "dispatcher stuck" not in msg
 
 
 def test_no_progress_tick_still_emits_dispatcher_stuck(tmp_path, monkeypatch, caplog):

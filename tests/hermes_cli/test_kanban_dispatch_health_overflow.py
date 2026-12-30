@@ -16,6 +16,7 @@ and ``_system_memory_sample``; no real ssh, no acer-run binary, no Acer host.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import time
 from pathlib import Path
@@ -393,3 +394,137 @@ def test_per_profile_override_plus_overflow_headroom_still_caps_at_four(
         health = kdh.assess_tick([res], ready_pending=True)
         assert health.kind == "capacity"
         assert health.saturation == (kdh.ProfileSaturation("builder", 4, 4, 1),)
+
+
+# ---------------------------------------------------------------------------
+# Explicit opt-in routing gate + live overflow telemetry (2026-12-29 audit)
+# ---------------------------------------------------------------------------
+
+_REPO_REFERENCE_PROSE = (
+    "Read /home/juozas/.hermes/hermes-agent/hermes_cli/kanban_dispatch_health.py and "
+    "~/.hermes/hermes-agent/apps/docs/content/en/user-guide/features/kanban.md for context.\n"
+)
+
+
+def _deferred_log_payloads(caplog) -> list[dict]:
+    return [
+        json.loads(record.getMessage().split(" ", 1)[1])
+        for record in caplog.records
+        if record.getMessage().startswith("acer_overflow_deferred ")
+    ]
+
+
+def test_ineligible_repo_path_card_is_deferred_and_warning_reports_live_state(
+    overflow_home, tmp_path, all_assignees_spawnable, monkeypatch, caplog,
+):
+    """Audit failing case: Acer available, card ineligible -> deferred log + live warning."""
+    _acer_profile(overflow_home, tmp_path)
+    _subject_profile(overflow_home, "builder")
+    _set_config(monkeypatch, _kanban(acer_overflow=_overflow_block(), max_in_progress=2,
+                                    max_in_progress_per_profile=2))
+    _ok_memory(monkeypatch)
+    _seed_availability(overflow_home, available=True)
+    _forbid_ssh(monkeypatch)  # ineligible card must never reach the Acer preflight
+    spawns = _fake_default_spawn(monkeypatch)
+    caplog.set_level(logging.INFO, logger="hermes_cli.kanban_acer_overflow")
+
+    with kbc.connect_closing() as conn:
+        _running_task(conn, "alice")
+        _running_task(conn, "carol")
+        tid = _make_ready(conn, "repo-path-plain", body="ACER-ELIGIBLE: yes\n" + _REPO_REFERENCE_PROSE)
+        res = kbd.dispatch_once(conn, **kbd.resolve_dispatch_caps())
+
+        assert spawns == []
+        assert res.acer_overflow_routed == []
+        assert kb.get_task(conn, tid).status == "ready"
+        # Live planner state, not a hardcoded "no overflow target": Acer is available, the
+        # single candidate is ineligible, nothing was routed.
+        assert res.overflow is not None
+        assert res.overflow.enabled is True and res.overflow.available is True
+        assert res.overflow.reason == "tunnel"
+        assert res.overflow.eligible_ready == 0 and res.overflow.ineligible_ready == 1
+        assert res.overflow.routed_this_tick == 0
+        assert res.capacity_blocked == "max_in_progress 2/2"
+        health = kdh.assess_tick([res], ready_pending=True)
+        assert health.kind == "capacity"
+        warning = kdh.format_capacity_warning(health, 3)
+        assert "overflow: enabled=true available=true reason=tunnel" in warning
+        assert "eligible_ready=0 ineligible_ready=1" in warning
+        assert "headroom=1 overflow_room=1 tick_routed=0" in warning
+        assert "deferred=deny-token:~/.hermes/hermes-agent=1" in warning
+        assert "Overflow target: none" not in warning
+
+    payloads = _deferred_log_payloads(caplog)
+    assert len(payloads) == 1, payloads
+    assert payloads[0]["task_id"] == tid
+    assert payloads[0]["eligible"] is False
+    assert payloads[0]["reason"] == "deny-token:~/.hermes/hermes-agent"
+    assert payloads[0]["plan_reason"] == "tunnel"
+
+
+def test_opted_in_remote_card_is_routed_when_pi_builder_saturated(
+    overflow_home, tmp_path, all_assignees_spawnable, monkeypatch, caplog,
+):
+    """Positive control: the explicit remote opt-in routes the same repo-path card."""
+    _acer_profile(overflow_home, tmp_path)
+    _subject_profile(overflow_home, "builder")
+    _set_config(monkeypatch, _kanban(acer_overflow=_overflow_block(), max_in_progress=2,
+                                    max_in_progress_per_profile=2))
+    _ok_memory(monkeypatch)
+    _seed_availability(overflow_home, available=True)
+    ssh_calls: list[list[str]] = []
+    monkeypatch.setattr(acer_overflow.subprocess, "run", _fake_ssh(calls=ssh_calls))
+    spawns = _fake_default_spawn(monkeypatch)
+    caplog.set_level(logging.INFO, logger="hermes_cli.kanban_acer_overflow")
+
+    with kbc.connect_closing() as conn:
+        _running_task(conn, "alice")
+        _running_task(conn, "carol")
+        tid = _make_ready(
+            conn, "repo-path-opt-in", body="ACER-ELIGIBLE: remote\n" + _REPO_REFERENCE_PROSE,
+        )
+        res = kbd.dispatch_once(conn, **kbd.resolve_dispatch_caps())
+
+        assert spawns == [(tid, str(kb.workspaces_root() / tid))]
+        assert res.acer_overflow_routed == [tid]
+        assert res.capacity_blocked is None
+        assert len(ssh_calls) == 1
+        assert res.overflow.eligible_ready == 1 and res.overflow.ineligible_ready == 0
+        assert res.overflow.routed_this_tick == 1
+        health = kdh.assess_tick([res], ready_pending=True)
+        assert health.kind == "ok"
+
+    assert _deferred_log_payloads(caplog) == []
+
+
+def test_opted_in_card_with_hard_deny_token_stays_deferred(
+    overflow_home, tmp_path, all_assignees_spawnable, monkeypatch, caplog,
+):
+    """Opt-in never relaxes a host/control-plane deny token; the refusal is logged."""
+    _acer_profile(overflow_home, tmp_path)
+    _subject_profile(overflow_home, "builder")
+    _set_config(monkeypatch, _kanban(acer_overflow=_overflow_block(), max_in_progress=2,
+                                    max_in_progress_per_profile=2))
+    _ok_memory(monkeypatch)
+    _seed_availability(overflow_home, available=True)
+    _forbid_ssh(monkeypatch)
+    spawns = _fake_default_spawn(monkeypatch)
+    caplog.set_level(logging.INFO, logger="hermes_cli.kanban_acer_overflow")
+
+    with kbc.connect_closing() as conn:
+        _running_task(conn, "alice")
+        _running_task(conn, "carol")
+        tid = _make_ready(
+            conn, "remote-hard-deny",
+            body="ACER-ELIGIBLE: remote\nrun systemctl --user restart hermes-gateway\n",
+        )
+        res = kbd.dispatch_once(conn, **kbd.resolve_dispatch_caps())
+
+        assert spawns == []
+        assert res.acer_overflow_routed == []
+        assert kb.get_task(conn, tid).status == "ready"
+
+    payloads = _deferred_log_payloads(caplog)
+    assert len(payloads) == 1, payloads
+    assert payloads[0]["task_id"] == tid
+    assert payloads[0]["reason"] == "deny-token:systemctl"
