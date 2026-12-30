@@ -107,6 +107,71 @@ class TestApplyDatabasePragmas:
         finally:
             conn.close()
 
+    def test_default_journal_size_limit_is_bounded_16_to_24_mib(self, tmp_path, monkeypatch):
+        """With no database.journal_size_limit the connection gets a bounded default, not SQLite's -1."""
+        import sqlite3
+        from sqlite_support import apply_database_pragmas
+
+        conn = sqlite3.connect(str(tmp_path / "pragmas.db"))
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            self._patch_cfg(monkeypatch, {"database": {}})
+            apply_database_pragmas(conn, db_label="test.db")
+            limit = conn.execute("PRAGMA journal_size_limit").fetchone()[0]
+            assert 16 * 1024 * 1024 <= limit <= 24 * 1024 * 1024
+        finally:
+            conn.close()
+
+    def test_invalid_journal_size_limit_falls_back_to_the_bounded_default(self, tmp_path, monkeypatch):
+        """0, negatives, bools and garbage must never disable the WAL bound (SQLite -1 = unlimited)."""
+        import sqlite3
+        from sqlite_support import apply_database_pragmas
+
+        conn = sqlite3.connect(str(tmp_path / "pragmas.db"))
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            for bad in (0, -1048576, "lots", True):
+                self._patch_cfg(monkeypatch, {"database": {"journal_size_limit": bad}})
+                apply_database_pragmas(conn, db_label="test.db")
+                limit = conn.execute("PRAGMA journal_size_limit").fetchone()[0]
+                assert 16 * 1024 * 1024 <= limit <= 24 * 1024 * 1024, (bad, limit)
+        finally:
+            conn.close()
+
+    def test_configured_limit_bounds_the_wal_after_checkpoint_and_reset(self, tmp_path, monkeypatch):
+        """The configured limit is what the WAL resets to after the holder's PASSIVE checkpoint."""
+        import sqlite3
+        from sqlite_support import apply_database_pragmas
+
+        limit = 256 * 1024
+        db_path = tmp_path / "wal.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            self._patch_cfg(monkeypatch, {"database": {"journal_size_limit": limit}})
+            apply_database_pragmas(conn, db_label="test.db")
+            conn.execute("CREATE TABLE t (x BLOB)")
+            conn.commit()
+            wal = tmp_path / "wal.db-wal"
+            for _ in range(4):
+                conn.execute("INSERT INTO t VALUES (zeroblob(131072))")
+                conn.commit()
+            assert wal.stat().st_size > limit  # a 512 KiB write burst outgrew the limit
+
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            assert wal.stat().st_size == 0 if wal.exists() else True
+
+            for _ in range(4):
+                conn.execute("INSERT INTO t VALUES (zeroblob(131072))")
+                conn.commit()
+            assert wal.stat().st_size > limit
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            conn.execute("INSERT INTO t VALUES (zeroblob(64))")
+            conn.commit()
+            assert wal.stat().st_size <= limit
+        finally:
+            conn.close()
+
     def test_never_touches_journal_mode(self, tmp_path, monkeypatch):
         """journal_mode is owned by apply_wal_with_fallback — a database:
         journal_mode entry must NOT cause a second, unguarded mode switch."""

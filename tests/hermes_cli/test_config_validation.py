@@ -193,3 +193,45 @@ class TestQuotedContainerValues:
             "plugins": {"enabled": ["a"]},
         })
         assert not [i for i in issues if "quoted string" in i.message]
+
+
+class TestRetentionFleetCapSum:
+    """Per-store ceilings must sum to <= retention.sessions.max_store_mb x stores."""
+
+    OVER_BUDGET = {
+        "max_store_mb": 1000,
+        "store_overrides": {
+            "default": {"max_store_mb": 1500},
+            "builder": {"max_store_mb": 2400},
+            "scout": {"max_store_mb": 2100},
+            "wiki-keeper": {"max_store_mb": 500},
+            "reviewer": {"max_store_mb": 250},
+            "acer-worker": {"max_store_mb": 30},
+        },
+    }
+    RECONCILED = {
+        "max_store_mb": 1000,
+        "store_overrides": {
+            "default": {"max_store_mb": 1400},
+            "builder": {"max_store_mb": 2100},
+            "scout": {"max_store_mb": 1800},
+            "wiki-keeper": {"max_store_mb": 500},
+            "reviewer": {"max_store_mb": 150},
+            "acer-worker": {"max_store_mb": 30},
+        },
+    }
+
+    def test_sum_over_ceiling_is_an_error_naming_both_numbers(self):
+        issues = validate_config_structure({"retention": {"sessions": self.OVER_BUDGET}})
+        errors = [i for i in issues
+                  if i.severity == "error" and "store_overrides" in i.message]
+        assert len(errors) == 1, [i.message for i in issues]
+        assert "6780" in errors[0].message and "6000" in errors[0].message
+
+    def test_reconciled_caps_are_accepted(self):
+        issues = validate_config_structure({"retention": {"sessions": self.RECONCILED}})
+        assert not [i for i in issues if "retention" in i.message]
+
+    def test_no_retention_section_is_silent(self):
+        issues = validate_config_structure({"model": {"provider": "nous"}})
+        assert not [i for i in issues if "retention" in i.message]

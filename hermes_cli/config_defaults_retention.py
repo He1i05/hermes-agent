@@ -65,6 +65,9 @@ RETENTION_DEFAULTS: dict[str, Any] = {
         # global value (max_sessions / max_messages unset = no row cap).  The
         # planner's age floor is never lowered by an override: it is the larger
         # of min_age_days and that store's own `sessions.retention_days`.
+        # Overrides redistribute the fleet budget: the resolved per-store
+        # ceilings must sum to <= max_store_mb x the number of configured
+        # stores (validated on config load; an over-budget section is rejected).
         "store_overrides": {},
         # Per-store backup gate: every live prune (this tool and the gateway's
         # native auto-maintenance pass) must be preceded by a fresh, attested

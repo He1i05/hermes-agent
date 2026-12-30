@@ -39,6 +39,8 @@ from hermes_cli.session_store_retention import (
     StoreOverride,
     StoreTarget,
     discover_stores,
+    fleet_cap_sum_mb,
+    fleet_cap_violation,
     plan_store,
     policy_from_config,
     profile_backup_gate,
@@ -226,7 +228,8 @@ def test_store_overrides_enforce_row_caps_and_stop_when_all_dimensions_covered(t
 
 def test_policy_from_config_parses_overrides_and_gate():
     policy = policy_from_config({
-        "max_store_mb": 1000,
+        # 1200 = base x 2 stores, so the two overrides fit the fleet ceiling exactly.
+        "max_store_mb": 1200,
         "store_overrides": {
             "builder": {"max_store_mb": 1200, "max_sessions": 1150, "max_messages": 160000},
             "scout": {"max_sessions": 1350},
@@ -244,6 +247,75 @@ def test_policy_from_config_parses_overrides_and_gate():
     assert policy.store_backup_gate.profile_backup_paths == ("/tmp/backups",)
     assert policy.store_backup_gate.profile_backup_max_age_hours == 96.0
     assert policy.store_backup_gate.enabled is True
+
+
+# 6 stores x max_store_mb 1000 = 6000 MiB fleet ceiling.
+FLEET_CEILING_MIB = 6000
+
+
+def test_fleet_cap_sum_rejects_over_budget_caps():
+    """The audit's 6,780 MiB cap table cannot pass: the error names sum and ceiling."""
+    over = {
+        "max_store_mb": 1000,
+        "store_overrides": {
+            "default": {"max_store_mb": 1500},
+            "builder": {"max_store_mb": 2400},
+            "scout": {"max_store_mb": 2100},
+            "wiki-keeper": {"max_store_mb": 500},
+            "reviewer": {"max_store_mb": 250},
+            "acer-worker": {"max_store_mb": 30},
+        },
+    }
+    assert fleet_cap_sum_mb(over) == (6780, FLEET_CEILING_MIB)
+    violation = fleet_cap_violation(over)
+    assert violation is not None
+    assert "6780" in violation and str(FLEET_CEILING_MIB) in violation
+    with pytest.raises(ValueError) as excinfo:
+        policy_from_config(over)
+    assert "6780" in str(excinfo.value) and str(FLEET_CEILING_MIB) in str(excinfo.value)
+
+
+def test_fleet_cap_sum_rejects_an_override_inheriting_the_base_cap_over_budget():
+    """A store that overrides only row caps still counts at the base max_store_mb."""
+    section = {
+        "max_store_mb": 1000,
+        "store_overrides": {
+            "default": {"max_store_mb": 1400},
+            "builder": {"max_store_mb": 2100},
+            "scout": {"max_store_mb": 1800},
+            "wiki-keeper": {"max_store_mb": 500},
+            "reviewer": {"max_sessions": 150},  # inherits 1000 MiB -> sum 6,830 MiB
+            "acer-worker": {"max_store_mb": 30},
+        },
+    }
+    assert fleet_cap_sum_mb(section) == (6830, FLEET_CEILING_MIB)
+    assert fleet_cap_violation(section) is not None
+
+
+def test_fleet_cap_sum_accepts_reconciled_production_caps():
+    """The reconciled production table (5,980 MiB) is accepted and parses unchanged."""
+    section = {
+        "max_store_mb": 1000,
+        "store_overrides": {
+            "default": {"max_store_mb": 1400, "max_sessions": 1750, "max_messages": 130000},
+            "builder": {"max_store_mb": 2100, "max_sessions": 1800, "max_messages": 270000},
+            "scout": {"max_store_mb": 1800, "max_sessions": 1800, "max_messages": 145000},
+            "wiki-keeper": {"max_store_mb": 500, "max_sessions": 950, "max_messages": 55000},
+            "reviewer": {"max_store_mb": 150, "max_sessions": 150, "max_messages": 10000},
+            "acer-worker": {"max_store_mb": 30, "max_sessions": 25, "max_messages": 500},
+        },
+    }
+    assert fleet_cap_sum_mb(section) == (5980, FLEET_CEILING_MIB)
+    assert fleet_cap_violation(section) is None
+    policy = policy_from_config(section)
+    assert {name: override.max_store_mb for name, override in policy.store_overrides.items()} == {
+        "default": 1400,
+        "builder": 2100,
+        "scout": 1800,
+        "wiki-keeper": 500,
+        "reviewer": 150,
+        "acer-worker": 30,
+    }
 
 
 def test_covering_set_above_the_victim_cap_fails_open(tmp_path: Path):

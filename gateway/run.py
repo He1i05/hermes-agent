@@ -3999,7 +3999,10 @@ def _state_db_backup_gate(scope) -> Optional[str]:
 
     retention = _load_full_config().get("retention") or {}
     section = retention.get("sessions") if isinstance(retention, dict) else None
-    policy = policy_from_config(section)
+    try:
+        policy = policy_from_config(section)
+    except ValueError as exc:
+        return f"invalid retention.sessions config: {exc}"
     target = StoreTarget(name=scope.name, home=scope.profile_dir,
                          db_path=scope.profile_dir / "state.db",
                          is_root=scope.name == "default")

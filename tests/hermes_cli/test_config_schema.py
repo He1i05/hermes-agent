@@ -21,11 +21,11 @@ import sqlite_support
 def test_parse_valid_coercions_and_nullable_false_as_none():
     """Valid YAML forms coerce cleanly with zero SchemaProblems."""
     db = DatabaseSection.parse(
-        {"journal_mode": " DELETE ", "wal_autocheckpoint": "2000", "journal_size_limit": -5}
+        {"journal_mode": " DELETE ", "wal_autocheckpoint": "2000", "journal_size_limit": "25165824"}
     )
     assert db.journal_mode == "delete"
     assert db.wal_autocheckpoint == 2000
-    assert db.journal_size_limit == -5
+    assert db.journal_size_limit == 25165824
     assert db.problems == ()
 
     # Fractional reset seconds are valid floats.
@@ -69,6 +69,19 @@ def test_invalid_values_fall_back_and_record_problems():
         "database.journal_mode",
         "database.wal_autocheckpoint",
     }
+
+    # A negative journal_size_limit would mean "unlimited" in SQLite; reject it and fall back
+    # to the bounded default (None).
+    db_neg_limit = DatabaseSection.parse({"journal_size_limit": -1048576})
+    assert db_neg_limit.journal_size_limit is None
+    assert [p.path for p in db_neg_limit.problems] == ["database.journal_size_limit"]
+
+    # Zero would truncate the WAL to nothing on every reset and a non-integer cannot be a byte
+    # count: both are rejected with the same problem path.
+    for bad_limit in (0, "lots"):
+        db_bad_limit = DatabaseSection.parse({"journal_size_limit": bad_limit})
+        assert db_bad_limit.journal_size_limit is None
+        assert [p.path for p in db_bad_limit.problems] == ["database.journal_size_limit"]
 
     # Runtime is strict_type + fail-open disabled (invalid_value=None) to match _runtime_int.
     for bad_val in (True, -1, 4096.0, "4096"):

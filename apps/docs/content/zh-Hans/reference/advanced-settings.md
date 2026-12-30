@@ -138,7 +138,7 @@ hermes config set cron.output_retention 100
 | `context.memory_trim.cooldown_seconds` | `60.0` | 常规内存回收尝试之间的最小秒数。 |
 | `context.memory_trim.info_log_min_delta_mb` | `0.0` | 内存变化低于此 MiB 数时省略信息日志。 |
 | `context.memory_trim.log_every_n` | `1` | 每隔 N 次记录一次常规内存回收；强制回收另计。 |
-| `database.journal_size_limit` | `null` | SQLite 日志大小上限（字节）。空值保留常规数据库策略。 |
+| `database.journal_size_limit` | `null` | SQLite 日志大小上限（字节），须 ≥ 1。空值使用 24 MiB 有界默认值。 |
 | `database.wal_autocheckpoint` | `null` | 触发自动检查点的 WAL 页数。空值保留常规策略。 |
 | `doctor.live_probe_timeout` | `10` | `hermes doctor --live` 每次真实服务探测的超时秒数。 |
 | `logging.level` | `"INFO"` | 写入 `agent.log` 的最低日志级别。 |

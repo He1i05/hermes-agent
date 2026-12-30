@@ -36,7 +36,11 @@ logger = logging.getLogger("hermes_state")
 # "not authorized": some FUSE mounts block the WAL pragma outright.
 _WAL_INCOMPAT_MARKERS = ("locking protocol", "not authorized", "disk i/o error")
 # SQLite's default journal_size_limit is -1 (unlimited); see _apply_wal_size_limit.
-_WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB
+# 24 MiB: inside the audit's 16-24 MiB band, 62.5% below the old 64 MiB high-water bound
+# while staying above normal multi-table commit sizes, so checkpoints truncate the WAL
+# instead of holding tens of MiB of disk on the SD-card root. Override with
+# database.journal_size_limit (bytes).
+_WAL_SIZE_LIMIT_BYTES = 24 * 1024 * 1024  # 24 MiB
 
 # Once-per-process-per-db_label dedup sets (kanban_db.connect() runs on every kanban operation, so an undeduped
 # line would repeat per connection). Tests clear these sets by name.
@@ -91,12 +95,59 @@ def _on_disk_journal_mode(conn: sqlite3.Connection) -> Optional[str]:
     return None
 
 
+def _parse_journal_size_limit(raw_value: object) -> Optional[int]:
+    """Positive byte limit from config, else ``None``.
+
+    SQLite treats a negative limit as unlimited, which is exactly the WAL growth this
+    bound exists to prevent, so only a positive integer is honoured.
+    """
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    try:
+        value = int(str(raw_value).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def resolve_journal_size_limit(cfg: Optional[dict] = None) -> int:
+    """``database.journal_size_limit`` (bytes), or the 24 MiB bounded default.
+
+    ``cfg`` lets a caller that already loaded the config avoid a second load. An invalid
+    value (non-integer, zero, negative) falls back to the default with a warning: the
+    WAL bound is never silently disabled.
+    """
+    if cfg is None:
+        try:
+            from hermes_cli.config import load_config_readonly  # local: avoids a circular import
+            cfg = load_config_readonly()
+        except Exception:
+            return _WAL_SIZE_LIMIT_BYTES
+    try:
+        from hermes_cli.config import cfg_get
+        raw_value = cfg_get(cfg, "database", "journal_size_limit", default=None)
+    except Exception:
+        return _WAL_SIZE_LIMIT_BYTES
+    if raw_value is None:
+        return _WAL_SIZE_LIMIT_BYTES
+    limit = _parse_journal_size_limit(raw_value)
+    if limit is None:
+        logger.warning(
+            "database.journal_size_limit=%r is not a positive integer; using the %d-byte default",
+            raw_value, _WAL_SIZE_LIMIT_BYTES,
+        )
+        return _WAL_SIZE_LIMIT_BYTES
+    return limit
+
+
 def _apply_wal_size_limit(conn: sqlite3.Connection) -> None:
     """Bound the WAL so it returns space after big transactions. With the default (-1) a checkpointed WAL is
     reused in place, never truncated, so ``state.db-wal`` keeps the high-water mark of the largest
-    transaction ever (a 3 GB optimize left a 3 GB WAL). Best-effort: failure only costs disk slack."""
+    transaction ever (a 3 GB optimize left a 3 GB WAL). The limit resolves from
+    ``database.journal_size_limit`` and falls back to the bounded default. Best-effort: failure only costs
+    disk slack."""
     try:
-        conn.execute(f"PRAGMA journal_size_limit={_WAL_SIZE_LIMIT_BYTES}")
+        conn.execute(f"PRAGMA journal_size_limit={resolve_journal_size_limit()}")
     except sqlite3.OperationalError as exc:  # pragma: no cover - defensive
         logger.debug("journal_size_limit not applied: %s", exc)
 
@@ -768,9 +819,10 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
 
     Journal mode is NOT handled here (owned by :func:`apply_wal_with_fallback`). ``database:`` keys: ``cache_size``
     (negative = KiB, positive = pages), ``mmap_size`` (bytes, 0 = off), ``temp_store`` (0-3), ``wal_autocheckpoint``
-    (pages), ``journal_size_limit`` (bytes), ``synchronous`` (unset leaves the compile-time default, which differs
-    between bundled/distro/Homebrew builds). Best-effort: failures are ignored so DB init never breaks on a
-    malformed section. Applied to ALL connection types: writer, read_only, WAL readers.
+    (pages), ``journal_size_limit`` (bytes; a positive integer overrides the 24 MiB bounded default, and an invalid
+    value falls back to it rather than disabling the cap), ``synchronous`` (unset leaves the compile-time default,
+    which differs between bundled/distro/Homebrew builds). Best-effort: failures are ignored so DB init never breaks
+    on a malformed section. Applied to ALL connection types: writer, read_only, WAL readers.
 
     ``writer=True`` (the store holder's writer connection only) turns SQLite's commit-time
     auto-checkpoint OFF (``wal_autocheckpoint=0``) when ``database.wal_autocheckpoint`` is unset. That
@@ -784,7 +836,7 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
         cfg = None
     wal_autocheckpoint_applied = False
     if cfg is not None:
-        for pragma_name in ("cache_size", "mmap_size", "temp_store", "wal_autocheckpoint", "journal_size_limit"):
+        for pragma_name in ("cache_size", "mmap_size", "temp_store", "wal_autocheckpoint"):
             if (raw_value := cfg_get(cfg, "database", pragma_name, default=None)) is None:
                 continue
             try:
@@ -799,6 +851,10 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
         # Last: sizing pragmas cannot change durability (see _apply_synchronous_pragma).
         if (raw_synchronous := cfg_get(cfg, "database", "synchronous", default=None)) is not None:
             _apply_synchronous_pragma(conn, raw_synchronous, db_label=db_label)
+    # resolves the configured limit or the bounded default; invalid config never disables the cap.
+    journal_limit = resolve_journal_size_limit(cfg) if cfg is not None else _WAL_SIZE_LIMIT_BYTES
+    with contextlib.suppress(sqlite3.OperationalError):
+        conn.execute(f"PRAGMA journal_size_limit={journal_limit}")
     if writer and not wal_autocheckpoint_applied:
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute("PRAGMA wal_autocheckpoint=0")
