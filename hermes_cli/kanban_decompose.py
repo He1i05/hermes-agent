@@ -635,6 +635,53 @@ def _record_repair(repairs: list[str], task_id: str, idx: int, message: str) -> 
     logger.info("decompose: task %s repair %s", task_id, note)
 
 
+def _order_stage_parents(
+    entries: list[dict],
+    idx: int,
+    parents: list[int],
+    is_review: bool,
+    review_siblings: list[int],
+    repairs: list[str],
+    task_id: str,
+) -> list[int]:
+    """Enforce implement -> review -> operator gate on one child's parent edges.
+
+    A review child drops operator-gate parents (review never waits behind a
+    downtime window); an operator gate gains every review sibling as a parent
+    (gates run strictly after review). Returns the repaired parent list.
+    """
+    if is_review:
+        gate_parents = [p for p in parents if entries[p]["is_operator_gate"]]
+        if gate_parents:
+            parents = [p for p in parents if p not in gate_parents]
+            _record_repair(
+                repairs, task_id, idx,
+                f"review task waited on operator gate {gate_parents} — dropped "
+                f"parent edge(s), review runs before operator gates (parents {parents})",
+            )
+        implement_siblings = [
+            j for j, other in enumerate(entries)
+            if j != idx and not other["is_review"] and not other["is_operator_gate"]
+        ]
+        if implement_siblings and not any(p in implement_siblings for p in parents):
+            parents = sorted(set(parents) | set(implement_siblings))
+            _record_repair(
+                repairs, task_id, idx,
+                f"review task had no implementing parent — inferred parents {parents}",
+            )
+        return parents
+    if entries[idx]["is_operator_gate"] and review_siblings:
+        missing = [j for j in review_siblings if j not in parents]
+        if missing:
+            parents = sorted(set(parents) | set(review_siblings))
+            _record_repair(
+                repairs, task_id, idx,
+                f"operator gate did not follow review — parents {parents} "
+                "(operator gates run strictly after review)",
+            )
+    return parents
+
+
 def _clean_children(
     task_id: str, raw_tasks: list, routing: _Routing, *,
     worktree_anchor: Optional[str] = None,
@@ -685,36 +732,10 @@ def _clean_children(
         entry = item["entry"]
         title = item["title"][:200]
         body = item["body"]
-        parents = list(item["parents"])
         is_review = item["is_review"]
-        if is_review:
-            gate_parents = [p for p in parents if entries[p]["is_operator_gate"]]
-            if gate_parents:
-                parents = [p for p in parents if p not in gate_parents]
-                _record_repair(
-                    repairs, task_id, idx,
-                    f"review task waited on operator gate {gate_parents} — dropped "
-                    f"parent edge(s), review runs before operator gates (parents {parents})",
-                )
-            implement_siblings = [
-                j for j, other in enumerate(entries)
-                if j != idx and not other["is_review"] and not other["is_operator_gate"]
-            ]
-            if implement_siblings and not any(p in implement_siblings for p in parents):
-                parents = sorted(set(parents) | set(implement_siblings))
-                _record_repair(
-                    repairs, task_id, idx,
-                    f"review task had no implementing parent — inferred parents {parents}",
-                )
-        elif item["is_operator_gate"] and review_siblings:
-            missing = [j for j in review_siblings if j not in parents]
-            if missing:
-                parents = sorted(set(parents) | set(review_siblings))
-                _record_repair(
-                    repairs, task_id, idx,
-                    f"operator gate did not follow review — parents {parents} "
-                    "(operator gates run strictly after review)",
-                )
+        parents = _order_stage_parents(
+            entries, idx, list(item["parents"]), is_review, review_siblings, repairs, task_id,
+        )
         assignee = entry.get("assignee")
         chosen = _normalize_assignee_choice(
             assignee, default_assignee=routing.default_assignee, valid_names=routing.valid_names,
