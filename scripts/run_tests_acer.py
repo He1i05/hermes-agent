@@ -37,8 +37,8 @@ any role                                       kanban worktree/dir card without 
 any role                                       test run outside a scratch/worktree            Pi only (no ``HERMES_KANBAN_WORKSPACE``)
 any role                                       test file with a deny token or outside         Pi only (deny-token list / tests-only)
                                                ``tests/``
-any role                                       secret-bearing checkout (``.env`` or          Pi only
-                                               ``.hermes/`` directory present)
+any role                                       secret-bearing checkout (``.env`` file, or     Pi only
+                                               ``.hermes/`` beyond the repo launcher shims)
 =============================================  ============================================  ==============================================
 
 The constants are imported from ``hermes_cli.kanban_acer_overflow`` (single source: the 18
@@ -217,6 +217,30 @@ def acer_probe(
     )
 
 
+# A repo checkout may carry the git-ignored ``.hermes/bin/{hermes,hermes-acp}`` launcher shims
+# installed by the checkout bootstrap; those two scripts hold no credentials. Any other entry
+# under a repo-local ``.hermes/`` (``.env``, ``config.yaml``, ``auth.json``, ``state.db``, ...)
+# stays a secret-bearing checkout.
+_HERMES_LAUNCHER_SHIMS = frozenset({"bin/hermes", "bin/hermes-acp"})
+
+
+def _hermes_dir_is_secret(root: Path) -> bool:
+    """True when ``root/.hermes`` exists and holds anything beyond the two launcher shims."""
+    hermes_dir = root / ".hermes"
+    if hermes_dir.is_symlink() or hermes_dir.is_file():
+        return True
+    if not hermes_dir.exists():
+        return False
+    if not hermes_dir.is_dir():
+        return True
+    for entry in hermes_dir.rglob("*"):
+        if entry.is_dir() and not entry.is_symlink():
+            continue
+        if entry.relative_to(hermes_dir).as_posix() not in _HERMES_LAUNCHER_SHIMS:
+            return True
+    return False
+
+
 def run_eligibility(repo_root: Path | str, env: Optional[Mapping[str, str]] = None) -> tuple[bool, str]:
     """Run-level predicates: explicit opt-in, role allowlist, scratch/worktree, no secrets."""
     environ = os.environ if env is None else env
@@ -234,7 +258,7 @@ def run_eligibility(repo_root: Path | str, env: Optional[Mapping[str, str]] = No
     root = Path(repo_root)
     if not (root / "tests").is_dir():
         return False, "not-tests-root"
-    if (root / ".hermes").exists():
+    if _hermes_dir_is_secret(root):
         return False, "secret-dir:.hermes"
     if (root / ".env").exists():
         return False, "secret-file:.env"

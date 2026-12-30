@@ -204,6 +204,15 @@ def _drop_tests(repo: Path, env: dict[str, str]) -> dict[str, str]:
 
 def _add_hermes_dir(repo: Path, env: dict[str, str]) -> dict[str, str]:
     (repo / ".hermes").mkdir()
+    (repo / ".hermes" / "config.yaml").write_text("model: x\n", encoding="utf-8")
+    return env
+
+
+def _add_hermes_shims(repo: Path, env: dict[str, str]) -> dict[str, str]:
+    shim = repo / ".hermes" / "bin"
+    shim.mkdir(parents=True)
+    for name in ("hermes", "hermes-acp"):
+        (shim / name).write_text("#!/bin/sh\nexec hermes \"$@\"\n", encoding="utf-8")
     return env
 
 
@@ -225,6 +234,33 @@ def test_run_eligibility_denials(tmp_path, case):
     repo = _repo(tmp_path)
     mutate, reason = _DENIAL_CASES[case]
     assert acer.run_eligibility(repo, mutate(repo, _env(tmp_path))) == (False, reason)
+
+
+def test_run_eligibility_allows_checkout_with_only_launcher_shims(tmp_path):
+    """The git-ignored `.hermes/bin/{hermes,hermes-acp}` shim dir is not a secret checkout."""
+    repo = _repo(tmp_path)
+    env = _add_hermes_shims(repo, _env(tmp_path))
+    assert acer.run_eligibility(repo, env) == (True, "")
+
+
+@pytest.mark.parametrize(
+    "extra", [".hermes/.env", ".hermes/config.yaml", ".hermes/auth.json", ".hermes/bin/other-tool"]
+)
+def test_run_eligibility_denies_hermes_dir_beyond_launcher_shims(tmp_path, extra):
+    repo = _repo(tmp_path)
+    env = _add_hermes_shims(repo, _env(tmp_path))
+    target = repo / extra
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("K=V\n", encoding="utf-8")
+    assert acer.run_eligibility(repo, env) == (False, "secret-dir:.hermes")
+
+
+def test_run_eligibility_denies_symlinked_hermes_dir(tmp_path):
+    repo = _repo(tmp_path)
+    real_home = tmp_path / "real-hermes-home"
+    real_home.mkdir()
+    (repo / ".hermes").symlink_to(real_home)
+    assert acer.run_eligibility(repo, _env(tmp_path)) == (False, "secret-dir:.hermes")
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +354,15 @@ def test_session_prepare_runs_once_for_the_runner(tmp_path):
     assert len(rec.calls) == 3
     assert sum(1 for argv, _ in rec.calls if "--sync-dir" in argv) == 1
     assert (session.offloaded, session.fallback) == (2, 0)
+
+
+def test_session_offloads_checkout_with_launcher_shims(tmp_path):
+    repo = _repo(tmp_path)
+    _add_hermes_shims(repo, _env(tmp_path))
+    session, _rec = _session(tmp_path, repo)
+    attempt = session.attempt_file(repo / "tests" / "test_ok.py", [])
+    assert attempt.where == "acer"
+    assert (session.offloaded, session.fallback) == (1, 0)
 
 
 def test_session_serializes_concurrent_remote_files_within_one_runner(tmp_path):
