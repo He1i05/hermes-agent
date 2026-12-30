@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Offline ``state.db`` hygiene: ``delivery_obligations`` parity and orphan lock cleanup.
+"""Offline ``state.db`` hygiene: ``delivery_obligations`` parity, orphan admission metadata and orphan lock cleanup.
 
-Two bounded, idempotent, dry-run-by-default maintenance operations that stay
-outside the live prune path (card t_f1c60e21, design §3 and §7):
+Three bounded, idempotent, dry-run-by-default maintenance operations that stay
+outside the live prune path (card t_f1c60e21, design §3 and §7; meta-orphans card t_8d48473a):
 
 * **Schema parity** -- the gateway delivery ledger's ``delivery_obligations``
   table is created lazily (``persistence/sqlite/gateway/_delivery_ledger.py``
@@ -25,12 +25,24 @@ outside the live prune path (card t_f1c60e21, design §3 and §7):
   ``<owner>.lock`` beside a missing owner under ``profiles/`` or ``installs/``.
   Each candidate must be older than 14 days, referenced by no ``/proc/*/fd``,
   absent from ``/proc/locks``, and at most 100 are unlinked per run.
+* **Orphan admission metadata** -- ``state_meta`` keys in the admission families
+  (``gateway.admission.result.v1.*``, ``gateway.admission.wait.v1.*``,
+  ``gateway.steer_evidence.v1.*``) whose admission id a ``session_admissions``
+  row no longer names and that have no ``gateway.terminal_admission.v1.<id>``
+  retired tombstone, so no exact retry can still replay them.  With ``--apply``
+  a store with orphans is first integrity-checked and copied (``sqlite3``
+  backup API, consistent under a live writer) into a verified backup, the
+  candidate set is read from that backup so the copy provably holds every key
+  it deletes, and deletes run in bounded ``BEGIN IMMEDIATE`` batches that
+  re-check both references per key (a concurrent writer that admits or
+  retires the id keeps its key).  Integrity is checked before and after.
 
 Usage::
 
-    python3 scripts/state_db_hygiene.py --hermes-home ~/.hermes          # dry run (both)
+    python3 scripts/state_db_hygiene.py --hermes-home ~/.hermes          # dry run (all three)
     python3 scripts/state_db_hygiene.py --parity --apply                 # create the tables
     python3 scripts/state_db_hygiene.py --locks --apply                  # unlink orphan locks
+    python3 scripts/state_db_hygiene.py --meta-orphans --apply           # delete orphan admission metadata
 """
 
 from __future__ import annotations
@@ -464,6 +476,235 @@ def _locks_summary(entries: list[Mapping[str, Any]]) -> dict[str, int]:
     return counts
 
 
+# --------------------------------------------------------------------------- orphan admission metadata
+#: ``state_meta`` families keyed by an admission id that die with its admission row / tombstone.
+#: Canonical sources: ``RESULT_PREFIX`` / ``STEER_EVIDENCE_PREFIX`` (persistence/sqlite/conversation/
+#: _store/terminal.py), ``WAIT_PREFIX`` (persistence/sqlite/authority/_runtime.py), and the retired
+#: tombstone ``ADMISSION_PREFIX`` that exact retries still read until it expires.  Duplicated as
+#: literals because scripts outside persistence/ may not import persistence.sqlite (backend-imports
+#: lint); tests/hermes_cli/test_state_db_hygiene.py asserts they equal the canonical constants.
+ADMISSION_META_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("gateway.admission.result.v1.", "result"),
+    ("gateway.admission.wait.v1.", "wait"),
+    ("gateway.steer_evidence.v1.", "steer_evidence"),
+)
+ADMISSION_TOMBSTONE_PREFIX = "gateway.terminal_admission.v1."
+META_BATCH_SIZE = 100
+MAX_META_BATCH_SIZE = 1000
+META_SAMPLE_KEYS = 20
+_META_ORPHAN_SQL = (
+    "SELECT m.key, COALESCE(LENGTH(m.value), 0) FROM state_meta AS m"
+    " WHERE m.key GLOB ?"
+    " AND NOT EXISTS (SELECT 1 FROM session_admissions AS a WHERE a.admission_id = substr(m.key, ?))"
+    " AND NOT EXISTS (SELECT 1 FROM state_meta AS t WHERE t.key = ? || substr(m.key, ?))"
+    " ORDER BY m.key"
+)
+_META_FAILURE_PREFIXES = ("aborted_",)
+
+
+def _meta_shape(conn: sqlite3.Connection) -> str | None:
+    """The skip action when the store lacks the tables an orphan verdict reads; None when usable."""
+    if not _has_table(conn, "state_meta"):
+        return "skipped_no_state_meta"
+    if not _has_table(conn, "session_admissions"):
+        return "skipped_no_admission_table"
+    return None
+
+
+def _inspect_meta(conn: sqlite3.Connection) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Admission-metadata census and the orphan candidates of one open connection (read only).
+
+    An orphan is a family key whose admission id neither a ``session_admissions`` row names nor a
+    ``gateway.terminal_admission.v1.<id>`` tombstone keeps alive: no admission, retry or retirement
+    path can read it again.  A terminal admission whose row still exists and a retired admission
+    whose tombstone is still inside the retry horizon are referenced and never reported.
+    """
+    stats: dict[str, Any] = {
+        "state_meta_rows": int(conn.execute("SELECT COUNT(*) FROM state_meta").fetchone()[0]),
+        "families": {},
+        "orphan_keys": 0,
+        "orphan_bytes": 0,
+        "orphan_sample": [],
+    }
+    candidates: list[dict[str, Any]] = []
+    for prefix, family in ADMISSION_META_PREFIXES:
+        keys, size = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(value)), 0) FROM state_meta WHERE key GLOB ?",
+            (prefix + "*",),
+        ).fetchone()
+        orphans = [
+            {"key": str(key), "family": family, "admission_id": str(key)[len(prefix):], "bytes": int(length)}
+            for key, length in conn.execute(
+                _META_ORPHAN_SQL, (prefix + "*", len(prefix) + 1, ADMISSION_TOMBSTONE_PREFIX, len(prefix) + 1)
+            )
+        ]
+        orphan_bytes = sum(candidate["bytes"] for candidate in orphans)
+        stats["families"][family] = {
+            "keys": int(keys),
+            "bytes": int(size),
+            "orphans": len(orphans),
+            "orphan_bytes": orphan_bytes,
+        }
+        stats["orphan_keys"] += len(orphans)
+        stats["orphan_bytes"] += orphan_bytes
+        candidates.extend(orphans)
+    stats["orphan_sample"] = [candidate["key"] for candidate in candidates[:META_SAMPLE_KEYS]]
+    return stats, candidates
+
+
+def _scan_meta_one(target: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {"store": target.name, "path": str(target.db_path), "is_root": bool(target.is_root)}
+    try:
+        with closing(_readonly_conn(target.db_path)) as conn:
+            shape = _meta_shape(conn)
+            if shape:
+                entry["action"] = shape
+                return entry
+            stats, _ = _inspect_meta(conn)
+    except (sqlite3.Error, OSError) as exc:
+        entry.update(action="error", error=f"{type(exc).__name__}: {exc}")
+        return entry
+    entry.update(stats)
+    entry["action"] = "would_delete" if stats["orphan_keys"] else "no_orphans"
+    return entry
+
+
+def _delete_orphan_batches(
+    db_path: Path, candidates: list[dict[str, Any]], batch_size: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int]]:
+    """Delete *candidates* in bounded transactional batches, re-checking both references per key."""
+    deleted: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    batch_sizes: list[int] = []
+    with closing(sqlite3.connect(str(db_path), timeout=15.0)) as conn:
+        conn.execute("PRAGMA busy_timeout=15000")
+        for start in range(0, len(candidates), batch_size):
+            batch = candidates[start:start + batch_size]
+            batch_sizes.append(len(batch))
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for candidate in batch:
+                    admission_id = candidate["admission_id"]
+                    referenced = conn.execute(
+                        "SELECT 1 FROM session_admissions WHERE admission_id=?", (admission_id,)
+                    ).fetchone() is not None or conn.execute(
+                        "SELECT 1 FROM state_meta WHERE key=?", (ADMISSION_TOMBSTONE_PREFIX + admission_id,)
+                    ).fetchone() is not None
+                    if referenced:
+                        skipped.append(candidate)
+                        continue
+                    if conn.execute("DELETE FROM state_meta WHERE key=?", (candidate["key"],)).rowcount:
+                        deleted.append(candidate)
+                    else:
+                        skipped.append(candidate)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+    return deleted, skipped, batch_sizes
+
+
+def _apply_meta_one(target: Any, backup_dir: Path, *, batch_size: int) -> dict[str, Any]:
+    """Apply orphan admission-metadata cleanup to ONE store behind backup and integrity gates."""
+    entry: dict[str, Any] = {"store": target.name, "path": str(target.db_path), "is_root": bool(target.is_root)}
+    try:
+        with closing(_readonly_conn(target.db_path)) as conn:
+            shape = _meta_shape(conn)
+            if shape:
+                entry["action"] = shape
+                return entry
+            stats, _ = _inspect_meta(conn)
+    except (sqlite3.Error, OSError) as exc:
+        entry.update(action="error", error=f"{type(exc).__name__}: {exc}")
+        return entry
+    entry.update(stats)
+    if stats["orphan_keys"] == 0:
+        entry["action"] = "no_orphans"
+        return entry
+    integrity_ok, verdict = _integrity_ok(target.db_path)
+    entry["integrity_before"] = verdict
+    if not integrity_ok:
+        entry.update(action="aborted_integrity_before", error="integrity_check failed before apply")
+        return entry
+    backup = backup_dir / f"{target.name}.state.db.meta-orphans"
+    try:
+        _sqlite_backup(target.db_path, backup)
+    except (sqlite3.Error, OSError) as exc:
+        entry.update(action="aborted_backup_failed", error=f"{type(exc).__name__}: {exc}")
+        return entry
+    backup_ok, backup_verdict = _integrity_ok(backup)
+    entry["backup"] = {"path": str(backup), "integrity_check": backup_verdict}
+    if not backup_ok:
+        entry.update(action="aborted_backup_integrity_failed", error="backup integrity_check failed")
+        return entry
+    try:
+        with closing(_readonly_conn(backup)) as conn:
+            backup_stats, candidates = _inspect_meta(conn)
+        entry["orphans_in_backup"] = backup_stats["orphan_keys"]
+        entry["orphan_bytes_in_backup"] = backup_stats["orphan_bytes"]
+        if not candidates:
+            entry["action"] = "no_orphans"
+            return entry
+        deleted, skipped, batch_sizes = _delete_orphan_batches(target.db_path, candidates, batch_size)
+    except (sqlite3.Error, OSError) as exc:
+        entry.update(action="error", error=f"{type(exc).__name__}: {exc}")
+        return entry
+    ok_after, verdict_after = _integrity_ok(target.db_path)
+    entry.update(
+        integrity_after=verdict_after,
+        deleted=len(deleted),
+        deleted_bytes=sum(candidate["bytes"] for candidate in deleted),
+        skipped_referenced=len(skipped),
+        batch_sizes=batch_sizes,
+    )
+    if not ok_after:
+        entry.update(action="integrity_failed_after", error="integrity_check failed after deletes")
+        return entry
+    entry["action"] = "deleted"
+    return entry
+
+
+def _meta_summary(entries: list[Mapping[str, Any]]) -> dict[str, int]:
+    summary: dict[str, int] = {}
+    for entry in entries:
+        action = str(entry.get("action", "unknown"))
+        summary[action] = summary.get(action, 0) + 1
+    for field in ("orphan_keys", "orphan_bytes", "deleted", "deleted_bytes"):
+        summary[f"total_{field}"] = sum(int(entry.get(field, 0) or 0) for entry in entries)
+    return summary
+
+
+def _meta_failed(entries: list[Mapping[str, Any]]) -> bool:
+    for entry in entries:
+        action = str(entry.get("action", ""))
+        if action == "error" or action.startswith(_META_FAILURE_PREFIXES) or action == "integrity_failed_after":
+            return True
+    return False
+
+
+def run_meta_orphans(
+    hermes_home: Path, *, apply: bool, now: float, batch_size: int = META_BATCH_SIZE
+) -> dict[str, Any]:
+    """Scan every discovered store for orphan admission metadata; with ``apply`` delete them behind gates."""
+    start = time.time()
+    if batch_size < 1 or batch_size > MAX_META_BATCH_SIZE:
+        raise ValueError(f"batch_size must be in 1..{MAX_META_BATCH_SIZE}")
+    backup_dir = hermes_home / "backups" / f"state-db-hygiene-{_stamp(now)}"
+    result: dict[str, Any] = {
+        "operation": "meta_orphans", "dry_run": not apply, "started_at": _iso(start),
+        "batch_size": batch_size, "stores": [],
+    }
+    for target in discover_stores(hermes_home):
+        entry = (
+            _apply_meta_one(target, backup_dir, batch_size=batch_size)
+            if apply else _scan_meta_one(target)
+        )
+        result["stores"].append(entry)
+    result["finished_at"] = _iso(time.time())
+    result["summary"] = _meta_summary(result["stores"])
+    return result
+
+
 # --------------------------------------------------------------------------- CLI
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -471,9 +712,17 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                         help="Hermes home to scan (default: ~/.hermes)")
     parser.add_argument("--parity", action="store_true", help="only the schema-parity report/migration")
     parser.add_argument("--locks", action="store_true", help="only the orphan-lock report/cleanup")
+    parser.add_argument("--meta-orphans", action="store_true",
+                        help="only the orphan admission-metadata report/cleanup")
+    parser.add_argument("--batch-size", type=int, default=META_BATCH_SIZE,
+                        help=f"orphan-metadata delete batch size (1..{MAX_META_BATCH_SIZE}; "
+                             f"default {META_BATCH_SIZE})")
     parser.add_argument("--apply", action="store_true", help="mutate (default is a dry run)")
     parser.add_argument("--receipt", type=Path, default=None, help="receipt JSON path")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not 1 <= args.batch_size <= MAX_META_BATCH_SIZE:
+        parser.error(f"--batch-size must be in 1..{MAX_META_BATCH_SIZE}")
+    return args
 
 
 def _home(explicit: Path | None) -> Path:
@@ -491,13 +740,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"no Hermes home at {home}", file=sys.stderr)
         return 2
     now = time.time()
-    both = not (args.parity or args.locks)
+    both = not (args.parity or args.locks or args.meta_orphans)
     receipt: dict[str, Any] = {"tool": "state-db-hygiene", "hermes_home": str(home),
                                "at": _iso(now), "dry_run": not args.apply}
     if args.parity or both:
         receipt["parity"] = run_parity(home, apply=args.apply, now=now)
     if args.locks or both:
         receipt["locks"] = run_locks(home, apply=args.apply, now=now)
+    if args.meta_orphans or both:
+        receipt["meta_orphans"] = run_meta_orphans(
+            home, apply=args.apply, now=now, batch_size=args.batch_size)
     receipt_path = args.receipt or (
         home / "state" / "retention" / f"state-db-hygiene-{_stamp(now)}{'' if args.apply else '.dryrun'}.json"
     )
@@ -510,7 +762,7 @@ def main(argv: list[str] | None = None) -> int:
         for entry in receipt.get("parity", {}).get("stores", [])
     ) or any(
         entry.get("decision") == "error" for entry in receipt.get("locks", {}).get("candidates", [])
-    )
+    ) or _meta_failed(receipt.get("meta_orphans", {}).get("stores", []))
     return 1 if failed else 0
 
 
