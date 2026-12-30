@@ -154,6 +154,12 @@ def test_watcher_reasks_gate_before_dormant_sequence(monkeypatch):
         def _running_agent_count(self):
             return 0
 
+        def _scale_to_zero_idle_timeout_seconds(self):
+            # The real method reads gateway.<section> via gateway.run, whose import chain
+            # touches the install's update-recovery markers; this test exercises the gate
+            # re-ask, not config parsing (same stub as test_scale_to_zero_watcher.py).
+            return 300.0
+
         def _update_runtime_status(self, state):
             pass
 
