@@ -674,6 +674,191 @@ def test_review_and_verify_titles_reassign_to_reviewer_and_wait_for_implement():
     assert sum("inferred parents [0]" in r for r in repairs) == 2
 
 
+_IMPLEMENT_VERB_VALIDATE_TITLES = [
+    "Lower WAL journal limit and validate retention caps sum",
+    "Tune retention caps and validate the sum",
+    "Cap WAL growth and validate the bound",
+    "Raise the ceiling after validating the caps",
+    "Set retention caps and validate the total",
+    "Align prune batches and validate the timing",
+    "Switch checkpoint mode and validate the WAL",
+    "Bump journal limit and validate the bound",
+    "Wire a validation guard into the decomposer",
+    "Roll back the cap change after validating",
+    "Adjust the retention caps and validate the sum",
+    "Tighten the cap and validate the sum",
+    "Enforce the fleet ceiling and validate the sum",
+    "Prune stale worktrees and validate the result",
+    "Rebase the lane and validate the tests",
+]
+
+
+@pytest.mark.parametrize("title", _IMPLEMENT_VERB_VALIDATE_TITLES)
+def test_implement_verb_title_with_validate_token_is_implement_child(title):
+    """Regression for t_60c3a1b9: an implementation title carrying a later
+    'validate' token is an implement child, assigned to builder even when the
+    decomposer LLM picked the reviewer profile for it."""
+    assert decomp._is_review_child(title, "") is False
+    payload = [
+        {"title": title, "body": "Edit sqlite_support.py and commit in the worktree.",
+         "assignee": "reviewer", "parents": []},
+    ]
+    repairs: list[str] = []
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["builder", "reviewer"]), repairs=repairs,
+    )
+    assert reason == ""
+    assert len(children) == 1
+    assert children[0]["assignee"] == "builder"
+    assert children[0]["parents"] == []
+    assert any(
+        "implementation task reassigned from 'reviewer' to 'builder'" in r for r in repairs
+    )
+
+
+def test_exact_incident_title_is_implement_child_builder_with_review_sibling():
+    """The live t_60c3a1b9 title beside its review sibling: implement side on
+    builder (never reviewer), review sibling on reviewer waiting on it."""
+    payload = [
+        {"title": "Lower WAL journal limit and validate retention caps sum",
+         "body": "Edit sqlite_support.py: lower the WAL limit and validate the caps sum.",
+         "assignee": "reviewer", "parents": []},
+        {"title": "Review prune, WAL/meta, retention, compaction, and cleanup work",
+         "body": "Review the diff and report findings.", "assignee": "builder", "parents": []},
+    ]
+    repairs: list[str] = []
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["builder", "reviewer"]), repairs=repairs,
+    )
+    assert reason == ""
+    assert children[0]["assignee"] == "builder"
+    assert children[0]["parents"] == []
+    assert children[1]["assignee"] == "reviewer"
+    assert children[1]["parents"] == [0]
+    assert not any("review task reassigned" in r and "tasks[0]" in r for r in repairs)
+
+
+@pytest.mark.parametrize("title", [
+    "Review prune, WAL/meta, retention, compaction, and cleanup work",
+    "Review the change",
+    "Review decomposer role-inversion fix and regression tests",
+    "Review WAL journal limit and validation guard",
+    "Verify the fix after the update",
+    "Validate the retention caps sum",
+    "QA pass",
+    "Audit the change",
+    "Land the PR",
+])
+def test_review_head_titles_stay_review_child_and_reviewer(title):
+    """Positive controls: every Review/Verify/Validate/QA/Audit/Land title is
+    still a review child assigned to reviewer, waiting on its implement sibling."""
+    assert decomp._is_review_child(title, "") is True
+    payload = [
+        {"title": "Implement the guard", "body": "edit hermes_cli/x.py",
+         "assignee": "builder", "parents": []},
+        {"title": title, "body": "review the diff", "assignee": "builder", "parents": []},
+    ]
+    children, reason = decomp._clean_children("t_x", payload, _routing(["builder", "reviewer"]))
+    assert reason == ""
+    assert children[0]["assignee"] == "builder"
+    assert children[1]["assignee"] == "reviewer"
+    assert children[1]["parents"] == [0]
+
+
+def test_no_non_review_title_ever_receives_reviewer_assignee():
+    """Every child the LLM labels reviewer is either a review title (kept on
+    reviewer) or an implementation title moved to builder."""
+    payload = [
+        {"title": "Lower WAL journal limit and validate retention caps sum",
+         "body": "Edit sqlite_support.py", "assignee": "reviewer", "parents": []},
+        {"title": "Chunk TTL prune and validate receipt writes",
+         "body": "Edit persistence/sqlite/housekeeping/maintenance.py",
+         "assignee": "reviewer", "parents": []},
+        {"title": "Implement the guard", "body": "Edit hermes_cli/x.py",
+         "assignee": "reviewer", "parents": []},
+        {"title": "Review prune, WAL/meta, retention, compaction, and cleanup work",
+         "body": "Review the diff", "assignee": "reviewer", "parents": []},
+    ]
+    children, reason = decomp._clean_children("t_x", payload, _routing(["builder", "reviewer"]))
+    assert reason == ""
+    reviewer_children = [c for c in children if c["assignee"] == "reviewer"]
+    assert [c["title"] for c in reviewer_children] == [
+        "Review prune, WAL/meta, retention, compaction, and cleanup work"
+    ]
+    for child in children:
+        if child["assignee"] == "reviewer":
+            assert decomp._is_review_child(child["title"], child["body"]) is True
+        else:
+            assert child["assignee"] == "builder"
+
+
+def test_reviewer_assigned_implementation_sibling_is_reassigned_for_review_child():
+    """Sibling independence (t_60c3a1b9): a review child must not wait on an
+    implementation sibling the LLM assigned to the reviewer profile — the
+    reviewer would have to author then review the same code. The sibling moves
+    to builder and the review child keeps its [0] dependency."""
+    payload = [
+        {"title": "Lower WAL journal limit and validate retention caps sum",
+         "body": "Edit sqlite_support.py", "assignee": "reviewer", "parents": []},
+        {"title": "Review prune, WAL/meta, retention, compaction, and cleanup work",
+         "body": "Review the diff", "assignee": "reviewer", "parents": [0]},
+    ]
+    repairs: list[str] = []
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["builder", "reviewer"]), repairs=repairs,
+    )
+    assert reason == ""
+    assert children[0]["assignee"] == "builder"
+    assert children[1]["assignee"] == "reviewer"
+    assert children[1]["parents"] == [0]
+    assert any(
+        "implementation sibling of review task 1 reassigned from 'reviewer' to 'builder'"
+        in r for r in repairs
+    )
+
+
+def test_sibling_independence_conflict_blocks_when_no_implementation_profile_exists():
+    """No implementation-role profile in the roster: the reviewer-assigned
+    implementation sibling cannot be reassigned, so the decomposition is
+    rejected with a diagnostic naming both conflicting children."""
+    payload = [
+        {"title": "Lower WAL journal limit and validate retention caps sum",
+         "body": "Edit sqlite_support.py", "assignee": "reviewer", "parents": []},
+        {"title": "Review prune, WAL/meta, retention, compaction, and cleanup work",
+         "body": "Review the diff", "assignee": "reviewer", "parents": [0]},
+    ]
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["reviewer"], default_assignee="reviewer"),
+    )
+    assert children == []
+    assert "tasks[1] review child waits on tasks[0]" in reason
+    assert "no implementation-role profile" in reason
+
+
+def test_implement_child_on_reviewer_rejected_when_roster_has_only_reviewer():
+    payload = [
+        {"title": "Lower WAL journal limit and validate retention caps sum",
+         "body": "Edit sqlite_support.py", "assignee": "reviewer", "parents": []},
+    ]
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["reviewer"], default_assignee="reviewer"),
+    )
+    assert children == []
+    assert "tasks[0] is an implementation task assigned to 'reviewer'" in reason
+
+
+def test_implementation_child_moves_to_wiki_keeper_when_builder_is_absent():
+    payload = [
+        {"title": "Update wiki systems page for retention caps",
+         "body": "Edit the knowledge wiki page.", "assignee": "reviewer", "parents": []},
+    ]
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["reviewer", "wiki-keeper"], default_assignee="wiki-keeper"),
+    )
+    assert reason == ""
+    assert children[0]["assignee"] == "wiki-keeper"
+
+
 def test_invalid_parent_index_rejects_payload_without_crashing():
     """(d) Out-of-range/self/malformed parent indices reject the fan-out
     instead of emitting a graph with a silently missing edge."""

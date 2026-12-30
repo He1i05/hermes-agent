@@ -72,6 +72,14 @@ Rules:
     give it that task's index in "parents" so it stays in todo until the
     work it judges exists. Two tasks that would write to the same working
     tree are never independent either.
+  - The LEADING verb of a child title decides whether it is a review child
+    or an implementation child. "Review/Verify/Validate/QA/Audit/Land the ..."
+    is a review child: assign it to the reviewer profile and make it wait on
+    the implementing siblings. Any implementation verb — "Lower ...", "Tune
+    ...", "Cap ...", "Fix ...", "Add ...", "Update ..." — is an implementation
+    child even when a later word says "validate" or "verify" (e.g. "Lower WAL
+    journal limit and validate retention caps sum" is implementation work,
+    never a review child, and never the reviewer profile).
   - Use 2-6 tasks for normal work. Don't create 20 tiny tasks. Don't
     cram everything into 1 task.
   - Pick assignees from the roster by matching the task to the profile's
@@ -443,17 +451,47 @@ def _apply_single(task: kb.Task, parsed: dict, routing: _Routing, author: str) -
 
 
 _REVIEWER_PROFILE = "reviewer"
+# Implementation-role profiles, in preference order, that take work moved off
+# the reviewer profile (incident t_60c3a1b9: implement titles carrying a later
+# "validate" token ran on reviewer and the reviewer refused to review its own
+# output).
+_IMPLEMENT_ROLE_PROFILES = ("builder", "wiki-keeper")
 
-# A review/verify/qa/land child judges another sibling's output, so it must
-# wait for that sibling instead of running beside it (incident t_bdaf11fc).
+# Title verbs that make a child a review child: it judges another sibling's
+# output, so it must wait for that sibling instead of running beside it
+# (incident t_bdaf11fc).
+_REVIEW_TITLE_VERBS = frozenset({
+    "review", "verify", "verification", "qa", "validate", "validation", "audit",
+})
+# Implementation verbs. A title's LEADING verb governs its role, so an
+# implement head beats every later review word ("Lower WAL journal limit and
+# validate retention caps sum" is implementation work). Keep review-ish heads
+# (check, confirm, inspect, measure, compare, run) OUT of this set — they
+# belong to reviewers.
+_IMPLEMENT_TITLE_VERBS = frozenset({
+    "implement", "add", "build", "create", "fix", "refactor", "write", "update",
+    "patch", "edit", "modify", "migrate", "remove", "delete", "rename",
+    "replace", "extend", "wire", "rewire", "introduce", "support", "harden",
+    "document",
+    # short ops/infra hand verbs (lower/tune/cap/raise/set/align/switch/bump/
+    # roll/...) missing before t_60c3a1b9, plus the same class seen as
+    # reviewer-assigned implementation heads on the live board
+    "lower", "tune", "cap", "raise", "set", "align", "switch", "bump", "roll",
+    "rollback", "adjust", "reduce", "increase", "trim", "tighten", "enforce",
+    "enable", "disable", "configure", "install", "rewrite", "rework", "split",
+    "merge", "extract", "move", "convert", "upgrade", "downgrade", "backfill",
+    "seed", "schedule", "prune", "drop", "shrink", "grow", "bound", "clamp",
+    "rebase", "push", "apply", "reset", "flip", "clean", "chunk", "carry",
+    "put",
+})
+
 _REVIEW_TITLE_RE = re.compile(
-    r"(?:\b(?:review|verify|verification|qa|validate|validation|audit)\b)"
+    r"(?:\b(?:" + "|".join(sorted(_REVIEW_TITLE_VERBS)) + r")\b)"
     r"|(?:\bland(?:ing)?\s+(?:the\s+)?(?:pr|fix|change|changes|patch|it|work|branch|commit)\b)",
     re.IGNORECASE,
 )
 _IMPLEMENT_TITLE_RE = re.compile(
-    r"\b(?:implement|add|build|create|fix|refactor|write|update|patch|edit|modify|"
-    r"migrate|remove|delete|rename|replace|extend|wire|introduce|support|harden|document)\b",
+    r"\b(?:" + "|".join(sorted(_IMPLEMENT_TITLE_VERBS)) + r")\b",
     re.IGNORECASE,
 )
 _REVIEW_BODY_RE = re.compile(
@@ -494,16 +532,28 @@ _STRONG_REPO_WORK_RE = re.compile(
 )
 
 
+def _title_head_verb(title: str) -> str:
+    """Lower-cased leading word of a title — the verb that governs its role."""
+    match = re.match(r"\s*([A-Za-z]+)", title)
+    return match.group(1).lower() if match else ""
+
+
 def _is_review_child(title: str, body: str) -> bool:
     """True when the child judges/reviews/verifies/lands another child's work.
 
     The title is authoritative — an implement child's body mentioning "verify"
-    in its acceptance criteria is still an implement child. A title can carry
-    both signals ("Implement input validation for config keys"): whichever
-    verb governs the title — i.e. appears FIRST — decides, so the head verb
-    wins over a review word naming the work ("... validation ..."). The body
-    is read only when the title carries neither a review nor an implement verb.
+    in its acceptance criteria is still an implement child. The LEADING verb
+    decides: an implement leading verb beats every later review word naming
+    the work ("Lower WAL journal limit and validate retention caps sum" is an
+    implement child — incident t_60c3a1b9), a review leading verb makes a
+    review child, and only a title carrying neither falls back to the first
+    review/implement token, then to the body.
     """
+    head = _title_head_verb(title)
+    if head in _IMPLEMENT_TITLE_VERBS:
+        return False
+    if head in _REVIEW_TITLE_VERBS:
+        return True
     review = _REVIEW_TITLE_RE.search(title)
     implement = _IMPLEMENT_TITLE_RE.search(title)
     if review and implement:
@@ -556,6 +606,115 @@ def _record_repair(repairs: list[str], task_id: str, idx: int, message: str) -> 
     logger.info("decompose: task %s repair %s", task_id, note)
 
 
+def _implement_assignee(routing: _Routing, current: str) -> Optional[str]:
+    """A non-reviewer assignee for an implementation child, else ``None``.
+
+    Keeps the LLM's pick when it is not the reviewer profile, otherwise prefers
+    ``builder``, then ``wiki-keeper``, then the configured default. ``None``
+    means the roster offers no implementation-role profile at all — the caller
+    rejects the fan-out instead of putting implementation work on reviewer.
+    """
+    if current in routing.valid_names and current != _REVIEWER_PROFILE:
+        return current
+    for name in _IMPLEMENT_ROLE_PROFILES:
+        if name in routing.valid_names:
+            return name
+    if routing.default_assignee != _REVIEWER_PROFILE:
+        return routing.default_assignee
+    return None
+
+
+def _repair_review_sibling_assignees(
+    task_id: str, entries: list[dict], assignees: list[str], routing: _Routing,
+    repairs: list[str],
+) -> Optional[str]:
+    """Sibling independence: a review child must not wait on a reviewer-assigned
+    implementation sibling.
+
+    The reviewer profile cannot review its own work (t_60c3a1b9: the review
+    child blocked ``needs_input`` and the root deadlocked). Moves the
+    implementation sibling to an implementation-role profile; returns a
+    diagnostic naming both children when none is available.
+    """
+    for idx, item in enumerate(entries):
+        if not item["is_review"]:
+            continue
+        for parent in item["parents"]:
+            if entries[parent]["is_review"] or assignees[parent] != _REVIEWER_PROFILE:
+                continue
+            replacement = _implement_assignee(routing, assignees[parent])
+            if replacement is None:
+                return (
+                    f"tasks[{idx}] review child waits on tasks[{parent}], an "
+                    f"implementation sibling assigned to {_REVIEWER_PROFILE!r}, and "
+                    "the roster has no implementation-role profile to take it"
+                )
+            _record_repair(
+                repairs, task_id, parent,
+                f"implementation sibling of review task {idx} reassigned from "
+                f"{_REVIEWER_PROFILE!r} to {replacement!r} (reviewer cannot review "
+                "its own work)",
+            )
+            assignees[parent] = replacement
+    return None
+
+
+def _resolve_assignees(
+    task_id: str, entries: list[dict], routing: _Routing, repairs: list[str],
+) -> tuple[list[str], str]:
+    """Final assignee per child: role clamp, implement guard, sibling independence.
+
+    * A review child belongs to the ``reviewer`` profile when one exists.
+    * A non-review child may never stay on the ``reviewer`` profile — a title
+      carrying a later "validate" token is implementation work — so it moves to
+      an implementation-role profile; with none in the roster the fan-out is
+      rejected (incident t_60c3a1b9).
+    * A review child that waits on a reviewer-assigned implementation sibling
+      gets that sibling reassigned, or the fan-out is rejected naming both.
+    """
+    assignees: list[str] = []
+    for idx, item in enumerate(entries):
+        entry = item["entry"]
+        assignee = entry.get("assignee")
+        chosen = _normalize_assignee_choice(
+            assignee, default_assignee=routing.default_assignee, valid_names=routing.valid_names,
+        )
+        if isinstance(assignee, str) and assignee.strip() and assignee.strip() not in routing.valid_names:
+            logger.info(
+                "decompose: task %s child %d picked unknown assignee %r — "
+                "routing to default_assignee %r",
+                task_id, idx, assignee, routing.default_assignee,
+            )
+        if item["is_review"] and _REVIEWER_PROFILE in routing.valid_names and chosen != _REVIEWER_PROFILE:
+            _record_repair(
+                repairs, task_id, idx,
+                f"review task reassigned from {chosen!r} to {_REVIEWER_PROFILE!r}",
+            )
+            chosen = _REVIEWER_PROFILE
+        assignees.append(chosen)
+
+    conflict = _repair_review_sibling_assignees(task_id, entries, assignees, routing, repairs)
+    if conflict:
+        return [], conflict
+
+    for idx, item in enumerate(entries):
+        if item["is_review"] or assignees[idx] != _REVIEWER_PROFILE:
+            continue
+        replacement = _implement_assignee(routing, assignees[idx])
+        if replacement is None:
+            return [], (
+                f"tasks[{idx}] is an implementation task assigned to "
+                f"{_REVIEWER_PROFILE!r} and the roster has no implementation-role "
+                "profile to take it"
+            )
+        _record_repair(
+            repairs, task_id, idx,
+            f"implementation task reassigned from {_REVIEWER_PROFILE!r} to {replacement!r}",
+        )
+        assignees[idx] = replacement
+    return assignees, ""
+
+
 def _clean_children(
     task_id: str, raw_tasks: list, routing: _Routing, *,
     worktree_anchor: Optional[str] = None,
@@ -564,12 +723,13 @@ def _clean_children(
     """Validate/normalise the LLM's ``tasks`` list; ``(children, "")`` or ``([], reason)``.
 
     Deterministic post-validation of rules the prompt states but the model does
-    not reliably obey (incident t_bdaf11fc): a review/verify child waits on an
-    implementing sibling, a repo-editing child runs in a worktree, a review
-    child belongs to the ``reviewer`` profile when one exists, and an index the
-    graph cannot resolve rejects the fan-out instead of being silently dropped.
-    Every repair is appended to *repairs* and logged. Unknown assignees route
-    to the default; never assignee=None.
+    not reliably obey: a review/verify child waits on an implementing sibling
+    and belongs to the ``reviewer`` profile when one exists; a title's leading
+    implement verb keeps it an implementation child and off the reviewer
+    profile (incident t_60c3a1b9); a repo-editing child runs in a worktree; and
+    an index the graph cannot resolve rejects the fan-out instead of being
+    silently dropped. Every repair is appended to *repairs* and logged. Unknown
+    assignees route to the default; never assignee=None.
     """
     repairs = repairs if repairs is not None else []
     total = len(raw_tasks)
@@ -595,39 +755,34 @@ def _clean_children(
             "is_review": _is_review_child(title_txt, body_txt),
         })
 
+    # A review child judges its implementing siblings: link it to every one of
+    # them it does not already depend on, before assignees are resolved so the
+    # sibling-independence check sees the real parent sets.
+    for idx, item in enumerate(entries):
+        if not item["is_review"]:
+            continue
+        implement_siblings = [
+            j for j, other in enumerate(entries) if j != idx and not other["is_review"]
+        ]
+        if implement_siblings and not any(p in implement_siblings for p in item["parents"]):
+            item["parents"] = sorted(set(item["parents"]) | set(implement_siblings))
+            _record_repair(
+                repairs, task_id, idx,
+                f"review task had no implementing parent — inferred parents {item['parents']}",
+            )
+
+    assignees, assignee_reason = _resolve_assignees(task_id, entries, routing, repairs)
+    if assignee_reason:
+        logger.warning("decompose: task %s rejected: %s", task_id, assignee_reason)
+        return [], assignee_reason
+
     children: list[dict] = []
     for idx, item in enumerate(entries):
         entry = item["entry"]
         title = item["title"][:200]
         body = item["body"]
         parents = list(item["parents"])
-        is_review = item["is_review"]
-        if is_review:
-            implement_siblings = [
-                j for j, other in enumerate(entries) if j != idx and not other["is_review"]
-            ]
-            if implement_siblings and not any(p in implement_siblings for p in parents):
-                parents = sorted(set(parents) | set(implement_siblings))
-                _record_repair(
-                    repairs, task_id, idx,
-                    f"review task had no implementing parent — inferred parents {parents}",
-                )
-        assignee = entry.get("assignee")
-        chosen = _normalize_assignee_choice(
-            assignee, default_assignee=routing.default_assignee, valid_names=routing.valid_names,
-        )
-        if isinstance(assignee, str) and assignee.strip() and assignee.strip() not in routing.valid_names:
-            logger.info(
-                "decompose: task %s child %d picked unknown assignee %r — "
-                "routing to default_assignee %r",
-                task_id, idx, assignee, routing.default_assignee,
-            )
-        if is_review and _REVIEWER_PROFILE in routing.valid_names and chosen != _REVIEWER_PROFILE:
-            _record_repair(
-                repairs, task_id, idx,
-                f"review task reassigned from {chosen!r} to {_REVIEWER_PROFILE!r}",
-            )
-            chosen = _REVIEWER_PROFILE
+        chosen = assignees[idx]
         # Workspace overrides: the LLM may ask for a per-child worktree so
         # siblings never share a checkout. Anything unrecognised is dropped and
         # the child inherits the root's kind.
