@@ -25,8 +25,9 @@ def kanban_stop_budget(runner: object, *, timeout: float, elapsed: float) -> flo
     """Seconds this stop may still wait for in-flight kanban workers.
 
     ``kanban.shutdown_drain_grace_seconds`` capped by what the watchdog leash has left after
-    ``elapsed`` (the same arithmetic the cron floor uses, so launchd/systemd's stop deadline
-    is never outrun by a later phase).
+    ``elapsed`` (the same ceiling arithmetic as the cron drain budget, but with no drain-timeout
+    floor: the kanban wait is a new phase after the turn drain already spent its window, so the
+    supervisor's stop deadline is never outrun by a later phase).
     """
     from gateway.restart import effective_stop_watchdog_delay
     from gateway.shutdown_watchdog import resolve_shutdown_watchdog_delay
@@ -34,7 +35,7 @@ def kanban_stop_budget(runner: object, *, timeout: float, elapsed: float) -> flo
 
     grace = shutdown_drain_grace_seconds()
     leash = effective_stop_watchdog_delay(runner, resolve_shutdown_watchdog_delay(timeout))
-    return resolve_kanban_drain_budget(timeout, grace, watchdog_delay=leash, elapsed=elapsed)
+    return resolve_kanban_drain_budget(grace, watchdog_delay=leash, elapsed=elapsed)
 
 
 async def drain_kanban_on_shutdown(runner: object, *, timeout: float, elapsed: float) -> list[str]:

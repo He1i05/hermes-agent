@@ -22,10 +22,11 @@ definition of "the gateway is draining":
   ``consecutive_failures`` and ``last_failure_error`` untouched, so the next gateway
   dispatches the card again with its retry budget intact.
 
-The grace window is bounded twice: by the configured value and by the stop watchdog leash
-(``watchdog_delay - elapsed - cleanup reserve``, same arithmetic as
-``gateway.restart.resolve_cron_drain_budget``). A stop must never stretch past what the
-supervisor's ``TimeoutStopSec`` covers.
+The grace window is bounded twice: by the configured value and by what the stop watchdog leash
+has left (``watchdog_delay - elapsed - cleanup reserve``). The kanban wait is a new phase
+*after* the turn drain already spent up to ``restart_drain_timeout``, so it never borrows that
+timeout as a floor - a floor would spend the watchdog leash twice and let the supervisor's
+hard exit beat the requeue write.
 """
 
 from __future__ import annotations
@@ -85,21 +86,20 @@ def shutdown_drain_grace_seconds(kanban_cfg: Optional[dict] = None) -> float:
 
 
 def resolve_kanban_drain_budget(
-    drain_timeout: float, grace_seconds: float, *, watchdog_delay: float, elapsed: float = 0.0,
+    grace_seconds: float, *, watchdog_delay: float, elapsed: float = 0.0,
     cleanup_reserve_s: float = CLEANUP_RESERVE_S,
 ) -> float:
-    """Seconds the stop may wait for in-flight kanban workers.
+    """Seconds the stop may still wait for in-flight kanban workers.
 
-    Mirrors :func:`gateway.restart.resolve_cron_drain_budget`: the watchdog hard-exits at
-    ``watchdog_delay``, so a wait past that leash minus ``cleanup_reserve_s`` swaps a clean
-    requeue for a SIGKILL mid-write. Never less than ``drain_timeout`` (only extends).
+    ``kanban.shutdown_drain_grace_seconds`` capped by what the watchdog leash has left after
+    ``elapsed`` minus ``cleanup_reserve_s``: the watchdog hard-exits at ``watchdog_delay``, so
+    a wait past the leash swaps a clean requeue for a SIGKILL mid-write. The kanban wait is a
+    new phase after the turn drain (which already spent up to ``restart_drain_timeout``), so
+    there is no drain-timeout floor; 0 returns immediately.
     """
-    drain = max(float(drain_timeout), 0.0)
     grace = max(float(grace_seconds), 0.0)
-    if grace <= 0.0:
-        return drain
     ceiling = max(float(watchdog_delay), 0.0) - max(float(elapsed), 0.0) - max(float(cleanup_reserve_s), 0.0)
-    return max(drain, min(grace, ceiling))
+    return min(grace, max(ceiling, 0.0))
 
 
 def count_inflight_running_tasks(conn: sqlite3.Connection, *, host_prefix: Optional[str] = None) -> int:

@@ -1007,7 +1007,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
     profile             TEXT,
     step_key            TEXT,
     status              TEXT NOT NULL,
-    -- status: running | done | blocked | crashed | timed_out | failed | released
+    -- status: running | done | blocked | crashed | timed_out | failed | released | requeued_on_restart
     claim_lock          TEXT,
     claim_expires       INTEGER,
     worker_pid          INTEGER,
@@ -1021,7 +1021,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
     ended_at            INTEGER,
     outcome             TEXT,
     -- outcome: completed | blocked | crashed | timed_out | spawn_failed |
-    --          gave_up | reclaimed | rate_limited | work_present |
+    --          gave_up | reclaimed | rate_limited | work_present | requeued_on_restart |
     --          (null while still running)
     -- rate_limited: the worker hit a provider quota/usage wall; the card is requeued
     --   on a cooldown without counting a failure.
