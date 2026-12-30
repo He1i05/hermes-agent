@@ -173,6 +173,10 @@ hermes kanban stats
 kanban:
   dispatch_in_gateway: true        # 默认
   dispatch_interval_seconds: 60    # 默认
+  shutdown_drain_grace_seconds: 30 # 默认：网关停止/重启时先等待在途 worker 完成
+                                   # 这么多秒；超时后卡片以 `requeued_on_restart`
+                                   # 重新排队（而非记为 `crashed`）。该值受关闭看门狗
+                                   #  leash 限制；0 表示立即重新排队。
   review_dispatch: true            # 默认：使用内置 sdlc-review skill 自动启动 reviewer。
                                    # 纯人工审查看板可设为 false。
 ```

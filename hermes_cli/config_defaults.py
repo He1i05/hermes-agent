@@ -1833,6 +1833,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "review_dispatch": True,
         # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
         "dispatch_interval_seconds": 60,
+        # On gateway shutdown/restart, let in-flight workers finish for this many seconds before
+        # their cards are requeued as `requeued_on_restart` instead of being booked `crashed`.
+        # Clamped to the stop watchdog leash (shutdown stays bounded). 0 = requeue immediately.
+        "shutdown_drain_grace_seconds": 30,
         # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,
         # crashed) for the same task/profile. Reassignment resets the streak.
         "failure_limit": 2,
