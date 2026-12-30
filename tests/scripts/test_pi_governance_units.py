@@ -158,12 +158,58 @@ def test_post_check_fails_when_swap_is_not_zram_only(tmp_path: Path) -> None:
 
 
 def test_print_root_commands_ships_the_exact_operator_commands(tmp_path: Path) -> None:
+    """I7/U1 block matches the U1 gate packet (t_1e9c6c41); I9/U3 RabbitMQ block is unchanged."""
     result = _run(tmp_path, "--print-root-commands")
     assert result.returncode == 0, result.stdout + result.stderr
     out = result.stdout
-    assert "Delegate=cpu memory pids io" in out, out
-    assert "MemoryAccounting=yes" in out and "IOAccounting=yes" in out, out
+
+    # I7/U1 boot step comes first: DTB cgroup_disable=memory -> append cgroup_enable=memory to
+    # cmdline.txt, backed up under /root/u1-gate-backup/, then reboot.
+    assert "cgroup_disable=memory" in out, out
+    assert "cgroup_enable=memory" in out, out
+    assert "/boot/firmware/cmdline.txt" in out, out
+    assert "/root/u1-gate-backup/boot_firmware_cmdline.txt.orig" in out, out
+    assert "systemctl reboot" in out, out
+    assert out.index("tee -a /boot/firmware/cmdline.txt") < out.index("90-hermes-delegate.conf"), out
+
+    # Instance drop-in with cpuset, not the old template-wide drop-in.
+    assert "/etc/systemd/system/user@1000.service.d/90-hermes-delegate.conf" in out, out
+    assert "Delegate=cpu cpuset io memory pids" in out, out
+    assert "Delegate=cpu memory pids io" not in out, out
+    assert "tee /etc/systemd/system/user@.service.d/20-hermes-io.conf" not in out, out
+    assert "sudo systemctl daemon-reload" in out, out
+    assert "systemctl restart user@1000.service" in out, out
+
+    # The slice accounting drop-in is NOT needed (systemd auto-enables controllers).
+    assert "tee /etc/systemd/system/user-1000.slice.d/" not in out, out
+    assert "MemoryAccounting=yes" not in out and "IOAccounting=yes" not in out, out
+
+    # Idempotency note, verification pointers and rollback hint.
+    assert "Idempotent" in out, out
+    assert "-p DelegateControllers" in out, out
+    assert "user.slice/user-1000.slice/user@1000.service/cgroup.controllers" in out, out
+    assert "hermes-tests.slice/memory.max" in out, out
+    assert "hermes-tests.slice/io.bfq.weight" in out, out
+    assert "hermes-worker-*.scope/memory.max" in out, out
+    assert "--revert" in out, out
     assert "--apply --with-memory-io" in out, out
+
+    # D2 I12: the script (and its printed instructions for the gateway) never restart the gateway.
+    assert "restart hermes-gateway" not in out, out
+
+    # I9/U3 RabbitMQ block unchanged.
     assert "docker compose -f " in out and "--force-recreate --no-deps rabbitmq" in out, out
     assert "interval: 30s" in out and "timeout: 10s" in out, out
+    assert "rabbitmq-diagnostics" in out and "start_period: 30s" in out, out
     assert not (tmp_path / "systemctl.log").exists()
+
+
+def test_print_root_commands_output_is_valid_shell(tmp_path: Path) -> None:
+    result = _run(tmp_path, "--print-root-commands")
+    assert result.returncode == 0, result.stdout + result.stderr
+    printed = tmp_path / "printed-root-commands.sh"
+    printed.write_text(result.stdout, encoding="utf-8")
+    check = subprocess.run(
+        ["bash", "-n", str(printed)], capture_output=True, text=True, check=False
+    )
+    assert check.returncode == 0, check.stderr

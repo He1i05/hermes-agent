@@ -168,27 +168,66 @@ _revert() {
 }
 
 _print_root_commands() {
+  # Printed from the juozas shell; if someone prints it under sudo, aim the printed paths at the
+  # invoking user instead of root (USER_ID would be 0).
+  local uid="$USER_ID"
+  if [ "$USER_ID" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
+    uid="$(id -u "$SUDO_USER" 2>/dev/null || echo "$USER_ID")"
+  fi
+  local user_cg="/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service"
   cat <<EOF
 # ── I7/U1: root delegation for the memory + io controllers (USER-GO) ──
-# Applying this restarts user@${USER_ID}.service, which kills every live user scope: pick a
-# maintenance window. Until then the deferred-root memory/io drop-ins stay uninstalled and
-# hermes-gateway has no MemoryHigh/MemoryMax/IOWeight.
-sudo install -d -m 0755 /etc/systemd/system/user@.service.d /etc/systemd/system/user-${USER_ID}.slice.d
-sudo tee /etc/systemd/system/user@.service.d/20-hermes-io.conf >/dev/null <<'UNIT'
+# Idempotent: the cmdline token is appended only when absent and the drop-in is written with the
+# same bytes on every run; re-running after the reboot changes nothing.
+# Applying this reboots (or restarts user@${uid}.service), which kills every live user scope: pick
+# a maintenance window with no running kanban worker. Until then the deferred-root memory/io
+# drop-ins stay uninstalled and hermes-gateway has no MemoryHigh/MemoryMax/IOWeight.
+#
+# 1) boot step first. Why: the Pi4 DTB /chosen/bootargs carries cgroup_disable=memory, so the
+#    kernel boots with the memory cgroup controller off — a Delegate=...memory... drop-in alone
+#    cannot expose memory.*. cmdline.txt is applied AFTER the DT bootargs, so appending
+#    cgroup_enable=memory re-enables the controller; a reboot is mandatory for this one.
+sudo install -d -m 0755 /root/u1-gate-backup
+sudo sh -c '[ -e /root/u1-gate-backup/boot_firmware_cmdline.txt.orig ] || cp -a /boot/firmware/cmdline.txt /root/u1-gate-backup/boot_firmware_cmdline.txt.orig'
+grep -qw cgroup_enable=memory /boot/firmware/cmdline.txt || printf ' cgroup_enable=memory' | sudo tee -a /boot/firmware/cmdline.txt >/dev/null
+#
+# 2) instance drop-in: delegate cpu cpuset io memory pids to user@${uid}.service.
+#    No user-${uid}.slice.d accounting drop-in is needed: systemd enables the controllers a unit
+#    needs for it and its parents, and the delegated user manager does the same for its own units
+#    (man systemd.resource-control, "Enabling and disabling controllers"). Any older template-wide
+#    /etc/systemd/system/user@.service.d/20-hermes-io.conf is superseded by this instance drop-in.
+sudo install -d -m 0755 /etc/systemd/system/user@${uid}.service.d
+sudo tee /etc/systemd/system/user@${uid}.service.d/90-hermes-delegate.conf >/dev/null <<'UNIT'
 [Service]
-Delegate=cpu memory pids io
-UNIT
-sudo tee /etc/systemd/system/user-${USER_ID}.slice.d/20-hermes.conf >/dev/null <<'UNIT'
-[Slice]
-MemoryAccounting=yes
-IOAccounting=yes
+Delegate=cpu cpuset io memory pids
 UNIT
 sudo systemctl daemon-reload
-sudo systemctl restart user@${USER_ID}.service
-# post-check: cgroup.controllers must contain memory and io
-cat ${CONTROLLERS_FILE}
-# then install the deferred memory/io values from D2:
+#
+# 3) reboot to pass both gates (memory controller + delegation take effect at boot). A no-reboot
+#    path for step 2 only exists after the cmdline reboot has happened and the Pi4 is idle:
+#      sudo systemctl restart user@${uid}.service   # kills systemd --user, gateway, worker scopes
+sudo systemctl reboot
+#
+# 4) after the reboot: install the deferred memory/io values from D2 (refuses until memory + io
+#    are delegated; this script never restarts hermes-gateway.service itself, D2 I12):
 bash ${SCRIPT_DIR}/pi_governance_units.sh --apply --with-memory-io
+#
+# verify the delegation, then the bound values:
+#   systemctl show user@${uid} -p Delegate -p DelegateControllers -p DropInPaths --no-pager
+#     -> Delegate=yes; DelegateControllers=cpu cpuset io memory pids;
+#        DropInPaths contains /etc/systemd/system/user@${uid}.service.d/90-hermes-delegate.conf
+#   cat ${user_cg}/cgroup.controllers
+#     -> cpu cpuset io memory pids     (root: cat /sys/fs/cgroup/cgroup.controllers -> cpuset cpu io memory pids)
+#   cat ${user_cg}/hermes.slice/hermes-tests.slice/memory.max      -> 2147483648
+#   cat ${user_cg}/hermes.slice/hermes-tests.slice/io.bfq.weight   -> default 25  (io.weight is absent here)
+#   cat ${user_cg}/hermes.slice/hermes-workers.slice/hermes-worker-*.scope/memory.max
+#     -> finite (2147483648 once hermes-gateway runs with its drop-in; the slice cap is 4294967296)
+#
+# rollback (not for the same window as the apply above):
+#   sudo rm /etc/systemd/system/user@${uid}.service.d/90-hermes-delegate.conf
+#   sudo cp -a /root/u1-gate-backup/boot_firmware_cmdline.txt.orig /boot/firmware/cmdline.txt
+#   sudo systemctl daemon-reload && sudo systemctl reboot
+#   then: bash ${SCRIPT_DIR}/pi_governance_units.sh --revert   (removes the D2 user slices + drop-ins)
 
 # ── I9/U3: RabbitMQ healthcheck 5s -> 30s (USER-GO; recreates firecrawl-rabbitmq-1) ──
 # 1. In ${FIRECRAWL_COMPOSE_FILE}, service rabbitmq.healthcheck becomes:
