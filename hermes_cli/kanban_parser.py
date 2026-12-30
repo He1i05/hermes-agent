@@ -410,6 +410,16 @@ _SPECS = [
         _arg("--until", help="Window end as ISO-8601 (default: now)"),
         _json_flag(help="Emit JSON instead of the human report"),
     ], help="Read-only guardrail-stop measurement report (by reason, consumption, profile, workspace kind)"),
+    _cmd("landing-gate", [
+        _arg("tip", help="Commit/branch the card claims is landed on the target branch"),
+        _arg("--target", required=True,
+             help="Target branch or ref that must contain the tip (e.g. carry/v1.1.1-lane)"),
+        _arg("--repo", default=".", help="Git repo to verify in (default: current directory)"),
+        _arg("--no-cherry-pick-equivalence", action="store_true",
+             help="Require strict ancestry; do not accept a patch-id equivalent cherry-pick"),
+        _json_flag(help="Emit JSON output"),
+    ], help="Verify a landing card's tip is on its target branch (git merge-base --is-ancestor); "
+            "exit 0 landed, 1 branch staged"),
     _cmd("notify-subscribe", [
         _TASK_ID,
         *_NOTIFY_TARGET,

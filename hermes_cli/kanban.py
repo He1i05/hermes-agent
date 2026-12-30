@@ -163,6 +163,13 @@ def kanban_command(args: argparse.Namespace) -> int:
     if action == "boards":
         return _dispatch_boards(args)
 
+    # `landing-gate` is a read-only git ancestry probe: it opens no board DB, so it never
+    # initialises one (and must work on a host whose board lives elsewhere).
+    if action == "landing-gate":
+        from hermes_cli.kanban_landing_gate import cmd_landing_gate
+
+        return cmd_landing_gate(args)
+
     # `--board <slug>` pins HERMES_KANBAN_BOARD for the duration of this call so it inherits the
     # exact resolution the dispatcher uses for workers.
     board_override = getattr(args, "board", None)
