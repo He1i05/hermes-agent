@@ -46,6 +46,7 @@ The second command changes the number of saved output files per job. Use `hermes
 | `delegation.inherit_mcp_toolsets` | `true` | Keep parental MCP toolsets when an integration narrows the child's tool list. |
 | `delegation.max_summary_chars` | `24000` | Static limit on returned summary characters. Zero removes this limit, not the parent's context budget. |
 | `delegation.subagent_auto_approve` | `false` | Let the noninteractive worker callback approve commands without asking. Leave off for untrusted work. |
+| `kanban.guardrail_max_continuations` | `3` | Resumable guardrail checkpoints (worker budget or context ceiling stop) allowed per card before the next stop parks it blocked for triage; `0` escalates the first stop. |
 | `kanban.notify_in_gateway` | `true` | Poll and deliver board subscriptions. This is separate from dispatching work. |
 | `kanban.worker_budget.max_api_calls` | `120` | Per-run API-call cap for a dispatched worker; `0` disables it. |
 | `kanban.worker_budget.max_tokens` | `8000000` | Per-run cumulative prompt + completion token cap for a worker; `0` disables it. |

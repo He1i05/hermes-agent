@@ -349,3 +349,12 @@ class DispatcherHealthTracker:
         if kind == "paused":
             return format_paused_warning(health, self._streaks[bucket])
         return format_stuck_warning(health, self._streaks[bucket])
+
+
+def positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
+    """Parse an int config value, falling back to *default* when malformed or below *minimum*."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= minimum else default
