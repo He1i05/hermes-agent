@@ -32,6 +32,7 @@ hard exit beat the requeue write.
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 import threading
 import time
@@ -39,6 +40,8 @@ from typing import Iterable, Optional
 
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
+
+logger = logging.getLogger(__name__)
 
 SHUTDOWN_REQUEUE_OUTCOME = "requeued_on_restart"
 SHUTDOWN_REQUEUE_REASON = "gateway_shutdown"
@@ -74,7 +77,8 @@ def shutdown_drain_grace_seconds(kanban_cfg: Optional[dict] = None) -> float:
             from hermes_cli.config import load_config
 
             loaded = load_config()
-        except Exception:
+        except Exception:  # config trouble must fall back to the default grace, never block a stop
+            logger.debug("kanban shutdown drain: config load failed; using the default grace", exc_info=True)
             loaded = None
         cfg = loaded.get("kanban", {}) if isinstance(loaded, dict) else {}
     raw = cfg.get("shutdown_drain_grace_seconds", DEFAULT_SHUTDOWN_DRAIN_GRACE_SECONDS)

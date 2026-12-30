@@ -1038,9 +1038,8 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
     from hermes_cli.config_value_checks import (
         _validate_quoted_containers, _validate_retention_caps, _validate_timezone, _validate_voice)
     issues: list[ConfigIssue] = []
-    _validate_voice(config, issues)
-    _validate_timezone(config, issues)
-    _validate_retention_caps(config, issues)
+    for _validator in (_validate_voice, _validate_timezone, _validate_retention_caps):
+        _validator(config, issues)
     issues.extend(validate_registered_sections(config))
     cp = config.get("custom_providers")
     fb = config.get("fallback_model")

@@ -122,11 +122,13 @@ def resolve_journal_size_limit(cfg: Optional[dict] = None) -> int:
             from hermes_cli.config import load_config_readonly  # local: avoids a circular import
             cfg = load_config_readonly()
         except Exception:
+            logger.debug("journal_size_limit: config load failed; using the bounded default", exc_info=True)
             return _WAL_SIZE_LIMIT_BYTES
     try:
         from hermes_cli.config import cfg_get
         raw_value = cfg_get(cfg, "database", "journal_size_limit", default=None)
     except Exception:
+        logger.debug("journal_size_limit: config read failed; using the bounded default", exc_info=True)
         return _WAL_SIZE_LIMIT_BYTES
     if raw_value is None:
         return _WAL_SIZE_LIMIT_BYTES

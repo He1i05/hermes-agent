@@ -397,7 +397,8 @@ def acer_overflow_eligibility(
 
             allowed.add(posixpath.normpath(str(_kb.workspaces_root(board=board) / task_id)))
         except Exception:  # health: allow BLE001 -- an unresolvable root just narrows the allow set
-            pass
+            _LOG.debug("acer eligibility: kanban root unresolvable for %s; allow set unchanged",
+                       task_id, exc_info=True)
     ws_path = _task_field(task, "workspace_path")
     if isinstance(ws_path, str) and ws_path.strip():
         allowed.add(posixpath.normpath(ws_path.strip()))

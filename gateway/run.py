@@ -1973,6 +1973,7 @@ from gateway.run_config_loaders import GatewayConfigLoadersMixin
 from gateway.run_startup import GatewayStartupMixin, _own_policy_envs
 from gateway.run_watchers import GatewaySessionWatchersMixin
 from gateway.run_notifications import GatewayNotificationsMixin
+from gateway.run_retention_gate import _state_db_backup_gate
 from gateway.run_inbound import GatewayInboundMixin
 from gateway.run_inbound_media import observed_media_text
 from gateway.run_goals import GatewayGoalsMixin
@@ -3984,32 +3985,6 @@ def _profile_sessions_dir(launch: Optional[tuple[Path, Path]]) -> Path:
     if launch is not None and Path(launch[0]) == home:
         return Path(launch[1])
     return home / "sessions"
-
-
-def _state_db_backup_gate(scope) -> Optional[str]:
-    """Why the per-store backup gate refuses a live native pass, or ``None`` when it passes.
-
-    ``sessions.auto_prune`` deletes rows, so every live write is gated on a
-    fresh, attested backup of THAT store (root: ``retention.sessions.root_backup_*``;
-    a profile: the Layer-2 ``PROFILE-STORES.json`` attestation).  A refusing
-    gate performs no prune and stamps no throttle, so the next tick retries.
-    """
-    from hermes_cli.config import load_config as _load_full_config
-    from hermes_cli.session_store_retention import StoreTarget, policy_from_config, store_backup_gate
-
-    retention = _load_full_config().get("retention") or {}
-    section = retention.get("sessions") if isinstance(retention, dict) else None
-    try:
-        policy = policy_from_config(section)
-    except ValueError as exc:
-        return f"invalid retention.sessions config: {exc}"
-    target = StoreTarget(name=scope.name, home=scope.profile_dir,
-                         db_path=scope.profile_dir / "state.db",
-                         is_root=scope.name == "default")
-    gate = store_backup_gate(target, policy)
-    if gate.checked and not gate.ok:
-        return gate.reason or "backup gate failed"
-    return None
 
 
 def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None) -> None:

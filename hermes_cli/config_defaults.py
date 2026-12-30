@@ -11,6 +11,7 @@ from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_defaults_curator import CURATOR_DEFAULTS
 from hermes_cli.config_defaults_retention import RETENTION_DEFAULTS
 from hermes_cli.config_defaults_session_admissions import SESSION_ADMISSION_DEFAULTS
+from hermes_cli.config_defaults_kanban_dispatch import KANBAN_DISPATCH_DEFAULTS
 from hermes_cli.config_defaults_kanban_guardrails import KANBAN_WORKER_GUARDRAIL_DEFAULTS
 from hermes_cli.config_schema import (
     AttachmentsSection,
@@ -1832,12 +1833,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Auto-claim tasks in the review column and spawn the assigned profile with the bundled
         # sdlc-review skill. Disable where every review is done manually from the dashboard.
         "review_dispatch": True,
-        # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
-        "dispatch_interval_seconds": 60,
-        # On gateway shutdown/restart, let in-flight workers finish for this many seconds before
-        # their cards are requeued as `requeued_on_restart` instead of being booked `crashed`.
-        # Clamped to the stop watchdog leash (shutdown stays bounded). 0 = requeue immediately.
-        "shutdown_drain_grace_seconds": 30,
+        **KANBAN_DISPATCH_DEFAULTS,
         # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,
         # crashed) for the same task/profile. Reassignment resets the streak.
         "failure_limit": 2,
