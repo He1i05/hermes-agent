@@ -1238,7 +1238,7 @@ before the local cap is compared.
 |------------|---------|--------------|
 | `kanban.acer_overflow.enabled` | `false` | Master switch **and rollback switch**. `false`/absent reproduces the no-feature behaviour exactly (no probe, no lease, no extra slot, no `acer_overflow_*` event, byte-identical worker policy). |
 | `kanban.acer_overflow.roles` | `["builder", "scout", "reviewer"]` | Assignees eligible for overflow. Hard-clamped to `builder`, `scout` and `reviewer`; `wiki-keeper` and every other assignee are never routed or overridden, even if listed here. |
-| `kanban.acer_overflow.require_marker` | `true` | Require the exact line `ACER-ELIGIBLE: yes` in the card body. Strict bool: only a literal `false` lets an unmarked eligible card spill. `false` skips **only** that marker check — the `roles` allowlist (`builder`/`scout`/`reviewer`), `workspace_kind == "scratch"`, the `ACER-LOCAL: yes` opt-out, the deny tokens, and the foreign `~/` / `/home/juozas/` path check are never disabled, and `enabled` still gates everything. |
+| `kanban.acer_overflow.require_marker` | `true` | Require one of the exact opt-in lines `ACER-ELIGIBLE: yes`, `ACER-ELIGIBLE: remote` or `ACER-ELIGIBLE: worktree` in the card body. Strict bool: only a literal `false` lets an unmarked eligible card spill. `false` skips **only** that marker check — the `roles` allowlist (`builder`/`scout`/`reviewer`), `workspace_kind == "scratch"` (or a remote-mappable `worktree` under the `worktree` marker), the `ACER-LOCAL: yes` opt-out, the deny tokens, and the foreign `~/` / `/home/juozas/` path check are never disabled, and `enabled` still gates everything. |
 | `kanban.acer_overflow.global_slots` | `1` (clamped `0..2`) | Extra board-wide slots. The effective extra global is `min(global_slots, routed_limit)`. |
 | `kanban.acer_overflow.per_profile_slots` | `1` (clamped `0..1`) | Routed cards allowed per eligible assignee (not Pi-local headroom). |
 | `kanban.acer_overflow.max_concurrent_acer_cards` | `1` (clamped `0..2`) | Routed cards allowed at once, counted from running tasks holding an `acer_overflow_spawn` event for their current run. Clamped by `routed_limit`: `min(max_concurrent_acer_cards, 1 if admission_lock else 2, 2 if acer_ssh_slice else 1)`, so 2 requires both `acer_ssh_slice: true` and `admission_lock: false`. |
@@ -1298,15 +1298,20 @@ kanban:
 ```
 
 **Eligibility is default-deny and opt-in.** A card is routed only when, at claim time, all of
-these hold: its assignee is in `roles` (default `builder`, `scout`, `reviewer`); its workspace is
-`scratch`; the body carries the exact
-line `ACER-ELIGIBLE: yes` (when `require_marker` is `true`, the default — `require_marker: false`
-skips only this one check and never the others); the body has no `ACER-LOCAL: yes` line; the body
-matches none of the deny tokens (`~/knowledge/wiki`, `/home/juozas/knowledge/wiki`, `~/.hermes/scripts`,
-`/home/juozas/.hermes/scripts`, `~/.hermes/config.yaml`, `~/.hermes/profiles/`,
-`~/.hermes/hermes-agent`, `systemctl`, `systemd`, `loginctl`, `journalctl`, `acer-run`,
-`acer-hermes`, `/srv/hermes-work`, `wiki_index`, `knowledge_intake`, `wiki-keeper`, `~/.ssh/`);
-and the body names no `~/` or `/home/juozas/` path other than the card's own workspace.
+these hold: its assignee is in `roles` (default `builder`, `scout`, `reviewer`); its body carries
+an exact opt-in line (when `require_marker` is `true`, the default — `require_marker: false` skips
+only this one check and never the others); the body has no `ACER-LOCAL: yes` line; the body
+matches none of the deny tokens; and the body names no `~/` or `/home/juozas/` path other than the
+card's own workspace (plus, for `remote`/`worktree`, the read-only repo/wiki roots below).
+
+| Opt-in line | Workspace | What it opens |
+|---|---|---|
+| `ACER-ELIGIBLE: yes` | `scratch` only | The plain scratch-card gate: all 18 deny tokens block, and every repo/wiki/shared home path is refused unless it is the card's own workspace. |
+| `ACER-ELIGIBLE: remote` | `scratch` only | Adds the read-only repo/wiki references (`~/knowledge/wiki`, `/home/juozas/knowledge/wiki`, `~/.hermes/hermes-agent`, `/home/juozas/.hermes/hermes-agent`) that a plain `yes` card refuses, so a card that merely cites files under the repo or wiki can offload. Never relaxes a host/control-plane/secret token (`~/.hermes/scripts`, `/home/juozas/.hermes/scripts`, `~/.hermes/config.yaml`, `~/.hermes/profiles/`, `systemctl`, `systemd`, `loginctl`, `journalctl`, `acer-run`, `acer-hermes`, `/srv/hermes-work`, `wiki_index`, `knowledge_intake`, `wiki-keeper`, `~/.ssh/`), never lifts `ACER-LOCAL: yes`, and never admits a foreign home path. |
+| `ACER-ELIGIBLE: worktree` | `worktree` or `scratch` | Same relaxed references as `remote`, and a `worktree` card is eligible only when its workspace maps onto the Acer remote workspace root (fail-closed `worktree-not-remotely-mappable` otherwise). A worktree card never rides on `yes` or `remote` (`workspace-not-scratch`). |
+
+An unrecognized `ACER-ELIGIBLE:` suffix is not an opt-in: with `require_marker: true` the refusal
+is `marker-unrecognized:<suffix>`.
 
 An eligible card consumes a **routed slot only**, never a base slot; every other card uses base
 slots only, and overflow never grants a slot to an ineligible card. Under `pi_first` an eligible
@@ -1340,10 +1345,16 @@ abort path, by the reclaim-phase sweep once the card leaves `running`, and by th
 **Deferrals and failures.** `unreachable` on the per-card preflight writes no event and spawns
 locally only inside the base budget, otherwise records `acer_overflow_deferred` and leaves the
 card `ready` (no failure charged); `refused` (including the bridge's disarmed exit code `69`) or
-`error` books a `spawn_failed` and never falls back to local. `acer_overflow_deferred` reasons
-are `ineligible`, `unavailable`, `routed-cap`, `unreachable`,
+`error` books a `spawn_failed` and never falls back to local. `acer_overflow_deferred` event
+reasons are `ineligible`, `unavailable`, `routed-cap`, `unreachable`,
 `admission-lock-busy`, `lease-failed`, `acer-low-mem`, `acer-load-high`, `slice-missing` and
-`bus-missing`.
+`bus-missing`. Every candidate that neither spawned nor routed on an overflow-enabled tick is
+also logged as a structured `acer_overflow_deferred {json}` line on the
+`hermes_cli.kanban_acer_overflow` logger carrying the exact eligibility refusal (for example
+`deny-token:~/.hermes/hermes-agent`, `foreign-home-path:/home/juozas/...`,
+`workspace-not-scratch`, `worktree-not-remotely-mappable`, `local-marker`, `role-not-allowed`)
+or the overflow reason that held it (`routed-cap`, `deferred-this-tick`, or the planner/gate
+reason).
 
 **Pinned retry.** While overflow is enabled, once a card has any `acer_overflow_spawn` event it
 is pinned to Acer: it never falls back to a local spawn, and while Acer is unavailable (or
@@ -1393,18 +1404,20 @@ markers are not copied).
 
 | Role | Job class | Runs on |
 |------|-----------|---------|
-| `builder`, `scout`, `reviewer` | scratch kanban card with `ACER-ELIGIBLE: yes`, no deny token | Acer overflow when `kanban.acer_overflow.enabled` (Gate G1) and Pi capacity is full, else Pi |
+| `builder`, `scout`, `reviewer` | scratch kanban card with `ACER-ELIGIBLE: yes` (or `remote` to cite repo/wiki read-only paths), no deny token | Acer overflow when `kanban.acer_overflow.enabled` (Gate G1) and Pi capacity is full, else Pi |
 | `builder`, `scout`, `reviewer` | scratch/worktree test run: `HERMES_TEST_ACER=auto|require` (or `--acer`), `HERMES_KANBAN_WORKSPACE` set, file under `tests/`, no deny token, no secret checkout | Acer, with a bounded Pi-local fallback when offline/busy/unreachable |
 | `wiki-keeper`, `default`, any other role | any | Pi only (role not in `_ALLOWED_ROLES`) |
-| any | kanban worktree/dir card without the marker, or any card without `ACER-ELIGIBLE: yes` | Pi only (scratch-only card gate) |
+| any | kanban worktree/dir card without `ACER-ELIGIBLE: worktree` and a remote-mappable workspace, or any card without an opt-in marker | Pi only (scratch-only card gate) |
 | any | test run outside a scratch/worktree (no `HERMES_KANBAN_WORKSPACE`) | Pi only |
 | any | test file with any of the 18 deny tokens, or outside `tests/` | Pi only |
 | any | secret-bearing checkout (a `.env` file or a `.hermes/` directory at the repo root) | Pi only |
 
-The card gate (`ACER-ELIGIBLE: yes`, scratch-only, deny tokens) is unchanged; the test-runner
-job class is opted in only through `--acer` / `HERMES_TEST_ACER`, never by loosening the card
-gate. `kanban.acer_overflow.roles` in a live `config.yaml` also needs `reviewer` listed for
-reviewer cards to overflow (operator action alongside Gate G1).
+The plain card gate (`ACER-ELIGIBLE: yes`, scratch-only, all 18 deny tokens) is unchanged; the
+`remote` and `worktree` markers are the only explicit opt-ins that widen read-only repo/wiki
+references (never a hard-deny token). The test-runner job class is opted in only through `--acer`
+/ `HERMES_TEST_ACER`, never by loosening the card gate. `kanban.acer_overflow.roles` in a live
+`config.yaml` also needs `reviewer` listed for reviewer cards to overflow (operator action
+alongside Gate G1).
 
 ### Completion-evidence gate (`completion_gate`) — shadow only
 
@@ -1475,7 +1488,7 @@ the next tick. `hermes kanban show <id> --json` reports the deadline as `schedul
 
 The dispatcher refuses to re-spawn a ready or review task when its latest ended run recorded a quota/auth/429 error (`blocker_auth`; crashes and rate-limit requeues don't count, a card with no ended run, or whose latest run is a failed spawn, timeout or give-up with a NULL error, is judged on its last failure text, and completion, unblocking a blocked or scheduled card, a manual reclaim or `hermes kanban assign` to another agent clears it). For a ready task it also holds a successful run within the guard window (`recent_success`) and a recent task comment that links to a GitHub PR (`active_pr`). Two cooldowns hold a card without ever counting against it: `rate_limit_cooldown` after a quota-wall requeue and `infrastructure_cooldown` after the host refused to place the worker (no restart-safe systemd scope — see [Workers and systemd cgroups](#workers-and-systemd-cgroups)); both share the `HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS` window (default 300 s). This prevents repeat worker storms on the same bug or task while a human catches up. See the `respawn_guarded` row in the [event reference](#event-reference).
 
-To see why a ready card is not spawning, run `hermes kanban dispatch --dry-run` — the output lists `Guarded (<reason>): <task id>` per held card (and `respawn_guarded`, `rate_limited`, `skipped_locked`, `memory_pressure`, `skipped_per_profile_capped` with `--json`). The gateway's and the standalone daemon's health warnings separate normal backpressure from a stuck dispatcher: a saturated slot emits a `capacity saturated (backpressure)` warning naming each profile's `active/limit`, queued cards and the (none, cap-only) overflow target, while `dispatcher stuck` is emitted only when ready work has no spawn, no dispatcher progress and no known hold (e.g. `active_pr=1` guard holds emit a `backpressure` warning instead). An intentional operator pause (`kanban.max_spawn: 0`) is not capacity saturation: it emits a `PAUSED` warning naming the queued count and the `hermes config set kanban.max_spawn <N>` / `hermes config unset kanban.max_spawn` resume commands instead.
+To see why a ready card is not spawning, run `hermes kanban dispatch --dry-run` — the output lists `Guarded (<reason>): <task id>` per held card (and `respawn_guarded`, `rate_limited`, `skipped_locked`, `memory_pressure`, `skipped_per_profile_capped` with `--json`). The gateway's and the standalone daemon's health warnings separate normal backpressure from a stuck dispatcher: a saturated slot emits a `capacity saturated (backpressure)` warning naming each profile's `active/limit`, queued cards and the live overflow state from the tick's planner (`overflow: enabled=… available=… reason=… routed=running/limit eligible_ready=… ineligible_ready=… headroom=… overflow_room=… tick_routed=… deferred=<reason>=<count>,…`; `deferred=none` when nothing was held, and `overflow: not-evaluated` only when no planner ran), while `dispatcher stuck` is emitted only when ready work has no spawn, no dispatcher progress and no known hold (e.g. `active_pr=1` guard holds emit a `backpressure` warning instead). A saturated tick whose only candidates are overflow-ineligible is a capacity hold, not a stuck dispatcher. An intentional operator pause (`kanban.max_spawn: 0`) is not capacity saturation: it emits a `PAUSED` warning naming the queued count and the `hermes config set kanban.max_spawn <N>` / `hermes config unset kanban.max_spawn` resume commands instead.
 
 `recent_success` and `active_pr` hold the **ready** lane only — they are the inputs to a review handoff, not signals against one. To have a reviewer, closer or other recovery agent pick up a card whose PR is already open, either move it to the review lane with `hermes kanban request-review <id>` (accepted from `ready` as well as `running`; the review-lane spawn is not subject to either guard) or hand the ready card to that agent with `hermes kanban assign <id> <profile>`: a handoff recorded *after* the PR comment — an operator reassign, a reviewer's changes-requested verdict, or a review reopen — lifts `active_pr` for the agent now named on the card, because that PR is exactly what it must work on. Only a change to a *different* agent counts: re-assigning the same agent, unassigning, or the dispatcher's own `kanban.default_assignee` fill-in does not lift the guard, so the assignee that opened the PR is still not re-spawned against it after a crash, reclaim or no-op reassign, and a newer PR comment posted after the handoff guards again. A deliberate re-queue after a success (drag `done→ready`, `unblock`, re-promotion) also lifts `recent_success`, so a manual re-run is never silently held for the whole window.
 
@@ -2001,7 +2014,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `completion_gate_shadow` | `{mode, evaluated, exempt_class?, refusal_class?, would_refuse, reason, claims_code_change, sha_candidates, resolution_domains, resolved_sha?, enforce_ignored, elapsed_ms}` | `kanban.completion_gate` is `shadow` (or the reserved `enforce`): the completion-evidence gate evaluated this completion. Purely advisory — it is appended in its own transaction before the completion's own write, and blocks nothing. `exempt_class` is `review_approval`, `adoption_evidence_waiver` or `no_implementable_artifact`; `refusal_class` is `R2_unresolvable_code_change` when `would_refuse` is true. Off (the default) records nothing. |
 | `completion_gate_error` | `{mode, evaluated: false, error}` | The gate itself failed while evaluating this completion. The completion proceeds unchanged; the row exists so gate defects are countable instead of silent. |
 | `acer_overflow_spawn` | `{remote_workspace, host, port, user, ssh_profile}` | `kanban.acer_overflow.enabled` is on and this run's SSH preflight for the `ssh_profile` (default `acer-worker`) succeeded: the card is spawned against the Acer workspace, and this run-scoped event proves the routing — the worker's terminal scope is overridden to the `acer-worker` SSH settings (`TERMINAL_CWD` stays the Pi-local shadow path) and the card is pinned to Acer for retries. No secrets in the payload. |
-| `acer_overflow_deferred` | `{reason}` | A card pinned to Acer (overflow enabled) was not spawned this tick — card ineligible, bridge unavailable, routed cap reached, or the preflight returned `unreachable`. Non-failing: `consecutive_failures` does not advance and the card stays `ready` for a later tick. Repeated identical defers collapse into one row. |
+| `acer_overflow_deferred` | `{reason}` | A card pinned to Acer (overflow enabled) was not spawned this tick — card ineligible, bridge unavailable, routed cap reached, or the preflight returned `unreachable` (the tick's structured `acer_overflow_deferred` log line carries the exact eligibility refusal for every skipped candidate, including cards that never reached this event). Non-failing: `consecutive_failures` does not advance and the card stays `ready` for a later tick. Repeated identical defers collapse into one row. |
 | `spawn_failed` | `{error, failures}` | One spawn attempt failed (missing PATH, workspace unmountable, …). Counter increments; task returns to `ready` for retry. |
 | `skipped_nonspawnable` | `{assignee}` | Dispatcher refused to spawn because the assignee agent does not exist in this home (or is not in `kanban.dispatch_profiles`, or a plugin runs it elsewhere). Written once per card — repeated only when another event landed in between — so `show`/`tail` name the missing agent without a row per tick. The card stays in `ready`; reassign it or install the agent. |
 | `protocol_violation` | `{pid, claimer, exit_code, protocol_violation, worker_output?}` | Worker exited successfully while the task was still `running`, usually because it answered without a terminal board call (`kanban_complete`, `kanban_request_review` or `kanban_block`). Emitted on every violation (the payload's `protocol_violation: true` marker is copied into the run metadata and feeds the violation-only retry budget). Below the budget — up to `_PROTOCOL_VIOLATION_FAILURE_LIMIT` (default 3) *consecutive* violations, per-task `max_retries` overriding — the task simply returns to `ready` for another attempt; when the streak reaches the bound the dispatcher also emits `gave_up` and auto-blocks. `worker_output` carries the worker's own last printed text (usually its explanation of why it stopped), also folded into `last_failure_error` and shown to the retry worker as the prior-attempt error. |

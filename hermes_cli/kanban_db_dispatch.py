@@ -37,6 +37,7 @@ from hermes_cli.kanban_ssh_preflight import spawn_callable, ssh_preflight_gate
 from hermes_cli.kanban_acer_overflow import (
     AcerOverflowConfig,
     AcerOverflowTick,
+    OverflowTickSummary,
     account_routed_spawn,
     any_spawnable_review,
     apply_tick_budget,
@@ -46,6 +47,7 @@ from hermes_cli.kanban_acer_overflow import (
     record_routed_spawn,
     release_acer_lease,
     row_overflow_decision,
+    summarize_overflow_tick,
     sweep_acer_leases,
 )
 from hermes_cli.kanban_dispatch_summary import (
@@ -167,6 +169,8 @@ class DispatchResult:
     """Task ids spawned under an ``acer_overflow_spawn`` routed slot this tick."""
     acer_overflow_deferred: list[str] = field(default_factory=list)
     """Task ids deferred (non-failing) by Stage 3 overflow this tick."""
+    overflow: Optional[OverflowTickSummary] = None
+    """Live Acer overflow state for this tick (``None``: custom ``spawn_fn`` or dry run)."""
     capacity_blocked: Optional[str] = None
     """Global-cap hold for this tick (e.g. ``max_in_progress 4/4``): capacity saturation, not stuck."""
     spawning_paused: Optional[str] = None  # operator pause, not capacity saturation
@@ -2203,6 +2207,22 @@ def _tick_spawn_budget(
 # The dispatch lock has been released here. Fire the tick observer strictly OUTSIDE the single-writer
 # critical section (#56066 sweeper finding / #64231 disposition): a slow subscriber must never extend the
 # lock hold and stall a sibling dispatcher's tick.
+def _overflow_summary(
+    conn: sqlite3.Connection, overflow: Optional[AcerOverflowTick], rows: list[Any],
+    result: DispatchResult, *, board: Optional[str],
+) -> Optional[OverflowTickSummary]:
+    """Live overflow state for this tick's candidates, plus the skipped-card log lines."""
+    if overflow is None:
+        return None
+    return summarize_overflow_tick(
+        conn, overflow,
+        candidate_ids=[row["id"] for row in rows],
+        routed_ids=result.acer_overflow_routed,
+        spawned_ids=[entry[0] for entry in result.spawned],
+        board=board,
+    )
+
+
 def _dispatch_once_locked(
     conn: sqlite3.Connection,
     *,
@@ -2248,7 +2268,12 @@ def _dispatch_once_locked(
         overflow=overflow_tick,
     )
     if not may_spawn:
-        result.ready_queued = len(_lane_rows(conn, "ready"))
+        queued_rows = _lane_rows(conn, "ready")
+        result.ready_queued = len(queued_rows)
+        candidates = list(queued_rows)
+        if review_dispatch_enabled():
+            candidates += _lane_rows(conn, "review")
+        result.overflow = _overflow_summary(conn, overflow_tick, candidates, result, board=board)
         return result
 
     ready_rows = _lane_rows(conn, "ready")
@@ -2312,6 +2337,26 @@ def _dispatch_once_locked(
             continue
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
+    result.overflow = _overflow_summary(
+        conn, overflow_tick, [*ready_rows, *review_rows], result, board=board,
+    )
+    # With overflow enabled the base cap can hand the tick an overflow slot that no candidate
+    # can use (e.g. every ready card ineligible). That is base-cap saturation, not a stuck
+    # dispatcher: book the capacity hold so the capacity warning reports it with the live
+    # overflow state instead of the "dispatcher stuck" alarm.
+    if (
+        spawned == 0
+        and overflow_tick is not None
+        and overflow_tick.cfg.enabled
+        and overflow_tick.base_capped
+        and overflow_tick.plan is not None
+        and result.capacity_blocked is None
+        and result.overflow is not None
+        and result.overflow.ineligible_ready > 0
+        and max_in_progress is not None
+    ):
+        total_running = count_running_tasks(conn) + count_running_tasks_other_boards(board)
+        result.capacity_blocked = f"max_in_progress {total_running}/{max_in_progress}"
     return result
 
 

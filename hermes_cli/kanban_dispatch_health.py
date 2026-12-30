@@ -19,10 +19,13 @@ Ticks are classified from the board's own result:
 * ``stuck`` — ready work remains and the dispatcher did nothing and holds no
   known reason; only this emits ``dispatcher stuck``.
 
-Overflow policy is deliberately cap-only: no card is rerouted to another
-profile (``scout`` is read-only and a builder code card must never run there).
-``kanban.max_in_progress_per_profile_overrides`` is the reversible per-profile
-cap adjustment that replaces auto-rerouting.
+Overflow policy is deliberately cap-only between *profiles*: no card is rerouted to
+another profile (``scout`` is read-only and a builder code card must never run there).
+``kanban.max_in_progress_per_profile_overrides`` is the reversible per-profile cap
+adjustment. A device spill (``kanban.acer_overflow``) is separate and opt-in; the capacity
+warning reports its LIVE state from the tick's ``OverflowTickSummary`` (availability and
+reason, eligible/ineligible candidates, routed running/limit and headroom) instead of
+asserting a hardcoded "no overflow target".
 """
 
 from __future__ import annotations
@@ -30,6 +33,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
+
+from hermes_cli.kanban_acer_overflow import OverflowTickSummary
 
 HEALTH_WINDOW = 6
 WARN_THROTTLE_SECONDS = 300
@@ -168,6 +173,7 @@ class TickHealth:
     held_back: str = ""
     queued: int = 0
     ready_queued: int = 0
+    overflow: Optional[OverflowTickSummary] = None
 
 
 def _collect_profile_saturation(results: list[Any]) -> tuple[ProfileSaturation, ...]:
@@ -219,6 +225,14 @@ def assess_tick(results: Iterable[Optional[Any]], *, ready_pending: bool) -> Tic
     locked = any(bool(getattr(res, "skipped_locked", False)) for res in items)
     held_back = describe_suppression(items)
     ready_queued = sum(int(getattr(res, "ready_queued", 0) or 0) for res in items)
+    overflow = next(
+        (
+            summary
+            for res in items
+            if (summary := getattr(res, "overflow", None)) is not None
+        ),
+        None,
+    )
     if not ready_pending or spawned:
         kind = "ok"
     elif paused:
@@ -245,11 +259,49 @@ def assess_tick(results: Iterable[Optional[Any]], *, ready_pending: bool) -> Tic
         held_back=held_back,
         queued=queued or ready_queued,
         ready_queued=ready_queued,
+        overflow=overflow,
     )
 
 
 def _format_profile(entry: ProfileSaturation) -> str:
     return f"{entry.profile} {entry.active}/{entry.limit} active ({entry.queued} queued)"
+
+
+def format_overflow_state(overflow: Optional[OverflowTickSummary]) -> str:
+    """One deterministic line of LIVE overflow state for the capacity warning.
+
+    Sourced from the tick's ``OverflowTickSummary`` (the planner + availability check that
+    actually ran): availability and its reason, eligible/ineligible candidate counts,
+    routed running/limit and headroom. Never a hardcoded "no overflow target" claim; when
+    the planner could not run the line says so.
+    """
+    if overflow is None:
+        return (
+            "overflow: not-evaluated (custom spawn or dry-run tick; no kanban.acer_overflow "
+            "planner ran; no card is rerouted to another profile)"
+        )
+    if not overflow.enabled:
+        return (
+            "overflow: enabled=false reason=" + (overflow.reason or "disabled")
+            + " routed=0/0 eligible_ready=0 headroom=0 tick_routed=0 (kanban.acer_overflow "
+            "is off; no card is rerouted to another profile)"
+        )
+    return (
+        "overflow: enabled=true "
+        f"available={'true' if overflow.available else 'false'} "
+        f"reason={overflow.reason or 'unknown'} "
+        f"routed={overflow.routed_running}/{overflow.routed_limit} "
+        f"eligible_ready={overflow.eligible_ready} "
+        f"ineligible_ready={overflow.ineligible_ready} "
+        f"headroom={overflow.routed_headroom} "
+        f"overflow_room={overflow.overflow_room} "
+        f"tick_routed={overflow.routed_this_tick} "
+        "deferred="
+        + (
+            ",".join(f"{reason[:80]}={count}" for reason, count in overflow.deferred_reasons)
+            or "none"
+        )
+    )
 
 
 def format_capacity_warning(health: TickHealth, ticks: int) -> str:
@@ -272,8 +324,8 @@ def format_capacity_warning(health: TickHealth, ticks: int) -> str:
     return (
         f"kanban dispatcher capacity saturated (backpressure): ready work held for "
         f"{ticks} consecutive ticks with 0 spawns — {detail}; queued={health.queued} "
-        f"ready card(s). Overflow target: none (cap-only: no card is rerouted to another "
-        f"profile; normal saturation, not a profile-health failure). {advice}"
+        f"ready card(s). {format_overflow_state(health.overflow)}; normal saturation, "
+        f"not a profile-health failure. {advice}"
     )
 
 

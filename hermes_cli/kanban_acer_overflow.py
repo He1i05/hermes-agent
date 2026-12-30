@@ -6,6 +6,13 @@ spawn and worker policy is byte-identical to v1.0.8 — no probe, no lease, no
 ``reviewer`` scratch cards (opt-in marker unless ``require_marker`` is false, no Pi-local deny
 token or foreign home path) stay on the Pi while local capacity exists (``pi_first``) and spill
 onto the Acer only when the Pi base cap or the assignee's local per-profile cap is full.  The
+explicit opt-in markers are ``ACER-ELIGIBLE: yes`` (plain scratch-card gate),
+``ACER-ELIGIBLE: remote`` (scratch card whose prose may cite read-only repo/wiki paths; host and
+secret deny tokens still apply) and ``ACER-ELIGIBLE: worktree`` (a worktree card whose workspace
+maps onto the Acer remote root; never routed otherwise).  Every candidate the planner skips
+gets a structured ``acer_overflow_deferred`` log line naming its eligibility reason, and each
+tick returns an :class:`OverflowTickSummary` (availability, eligible count, routed headroom) to
+the dispatcher-health capacity warning.  The
 Acer is probed over an ordered endpoint list
 (``lan`` then ``tunnel``), gated on its own capacity sample and the exclusive admission lock,
 and the worker's terminal policy is replaced wholesale by the validated ``acer-worker`` SSH
@@ -24,22 +31,37 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 _LOG = logging.getLogger(__name__)
 
 _ALLOWED_ROLES = frozenset({"builder", "scout", "reviewer"})
 _DEFAULT_ROLES = ("builder", "scout", "reviewer")
+_MARKER_PREFIX = "ACER-ELIGIBLE:"
 _MARKER_ELIGIBLE = "ACER-ELIGIBLE: yes"
+_MARKER_REMOTE = "ACER-ELIGIBLE: remote"
+_MARKER_WORKTREE = "ACER-ELIGIBLE: worktree"
 _MARKER_LOCAL = "ACER-LOCAL: yes"
-_DENY_TOKENS = (
+# Exact opt-in marker line -> opt-in scope. ``remote``/``worktree`` are explicit card-author
+# assertions that the work may run on the Acer; neither one ever relaxes the hard deny list.
+_OPT_IN_MARKERS = {
+    _MARKER_ELIGIBLE: "yes",
+    _MARKER_REMOTE: "remote",
+    _MARKER_WORKTREE: "worktree",
+}
+# Prose references to the repo / wiki that block only a plain ``ACER-ELIGIBLE: yes`` card;
+# a ``remote``/``worktree`` opt-in may cite them as read-only context.
+_REPO_REFERENCE_TOKENS = (
     "~/knowledge/wiki",
     "/home/juozas/knowledge/wiki",
+    "~/.hermes/hermes-agent",
+)
+# Host / control-plane / secret paths no marker may relax.
+_HARD_DENY_TOKENS = (
     "~/.hermes/scripts",
     "/home/juozas/.hermes/scripts",
     "~/.hermes/config.yaml",
     "~/.hermes/profiles/",
-    "~/.hermes/hermes-agent",
     "systemctl",
     "systemd",
     "loginctl",
@@ -51,6 +73,12 @@ _DENY_TOKENS = (
     "knowledge_intake",
     "wiki-keeper",
     "~/.ssh/",
+)
+_DENY_TOKENS = _REPO_REFERENCE_TOKENS + _HARD_DENY_TOKENS
+# Read-only roots a ``remote``/``worktree`` opt-in may mention as home paths.
+_REPO_READONLY_ROOTS = (
+    "/home/juozas/.hermes/hermes-agent",
+    "/home/juozas/knowledge/wiki",
 )
 _HOME_PATH_RE = re.compile(r"(?:~/|/home/juozas/)[A-Za-z0-9_.\-/+@%~]*")
 _DEFAULT_STATE_FILE = "~/.hermes/state/acer-overflow/availability.json"
@@ -262,15 +290,32 @@ def body_has_local_marker(body: Any) -> bool:
     return any(line.strip() == _MARKER_LOCAL for line in body.splitlines())
 
 
-def _body_has_eligible_marker(body: str) -> bool:
-    return any(line.strip() == _MARKER_ELIGIBLE for line in body.splitlines())
+def _body_opt_in(body: str) -> tuple[str, str]:
+    """Return ``(opt_in, unrecognized)`` from the card body's ``ACER-ELIGIBLE:`` lines.
+
+    ``opt_in`` is ``yes``/``remote``/``worktree`` for an exact marker line (the first one
+    wins), else ``""``. ``unrecognized`` is the first non-matching ``ACER-ELIGIBLE:`` suffix
+    so the refusal names a typo without ever treating it as an opt-in.
+    """
+    opt_in = ""
+    unrecognized = ""
+    for line in body.splitlines():
+        stripped = line.strip()
+        matched = _OPT_IN_MARKERS.get(stripped)
+        if matched is not None:
+            if not opt_in:
+                opt_in = matched
+            continue
+        if stripped.startswith(_MARKER_PREFIX) and not unrecognized:
+            unrecognized = stripped[len(_MARKER_PREFIX):].strip()[:40] or "<empty>"
+    return opt_in, unrecognized
 
 
 def _home_path_is_allowed(raw: str, allowed_norm: set[str]) -> bool:
-    text = raw.rstrip(".,;:)]}\"'")
+    text = raw.rstrip(".,;:)]}" + "\\" + "\"'")
     if not text:
         return True
-    expanded = "/home/juozas/" + text[2:] if text.startswith("~/") else text
+    expanded = "/home/juozas/" + text[2:] if text.startswith("~") and text[1:2] == "/" else text
     norm = posixpath.normpath(expanded)
     for base in allowed_norm:
         if norm == base or norm.startswith(base.rstrip("/") + "/"):
@@ -278,25 +323,72 @@ def _home_path_is_allowed(raw: str, allowed_norm: set[str]) -> bool:
     return False
 
 
-def acer_overflow_eligible(task: Any, *, cfg: AcerOverflowConfig, board: Optional[str] = None) -> bool:
-    """All §12.3 predicates must hold for the durable task row at claim time."""
+@dataclass(frozen=True)
+class AcerEligibility:
+    """Side-effect-free eligibility verdict for one durable task row."""
+
+    eligible: bool
+    reason: str = ""
+    opt_in: str = ""
+
+
+def _worktree_remote_mappable(task: Any, *, cfg: AcerOverflowConfig, board: Optional[str]) -> bool:
+    """True only when the worktree workspace maps onto the validated Acer remote root."""
+    ws_path = _task_field(task, "workspace_path")
+    if not isinstance(ws_path, str) or not ws_path.strip():
+        return False
+    validation = validate_acer_worker_scope(cfg.ssh_profile)
+    if not validation.ok or validation.settings is None:
+        return False
+    try:
+        from hermes_cli import kanban_db as _kb
+        from terminal_backends.config import map_ssh_remote_workspace
+
+        local_root = str(_kb.workspaces_root(board=board))
+    except Exception:  # health: allow BLE001 -- an unreadable root is a failed mapping, never eligible
+        return False
+    return map_ssh_remote_workspace(
+        ws_path.strip(), remote_root=validation.settings.remote_workspace_root, local_root=local_root,
+    ) is not None
+
+
+def acer_overflow_eligibility(
+    task: Any, *, cfg: AcerOverflowConfig, board: Optional[str] = None,
+) -> AcerEligibility:
+    """All §12.3 predicates plus the explicit opt-in markers; names the first refusal.
+
+    ``ACER-ELIGIBLE: yes`` keeps the plain scratch-card gate. ``ACER-ELIGIBLE: remote`` is an
+    explicit opt-in for a scratch card whose prose may cite read-only repo/wiki paths (host and
+    secret tokens in :data:`_HARD_DENY_TOKENS` still refuse). ``ACER-ELIGIBLE: worktree`` is the
+    remote-sync worktree opt-in: eligible only when the worktree workspace maps onto the Acer
+    remote root. ``ACER-LOCAL: yes`` always wins, and no marker can add a role,
+    ``require_marker`` itself, or lift the hard deny list.
+    """
     assignee = _task_field(task, "assignee")
     if not isinstance(assignee, str) or assignee not in cfg.roles or assignee not in _ALLOWED_ROLES:
-        return False
-    if _task_field(task, "workspace_kind") != "scratch":
-        return False
+        return AcerEligibility(False, "role-not-allowed")
     body = _task_field(task, "body")
     if not isinstance(body, str):
-        return False
-    # ``require_marker: false`` skips this one check only; the role, workspace, ACER-LOCAL,
-    # deny-token and foreign-home-path gates below still apply unconditionally.
-    if cfg.require_marker and not _body_has_eligible_marker(body):
-        return False
+        return AcerEligibility(False, "body-missing")
+    opt_in, unrecognized = _body_opt_in(body)
+    # ``require_marker: false`` skips only this check; a present opt-in marker still widens
+    # what the author may assert (remote/worktree), never the hard deny gates.
+    if cfg.require_marker and not opt_in:
+        reason = f"marker-unrecognized:{unrecognized}" if unrecognized else "marker-missing"
+        return AcerEligibility(False, reason[:80])
     if body_has_local_marker(body):
-        return False
-    for token in _DENY_TOKENS:
+        return AcerEligibility(False, "local-marker", opt_in)
+    kind = _task_field(task, "workspace_kind")
+    if kind != "scratch":
+        if kind == "worktree" and opt_in == "worktree":
+            if not _worktree_remote_mappable(task, cfg=cfg, board=board):
+                return AcerEligibility(False, "worktree-not-remotely-mappable", opt_in)
+        else:
+            return AcerEligibility(False, "workspace-not-scratch", opt_in)
+    relaxed = opt_in in ("remote", "worktree")
+    for token in (_HARD_DENY_TOKENS if relaxed else _DENY_TOKENS):
         if token in body:
-            return False
+            return AcerEligibility(False, f"deny-token:{token}"[:120], opt_in)
     allowed: set[str] = set()
     task_id = _task_field(task, "id")
     if isinstance(task_id, str) and task_id:
@@ -309,10 +401,17 @@ def acer_overflow_eligible(task: Any, *, cfg: AcerOverflowConfig, board: Optiona
     ws_path = _task_field(task, "workspace_path")
     if isinstance(ws_path, str) and ws_path.strip():
         allowed.add(posixpath.normpath(ws_path.strip()))
+    if relaxed:
+        allowed.update(posixpath.normpath(root) for root in _REPO_READONLY_ROOTS)
     for match in _HOME_PATH_RE.finditer(body):
         if not _home_path_is_allowed(match.group(0), allowed):
-            return False
-    return True
+            return AcerEligibility(False, f"foreign-home-path:{match.group(0)}"[:120], opt_in)
+    return AcerEligibility(True, "", opt_in)
+
+
+def acer_overflow_eligible(task: Any, *, cfg: AcerOverflowConfig, board: Optional[str] = None) -> bool:
+    """Boolean wrapper over :func:`acer_overflow_eligibility` (existing callers)."""
+    return acer_overflow_eligibility(task, cfg=cfg, board=board).eligible
 
 
 # ---------------------------------------------------------------------------
@@ -969,6 +1068,7 @@ class AcerOverflowTick:
     base_left: Optional[int] = None
     routed_left: int = 0
     routed_by_assignee: dict[str, int] = field(default_factory=dict)
+    base_capped: bool = False
 
 
 def overflow_workspace_path(conn: Any, task_id: str, board: Optional[str] = None) -> Path:
@@ -1592,6 +1692,7 @@ def apply_tick_budget(
     overflow.base_left = None
     overflow.routed_left = 0
     overflow.routed_by_assignee = {}
+    overflow.base_capped = bool(base_capped)
     if overflow.cfg.enabled:
         # Routed cards per assignee: subtracted from the Pi per-profile cap under pi_first.
         overflow.routed_by_assignee = count_routed_by_assignee(conn)
@@ -1713,3 +1814,128 @@ def account_routed_spawn(
         result.acer_overflow_routed.append(claimed_id)
     elif overflow is not None and overflow.base_left is not None:
         overflow.base_left = max(0, overflow.base_left - 1)
+
+
+# ---------------------------------------------------------------------------
+# Tick telemetry: live overflow state for dispatcher-health + skipped-card log
+# ---------------------------------------------------------------------------
+
+
+def log_overflow_deferred(
+    task_id: str,
+    *,
+    reason: str,
+    assignee: str = "",
+    eligible: bool = False,
+    plan_reason: str = "",
+) -> None:
+    """Emit one structured ``acer_overflow_deferred`` log line with the eligibility reason."""
+    _LOG.info(
+        "acer_overflow_deferred %s",
+        json.dumps(
+            {
+                "assignee": str(assignee or ""),
+                "eligible": bool(eligible),
+                "plan_reason": str(plan_reason or ""),
+                "reason": str(reason or ""),
+                "task_id": str(task_id),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class OverflowTickSummary:
+    """Live Acer overflow state one dispatcher tick hands to the health warning."""
+
+    enabled: bool = False
+    available: bool = False
+    reason: str = ""
+    eligible_ready: int = 0
+    ineligible_ready: int = 0
+    routed_limit: int = 0
+    routed_running: int = 0
+    routed_headroom: int = 0
+    overflow_room: int = 0
+    routed_this_tick: int = 0
+    deferred_reasons: tuple[tuple[str, int], ...] = ()
+
+
+def summarize_overflow_tick(
+    conn: Any,
+    overflow: Optional[AcerOverflowTick],
+    *,
+    candidate_ids: Sequence[str] = (),
+    routed_ids: Iterable[str] = (),
+    spawned_ids: Iterable[str] = (),
+    board: Optional[str] = None,
+) -> Optional[OverflowTickSummary]:
+    """Summarize one tick's live overflow state and log every skipped candidate.
+
+    Returns ``None`` when no overflow tick exists (custom ``spawn_fn`` or dry run). The summary
+    reports the planner's actual availability/reason and routed headroom plus eligibility counts
+    over this tick's candidates, so the capacity warning never hardcodes a "no overflow target"
+    claim. When overflow is enabled and the planner ran (``plan is not None``), every candidate
+    that neither spawned nor routed gets a structured ``acer_overflow_deferred`` log line naming
+    its eligibility reason (or the overflow reason that held it).
+    """
+    if overflow is None:
+        return None
+    plan = overflow.plan
+    enabled = bool(overflow.cfg.enabled)
+    if plan is not None:
+        plan_reason = plan.reason
+    elif enabled:
+        plan_reason = "not-planned"
+    else:
+        plan_reason = "disabled"
+    routed_set = {str(task_id) for task_id in routed_ids}
+    spawned_set = {str(task_id) for task_id in spawned_ids}
+    eligible_n = 0
+    ineligible_n = 0
+    deferred: dict[str, int] = {}
+    for task_id in candidate_ids:
+        row = conn.execute(
+            "SELECT id, assignee, workspace_kind, workspace_path, body FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        assignee = str(row["assignee"] or "") if row is not None else ""
+        eligibility = (
+            acer_overflow_eligibility(row, cfg=overflow.cfg, board=board)
+            if row is not None
+            else AcerEligibility(False, "task-row-missing")
+        )
+        if eligibility.eligible:
+            eligible_n += 1
+        else:
+            ineligible_n += 1
+        if not enabled or plan is None or task_id in routed_set or task_id in spawned_set:
+            continue
+        if not eligibility.eligible:
+            reason = eligibility.reason or "ineligible"
+        elif not plan.available:
+            reason = plan_reason or "unavailable"
+        elif plan.routed_headroom <= 0 or plan.overflow_room <= 0 or routed_set:
+            reason = "routed-cap"
+        else:
+            reason = "deferred-this-tick"
+        deferred[reason] = deferred.get(reason, 0) + 1
+        log_overflow_deferred(
+            task_id, reason=reason, assignee=assignee,
+            eligible=eligibility.eligible, plan_reason=plan_reason,
+        )
+    return OverflowTickSummary(
+        enabled=enabled,
+        available=bool(plan is not None and plan.available),
+        reason=plan_reason,
+        eligible_ready=eligible_n,
+        ineligible_ready=ineligible_n,
+        routed_limit=int(plan.routed_limit) if plan is not None else 0,
+        routed_running=int(plan.routed_running) if plan is not None else 0,
+        routed_headroom=int(plan.routed_headroom) if plan is not None else 0,
+        overflow_room=int(plan.overflow_room) if plan is not None else 0,
+        routed_this_tick=len(routed_set),
+        deferred_reasons=tuple(sorted(deferred.items(), key=lambda kv: (-kv[1], kv[0]))),
+    )
