@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -55,6 +56,251 @@ def board(tmp_path, monkeypatch):
         kb.claim_task(conn, tid, claimer="test-claim-lock")
     monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
     return {"db": db_path, "task_id": tid, "workspace": workspace, "home": home}
+
+
+def _claim_next_attempt(board):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing(board["db"]) as conn:
+        assert kb.claim_task(conn, board["task_id"], claimer="test-claim-lock") is not None
+
+
+def test_guardrail_stop_reason_is_machine_readable_and_distinct_from_failures():
+    """Guardrail stops classify by stop_reason; crashes, plain timeouts, completions do not."""
+    assert wg.classify_guardrail_stop("timed_out", {"stop_reason": "worker_budget"}) == "worker_budget"
+    assert wg.classify_guardrail_stop(
+        "timed_out", json.dumps({"stop_reason": "worker_context_ceiling"})
+    ) == "worker_context_ceiling"
+    # Legacy rows written before stop_reason existed still classify by their guardrail key.
+    assert wg.classify_guardrail_stop("timed_out", {"guardrail": "worker_budget"}) == "worker_budget"
+    assert wg.classify_guardrail_stop("gave_up", {"stop_reason": "worker_budget"}) == "worker_budget"
+
+    assert wg.classify_guardrail_stop("timed_out", {}) is None  # non-guardrail timeout
+    assert wg.classify_guardrail_stop("crashed", {}) is None
+    assert wg.classify_guardrail_stop("crashed", {"infrastructure": True}) is None
+    assert wg.classify_guardrail_stop("crashed", {"stop_reason": "worker_budget"}) is None
+    assert wg.classify_guardrail_stop("completed", {"stop_reason": "worker_budget"}) is None
+    assert wg.classify_guardrail_stop("timed_out", {"stop_reason": "wall_seconds"}) is None
+    assert wg.classify_guardrail_stop("timed_out", "not-json") is None
+
+
+def test_guardrail_continuation_bound_escalates_and_keeps_metadata(board):
+    """Resumable checkpoints: N requeues without failure charge, then blocked + gave_up."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_db_guardrail import (
+        DEFAULT_GUARDRAIL_MAX_CONTINUATIONS,
+        GUARDRAIL_CONTINUATIONS_EXHAUSTED,
+    )
+
+    messages = [{"role": "user", "content": "work"}]
+    limit = DEFAULT_GUARDRAIL_MAX_CONTINUATIONS
+    for n in range(1, limit + 1):
+        agent = _agent(worker_budget=wg.WorkerBudget(max_tokens=10, max_wall_seconds=600))
+        wg.finish_worker_budget_stop(agent, messages=messages, reason="worker_budget_exhausted(tokens)")
+        with kbc.connect_closing(board["db"]) as conn:
+            task = kb.get_task(conn, board["task_id"])
+            run = conn.execute(
+                "SELECT outcome, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                (board["task_id"],),
+            ).fetchone()
+        meta = json.loads(run["metadata"])
+        assert run["outcome"] == "timed_out"
+        assert task.status == "ready" and task.consecutive_failures == 0
+        assert meta["stop_reason"] == "worker_budget"
+        assert wg.classify_guardrail_stop(run["outcome"], meta) == "worker_budget"
+        assert meta["guardrail_continuation"] == n
+        assert meta["guardrail_max_continuations"] == limit
+        assert meta["resume_state"]["session_id"] == "session-1"
+        _claim_next_attempt(board)
+
+    # The (N+1)th guardrail stop exhausts the bound: deliberate blocked + gave_up, sticky.
+    agent = _agent(worker_budget=wg.WorkerBudget(max_tokens=10, max_wall_seconds=600))
+    wg.finish_worker_budget_stop(agent, messages=messages, reason="worker_budget_exhausted(tokens)")
+    with kbc.connect_closing(board["db"]) as conn:
+        task = kb.get_task(conn, board["task_id"])
+        run = conn.execute(
+            "SELECT outcome, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (board["task_id"],),
+        ).fetchone()
+        event = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (board["task_id"],),
+        ).fetchone()
+    assert task.status == "blocked" and task.consecutive_failures == 0
+    assert (task.last_failure_error or "").startswith(f"[{GUARDRAIL_CONTINUATIONS_EXHAUSTED}]")
+    assert run["outcome"] == "gave_up"
+    meta = json.loads(run["metadata"])
+    assert meta["guardrail"] == "worker_budget"
+    assert meta["stop_reason"] == "worker_budget"
+    assert meta["guardrail_continuations_exhausted"] is True
+    assert meta["exhausted_reason"] == GUARDRAIL_CONTINUATIONS_EXHAUSTED
+    assert meta["resume_state"]["session_id"] == "session-1"
+    assert event["kind"] == "gave_up"
+    payload = json.loads(event["payload"])
+    assert payload["sticky"] is True and payload["exhausted_reason"] == GUARDRAIL_CONTINUATIONS_EXHAUSTED
+
+
+def test_unblock_after_guardrail_exhaustion_grants_fresh_continuation_budget(board):
+    """A deliberate operator unblock resets the continuation epoch (like consecutive_failures)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_db_guardrail import resolve_guardrail_max_continuations
+
+    messages = [{"role": "user", "content": "work"}]
+    limit = resolve_guardrail_max_continuations()
+    for _ in range(limit + 1):
+        agent = _agent(worker_budget=wg.WorkerBudget(max_tokens=10, max_wall_seconds=600))
+        wg.finish_worker_budget_stop(
+            agent, messages=messages, reason="worker_budget_exhausted(tokens)"
+        )
+        with kbc.connect_closing(board["db"]) as conn:
+            still_retryable = kb.get_task(conn, board["task_id"]).status == "ready"
+        if still_retryable:
+            _claim_next_attempt(board)
+
+    with kbc.connect_closing(board["db"]) as conn:
+        assert kb.get_task(conn, board["task_id"]).status == "blocked"
+        assert kb.unblock_task(conn, board["task_id"]) is True
+        task = kb.get_task(conn, board["task_id"])
+    assert task.status == "ready" and task.consecutive_failures == 0
+
+    _claim_next_attempt(board)
+    agent = _agent(worker_budget=wg.WorkerBudget(max_tokens=10, max_wall_seconds=600))
+    wg.finish_worker_budget_stop(agent, messages=messages, reason="worker_budget_exhausted(tokens)")
+    with kbc.connect_closing(board["db"]) as conn:
+        task = kb.get_task(conn, board["task_id"])
+        run = conn.execute(
+            "SELECT outcome, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (board["task_id"],),
+        ).fetchone()
+    meta = json.loads(run["metadata"])
+    assert task.status == "ready" and task.consecutive_failures == 0
+    assert run["outcome"] == "timed_out"
+    assert meta["guardrail_continuation"] == 1
+
+
+def test_genuine_crash_and_plain_timeout_still_charge_failures(board):
+    """Crashes and non-guardrail timeouts keep the failure_limit: 2 circuit breaker."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_constants import DEFAULT_FAILURE_LIMIT
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+
+    with kbc.connect_closing(board["db"]) as conn:
+        assert _record_task_failure(
+            conn, board["task_id"], "worker exited rc=1", outcome="crashed",
+            release_claim=True, end_run=True,
+        ) is False
+        task = kb.get_task(conn, board["task_id"])
+        run = conn.execute(
+            "SELECT outcome, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (board["task_id"],),
+        ).fetchone()
+    assert task.status == "ready" and task.consecutive_failures == 1
+    meta = json.loads(run["metadata"])
+    assert "stop_reason" not in meta
+    assert wg.classify_guardrail_stop(run["outcome"], meta) is None
+
+    with kbc.connect_closing(board["db"]) as conn:
+        assert kb.claim_task(conn, board["task_id"], claimer="test-claim-lock") is not None
+        assert _record_task_failure(
+            conn, board["task_id"], "exceeded max_runtime_seconds", outcome="timed_out",
+            release_claim=True, end_run=True,
+        ) is True
+        task = kb.get_task(conn, board["task_id"])
+    assert task.status == "blocked"
+    assert task.consecutive_failures == DEFAULT_FAILURE_LIMIT
+
+
+def test_guardrail_max_continuations_config_key_is_default_three_and_loads(board, tmp_path, monkeypatch):
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    from hermes_cli.kanban_db_guardrail import (
+        DEFAULT_GUARDRAIL_MAX_CONTINUATIONS,
+        resolve_guardrail_max_continuations,
+    )
+
+    assert DEFAULT_CONFIG["kanban"]["guardrail_max_continuations"] == 3
+    assert resolve_guardrail_max_continuations() == DEFAULT_GUARDRAIL_MAX_CONTINUATIONS == 3
+    assert resolve_guardrail_max_continuations(0) == 0  # first stop escalates
+    assert resolve_guardrail_max_continuations(5) == 5
+    assert resolve_guardrail_max_continuations(-2) == 0
+    assert resolve_guardrail_max_continuations("bogus") == DEFAULT_GUARDRAIL_MAX_CONTINUATIONS
+    assert resolve_guardrail_max_continuations(True) == DEFAULT_GUARDRAIL_MAX_CONTINUATIONS
+
+    cfg_home = tmp_path / "cfg-home"
+    cfg_home.mkdir()
+    (cfg_home / "config.yaml").write_text("kanban:\n  guardrail_max_continuations: 1\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(cfg_home))
+    assert resolve_guardrail_max_continuations() == 1
+
+
+@pytest.mark.allow_real_home_io
+def test_guardrail_checkpoint_requeues_dirty_worktree_untouched(board, tmp_path, monkeypatch):
+    """Requeue preserves the worktree (no cleanup/reset) and the resume comment states the diff.
+
+    Drives real ``git`` subprocesses. The marker lets the live-system guard's launcher probe
+    read the ``manifest.json`` beside a worktree when the suite itself runs from a linked
+    worktree inside the real Hermes install (the probe is read-only and never touches state).
+    """
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_workspace as kbw
+
+    repo = tmp_path / "project"
+
+    def git(*args):
+        result = subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    repo.mkdir()
+    git("init", "-b", "main")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "t")
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    git("add", "README.md")
+    git("commit", "-m", "init")
+    wt = repo / ".worktrees" / "t_guardrail_wt"
+    kbw._ensure_git_worktree(repo, wt, "wt/t_guardrail_wt")
+    dirty = wt / "notes.txt"
+    dirty.write_text("uncommitted work\n", encoding="utf-8")
+    with kbc.connect_closing(board["db"]) as conn:
+        tid = kb.create_task(
+            conn, title="worktree guardrail", assignee="builder",
+            workspace_kind="worktree", workspace_path=str(wt), branch_name="wt/t_guardrail_wt",
+        )
+        assert kb.claim_task(conn, tid, claimer="test-claim-lock") is not None
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(wt))
+
+    agent = _agent(worker_budget=wg.WorkerBudget(max_tokens=10, max_wall_seconds=600))
+    wg.finish_worker_budget_stop(
+        agent, messages=[{"role": "user", "content": "continue"}],
+        reason="worker_budget_exhausted(tokens)",
+    )
+    assert dirty.read_text(encoding="utf-8") == "uncommitted work\n"
+    with kbc.connect_closing(board["db"]) as conn:
+        task = kb.get_task(conn, tid)
+        comments = kb.list_comments(conn, tid)
+        run = conn.execute(
+            "SELECT outcome, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+    assert task.status == "ready" and task.consecutive_failures == 0
+    assert task.workspace_kind == "worktree" and task.workspace_path == str(wt)
+    resolved, branch = kbw._resolve_worktree_workspace_ungated(task)
+    assert resolved.resolve() == wt.resolve() and branch == "wt/t_guardrail_wt"
+    assert dirty.exists()
+    assert any(
+        "uncommitted workspace diff:" in c.body and "1 untracked" in c.body for c in comments
+    )
+    meta = json.loads(run["metadata"])
+    assert run["outcome"] == "timed_out" and meta["stop_reason"] == "worker_budget"
+    assert "1 untracked" in meta["resume_state"]["workspace_diff"]
 
 
 # ── budget resolution and accounting ─────────────────────────────────────────
@@ -189,18 +435,32 @@ def test_graceful_wall_checkpoint_fires_before_dispatcher_kill_deadline():
 
 
 def test_guardrail_checkpoint_metadata_survives_failure_limit_gave_up(board):
-    """Scout defect D3: a guardrail stop that trips failure_limit keeps metadata on the run row."""
+    """Scout defect D3: a guardrail stop that escalates keeps metadata on the gave_up run row.
+
+    The escalation comes from the guardrail continuation bound, not from failure_limit — the
+    card's consecutive_failures stays untouched even when pre-seeded near failure_limit.
+    """
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli.kanban_constants import DEFAULT_FAILURE_LIMIT
+    from hermes_cli.kanban_db_guardrail import (
+        GUARDRAIL_CONTINUATIONS_EXHAUSTED,
+        resolve_guardrail_max_continuations,
+    )
 
     with kbc.connect_closing(board["db"]) as conn, kb.write_txn(conn):
         conn.execute(
             "UPDATE tasks SET consecutive_failures = ? WHERE id = ?",
             (DEFAULT_FAILURE_LIMIT - 1, board["task_id"]),
         )
-    agent = _agent(worker_budget=wg.WorkerBudget(max_tokens=10, max_wall_seconds=600))
     messages = [{"role": "user", "content": "work"}]
+    for _ in range(resolve_guardrail_max_continuations()):
+        agent = _agent(worker_budget=wg.WorkerBudget(max_tokens=10, max_wall_seconds=600))
+        wg.finish_worker_budget_stop(
+            agent, messages=messages, reason="worker_budget_exhausted(tokens)"
+        )
+        _claim_next_attempt(board)
+    agent = _agent(worker_budget=wg.WorkerBudget(max_tokens=10, max_wall_seconds=600))
     wg.finish_worker_budget_stop(
         agent, messages=messages, reason="worker_budget_exhausted(tokens)"
     )
@@ -214,7 +474,9 @@ def test_guardrail_checkpoint_metadata_survives_failure_limit_gave_up(board):
     run_meta = json.loads(run["metadata"])
     assert run_meta["guardrail"] == "worker_budget"
     assert run_meta["resume_state"]["session_id"] == "session-1"
+    assert run_meta["exhausted_reason"] == GUARDRAIL_CONTINUATIONS_EXHAUSTED
     assert task.status == "blocked"
+    assert task.consecutive_failures == DEFAULT_FAILURE_LIMIT - 1
 
 
 def test_iteration_helpers_arm_only_for_owned_worker(monkeypatch):
@@ -318,11 +580,14 @@ def test_graceful_budget_stop_preserves_deliverables_and_board_resume(board):
         assert "Worker guardrail stop" in (run["error"] or "")
         run_meta = json.loads(run["metadata"])
         assert run_meta["guardrail"] == "worker_budget"
+        assert run_meta["stop_reason"] == "worker_budget"
+        assert run_meta["guardrail_continuation"] == 1
         assert run_meta["resume_state"]["session_id"] == "session-1"
         assert str(deliverable.resolve()) in run_meta["resume_state"]["deliverables"]
         task = kb.get_task(conn, board["task_id"])
-        assert task.status == "ready"  # requeued for a resumed attempt below failure_limit
-        assert task.consecutive_failures == 1
+        assert task.status == "ready"  # resumable checkpoint requeue
+        assert task.consecutive_failures == 0  # guardrail stops never charge the breaker
+        assert task.claim_lock is None
 
     # The next attempt's worker context carries the resume checkpoint.
     with kbc.connect_closing(board["db"]) as conn:
@@ -452,10 +717,15 @@ def test_context_ceiling_stops_with_checkpoint_when_compaction_cannot_shrink(boa
         comments = kb.list_comments(conn, board["task_id"])
         assert any("worker_context_ceiling" in c.body for c in comments)
         run = conn.execute(
-            "SELECT outcome FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            "SELECT outcome, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
             (board["task_id"],),
         ).fetchone()
         assert run["outcome"] == "timed_out"
+        run_meta = json.loads(run["metadata"])
+        assert run_meta["stop_reason"] == "worker_context_ceiling"
+        assert wg.classify_guardrail_stop(run["outcome"], run_meta) == "worker_context_ceiling"
+        task = kb.get_task(conn, board["task_id"])
+        assert task.status == "ready" and task.consecutive_failures == 0
 
 
 def test_context_ceiling_disabled_or_window_bounded():
@@ -500,3 +770,4 @@ def test_config_defaults_declare_worker_guardrail_keys():
     assert kanban["worker_budget"]["max_tool_calls"] > 0
     assert kanban["worker_budget"]["max_wall_seconds"] > 0
     assert kanban["worker_context_ceiling_tokens"] > 0
+    assert kanban["guardrail_max_continuations"] == 3

@@ -1853,6 +1853,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # worker compacts through the existing compressor; if it still does not fit it
         # checkpoints and stops instead of resending a growing prompt. 0 disables.
         "worker_context_ceiling_tokens": 160_000,
+        # Worker guardrail stops (worker_budget / worker_context_ceiling) are resumable
+        # checkpoints: the card requeues to ready without charging consecutive_failures, up to
+        # this many continuations. The next guardrail stop past the bound parks the card
+        # blocked + gave_up (guardrail_continuations_exhausted) for triage. 0 escalates the
+        # first stop. Does not touch failure_limit or the worker caps above.
+        "guardrail_max_continuations": 3,
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
         # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",
