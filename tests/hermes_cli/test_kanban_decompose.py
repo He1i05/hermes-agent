@@ -755,3 +755,117 @@ def test_decompose_repairs_incident_payload_end_to_end(kanban_home):
     assert review.assignee == "reviewer"
     assert review.status == "todo"  # waits for the implement child
     assert (impl.id, review.id) in {(row["parent_id"], row["child_id"]) for row in links}
+
+
+# --------------------------------------------------------------------------- #
+# Pipeline order: review before operator gates (2026-12-29 audit, defect 3)
+# --------------------------------------------------------------------------- #
+def test_decomposition_template_orders_operator_gates_after_review():
+    """The decomposer prompt states implement -> review -> operator gate, and
+    names the gate steps (gateway restart, downtime compaction) only after review."""
+    block = decomp.operator_gate_ordering_rules()
+    assert block in decomp._SYSTEM_PROMPT
+
+    stages = [
+        line.split("[", 1)[1].split("]", 1)[0]
+        for line in block.splitlines()
+        if line.startswith("  - [")
+    ]
+    assert stages == ["implement", "review", "operator_gate"]
+
+    prompt = decomp._SYSTEM_PROMPT
+    review_at = prompt.index("[review]")
+    gate_at = prompt.index("[operator_gate]")
+    assert review_at < gate_at
+    gate_text = prompt[gate_at:]
+    assert "hermes-gateway restart" in gate_text
+    assert "downtime" in gate_text
+    # The gate waits on the review child — review never names the gate as a parent.
+    assert 'with the review child\'s index in "parents"' in gate_text
+    assert "review never waits behind a downtime window" in prompt[review_at:gate_at]
+
+
+@pytest.mark.parametrize("title", [
+    "USER GATE: restart hermes-gateway after landing",
+    "Operator gate: downtime compaction of sessions",
+    "Restart hermes-gateway and confirm it is live",
+    "Downtime compaction of state.db",
+])
+def test_operator_gate_titles_are_operator_gates(title):
+    assert decomp._is_operator_gate_child(title, "") is True
+
+
+@pytest.mark.parametrize("title", [
+    "Review the gateway restart change",
+    "Verify post-restart gateway health",
+    "Implement gateway restart handoff",
+    "Implement downtime compaction for sessions",
+    "Fix state.db retention",
+])
+def test_review_and_implement_titles_are_not_operator_gates(title):
+    assert decomp._is_operator_gate_child(title, "") is False
+
+
+def test_review_child_drops_operator_gate_parent_and_gate_waits_for_review():
+    """A review child that named the USER GATE in its parents runs before the
+    gate (its edge is dropped), and the gate is wired to wait on the review."""
+    payload = [
+        {"title": "Implement the retention change", "body": "edit hermes_cli/x.py",
+         "assignee": "builder", "parents": []},
+        {"title": "Review the retention change", "body": "review the diff",
+         "assignee": "builder", "parents": [2]},
+        {"title": "USER GATE: restart hermes-gateway after landing",
+         "body": "restart the gateway once the review passes",
+         "assignee": "builder", "parents": []},
+    ]
+    repairs: list[str] = []
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["builder", "reviewer"]), repairs=repairs,
+    )
+
+    assert reason == ""
+    assert children[1]["parents"] == [0]  # review waits on implement, never the gate
+    assert children[2]["parents"] == [1]  # gate runs strictly after review
+    assert any("review task waited on operator gate [2]" in r for r in repairs)
+    assert any("operator gate did not follow review" in r for r in repairs)
+
+
+def test_operator_gate_listed_before_review_is_reordered_downstream():
+    """The LLM's list order does not matter: a gate between implement and review
+    is still given the review child as its parent."""
+    payload = [
+        {"title": "Implement the fix", "body": "edit hermes_cli/kanban_decompose.py",
+         "assignee": "builder", "parents": []},
+        {"title": "USER GATE: restart hermes-gateway", "body": "restart the gateway",
+         "assignee": "builder", "parents": [0]},
+        {"title": "Review the fix", "body": "review the diff",
+         "assignee": "builder", "parents": [0]},
+    ]
+    repairs: list[str] = []
+    children, reason = decomp._clean_children(
+        "t_x", payload, _routing(["builder", "reviewer"]), repairs=repairs,
+    )
+
+    assert reason == ""
+    assert children[2]["parents"] == [0]
+    assert children[1]["parents"] == [0, 2]
+    assert any("operator gate did not follow review" in r for r in repairs)
+
+
+def test_gate_body_mention_with_implement_title_stays_implement():
+    """An implement card whose body mentions a gateway restart is code work, not
+    the operator gate: it keeps its own edge and gains no review parent."""
+    payload = [
+        {"title": "Implement gateway restart handoff",
+         "body": "Edit hermes_cli/gateway.py so a gateway restart hands off cleanly.",
+         "assignee": "builder", "parents": []},
+        {"title": "Review the handoff", "body": "review the diff",
+         "assignee": "reviewer", "parents": [0]},
+    ]
+    repairs: list[str] = []
+    children, reason = decomp._clean_children("t_x", payload, _routing(["builder", "reviewer"]), repairs=repairs)
+
+    assert reason == ""
+    assert children[0]["parents"] == []
+    assert children[1]["parents"] == [0]
+    assert not any("operator gate" in r for r in repairs)

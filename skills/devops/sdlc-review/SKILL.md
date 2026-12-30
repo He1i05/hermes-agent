@@ -97,6 +97,7 @@ For code work:
 3. Exercise the reported failure path and at least one ordinary control path when practical.
 4. Check error handling, edge cases, concurrency boundaries, data preservation, security boundaries, and cross-platform behavior relevant to the change.
 5. Confirm that tests assert behavior rather than merely snapshotting source text or constants.
+6. For a **landing** card — work claimed *landed on* a target branch such as `carry/v1.1.1-lane` — run the commit-ancestry gate before approving: `hermes kanban landing-gate <tip> --target <branch> --repo <path>`. Exit 0 is `landed` (`git merge-base --is-ancestor <tip> <target>` succeeded, or the tip was cherry-picked with patch-id equivalence); exit 1 is `branch_staged` only — work on a branch or in an open PR is **not** landed. On refusal, `kanban_request_changes` quoting the exact `git merge-base --is-ancestor` command and exit code the gate printed, never a generic "not landed".
 
 For non-code work:
 
@@ -175,6 +176,7 @@ Before submitting the verdict, confirm:
 - [ ] The actual deliverable was inspected.
 - [ ] Relevant focused checks were run or an explicit reason was recorded when execution was impossible.
 - [ ] Prior requested changes were re-tested on re-review.
+- [ ] A landing card closes `done` only on verified ancestry: `hermes kanban landing-gate <tip> --target <branch>` exited 0 (branch staged is not landed).
 - [ ] Unrelated regressions and scope changes were considered.
 - [ ] The verdict uses exactly one terminal action.
 - [ ] The summary contains concrete, non-secret evidence.

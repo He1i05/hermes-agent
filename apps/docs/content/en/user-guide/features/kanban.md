@@ -1451,6 +1451,37 @@ To see what it would have said before enabling it, replay a live board read-only
 python3 scripts/m13_completion_gate_replay.py --days 11
 ```
 
+### Landing gate (`hermes kanban landing-gate`)
+
+A **landing** card claims its work is *landed on* a target branch (for example
+`carry/v1.1.1-lane`). Commits that exist only on a branch — or in an open PR — are
+*branch staged*, not landed: a 2026-12-29 board audit found landing card `t_c3e4b955`
+closed `done` while the target branch HEAD had not advanced (`git merge-base
+--is-ancestor 941c20c9e5 carry/v1.1.1-lane` exited 1).
+
+`hermes kanban landing-gate` separates the two states and reports the exact command it ran:
+
+```bash
+hermes kanban landing-gate <tip> --target carry/v1.1.1-lane --repo /path/to/checkout
+hermes kanban landing-gate <tip> --target carry/v1.1.1-lane --json
+```
+
+| Verdict | Exit | Meaning |
+|---------|------|---------|
+| `landed` | 0 | `git -C <repo> merge-base --is-ancestor <tip> <target>` exited 0 — or the tip was cherry-picked: `git -C <repo> cherry <target> <tip>` printed only `-` lines (every commit of the tip has a patch-id equivalent on the target). `--no-cherry-pick-equivalence` requires strict ancestry. |
+| `branch_staged` | 1 | The tip resolves but the target branch does not contain it (unresolved refs too). The output is the refusal text for `kanban_request_changes` / `kanban_block`, quoting the exact failing `git merge-base --is-ancestor` invocation and its exit code. |
+
+The gate is read-only (`rev-parse`, `merge-base`, `cherry`), opens no board DB, and is the
+reviewer's precondition before closing a landing card `done` (the `sdlc-review` skill).
+
+### Pipeline order: review before operator gates
+
+Decomposition orders children `implement -> review -> operator gate`. Operator gates —
+`hermes-gateway` restarts, downtime/boot-window compaction, live-config flips, `USER GATE`
+cards — are strictly downstream of code review: review never waits behind a downtime
+window. `hermes kanban decompose` enforces the order deterministically (a review child's
+operator-gate parent edge is dropped, and every operator gate waits on the review children).
+
 ### Scheduled parks wake on their deadline
 
 `hermes kanban schedule <id>` (or a worker's `kanban_schedule` tool call) parks a card in

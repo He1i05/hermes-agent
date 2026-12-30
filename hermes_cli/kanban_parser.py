@@ -402,6 +402,16 @@ _SPECS = [
         _arg("--interval", type=float, default=0.5, help="Poll interval in seconds (default: 0.5)"),
     ], help="Live-stream task_events to the terminal (Ctrl+C to exit)"),
     _cmd("stats", [_json_flag()], help="Per-status + per-assignee counts + oldest-ready age"),
+    _cmd("landing-gate", [
+        _arg("tip", help="Commit/branch the card claims is landed on the target branch"),
+        _arg("--target", required=True,
+             help="Target branch or ref that must contain the tip (e.g. carry/v1.1.1-lane)"),
+        _arg("--repo", default=".", help="Git repo to verify in (default: current directory)"),
+        _arg("--no-cherry-pick-equivalence", action="store_true",
+             help="Require strict ancestry; do not accept a patch-id equivalent cherry-pick"),
+        _json_flag(help="Emit JSON output"),
+    ], help="Verify a landing card's tip is on its target branch (git merge-base --is-ancestor); "
+            "exit 0 landed, 1 branch staged"),
     _cmd("notify-subscribe", [
         _TASK_ID,
         *_NOTIFY_TARGET,

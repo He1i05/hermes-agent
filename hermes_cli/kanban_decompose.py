@@ -35,6 +35,47 @@ from hermes_cli.kanban_specify import _profile_author as _specify_author
 logger = logging.getLogger(__name__)
 
 
+# Pipeline stage order of a decomposition: implement -> review -> operator gate.
+# Operator gates (hermes-gateway restart, downtime/boot-window compaction,
+# live-config flips, USER GATE cards) sit strictly DOWNSTREAM of code review:
+# review must never wait behind a downtime window (2026-12-29 audit, defect 3).
+_PIPELINE_STAGES = ("implement", "review", "operator_gate")
+
+_ORDERING_RULES = {
+    "implement": (
+        "Implementing children never wait on a review or an operator gate: keep "
+        "\"parents\" empty or pointed at earlier implementing inputs."
+    ),
+    "review": (
+        "Review/verify/land children depend on implementing children ONLY. A review "
+        "child must never name an operator-gate child in \"parents\" — review never "
+        "waits behind a downtime window."
+    ),
+    "operator_gate": (
+        "Operator gates (hermes-gateway restart, downtime/boot-window compaction, "
+        "live-config flip, any USER GATE card) are SEPARATE downstream cards: create "
+        "them after review, with the review child's index in \"parents\", never "
+        "between implement and review and never routed through review."
+    ),
+}
+
+
+def operator_gate_ordering_rules() -> str:
+    """Rendered pipeline-order contract, one line per stage in pipeline order.
+
+    ``_SYSTEM_PROMPT`` embeds this block so the prompt cannot drift from
+    :data:`_PIPELINE_STAGES`; ``_clean_children`` enforces the same order
+    deterministically when the model ignores it.
+    """
+    lines = [
+        "",
+        "Pipeline order is implement -> review -> operator gate "
+        "(operator gates are strictly downstream of review):",
+    ]
+    lines.extend(f"  - [{stage}] {_ORDERING_RULES[stage]}" for stage in _PIPELINE_STAGES)
+    return "\n".join(lines) + "\n"
+
+
 _SYSTEM_PROMPT = """You are the Kanban decomposer for the Hermes Agent board.
 
 A user dropped a rough idea into the Triage column. Your job is to break it
@@ -94,7 +135,7 @@ Rules:
     (backup path + sha256, diff summary). Cap review at 2 rounds; an
     unresolved second-round defect escalates to triage instead of another
     rework loop.
-
+""" + operator_gate_ordering_rules() + """
 Repo work is worktree-only — apply this to EVERY child that changes files
 in the Hermes repo:
   - The deploy checkout (the git tree named in the prompt below) is the
@@ -463,6 +504,18 @@ _REVIEW_BODY_RE = re.compile(
     r"kanban_request_review|kanban_request_changes)\b",
     re.IGNORECASE,
 )
+# An operator-gate child needs a human/operator action or a downtime window: a
+# hermes-gateway restart, a downtime/boot-window compaction, a live-config flip,
+# or any card that declares itself a USER/OPERATOR GATE.  It sits strictly
+# downstream of review (2026-12-29 audit: review child t_7ff6e0d3 blocked on the
+# USER GATE restart t_16be482e instead of the other way round).
+_OPERATOR_GATE_RE = re.compile(
+    r"(?:\buser[\s-]+gate\b|\boperator[\s-]+gate\b"
+    r"|\bgateway\s+(?:restart|reboot|bounce)\b"
+    r"|\brestart\s+(?:the\s+|a\s+|hermes[\s-]+)?(?:hermes[\s-]+)?gateway\b"
+    r"|\bdowntime\b|\bboot[\s-]+window\b)",
+    re.IGNORECASE,
+)
 
 # A child whose body says it edits the Hermes repo must run in its own
 # worktree; read-only children are left on the root's kind.
@@ -494,25 +547,51 @@ _STRONG_REPO_WORK_RE = re.compile(
 )
 
 
-def _is_review_child(title: str, body: str) -> bool:
-    """True when the child judges/reviews/verifies/lands another child's work.
+def _title_governing_verb(title: str) -> Optional[str]:
+    """``"review"``/``"implement"`` for the verb that governs *title*, else ``None``.
 
-    The title is authoritative — an implement child's body mentioning "verify"
-    in its acceptance criteria is still an implement child. A title can carry
-    both signals ("Implement input validation for config keys"): whichever
-    verb governs the title — i.e. appears FIRST — decides, so the head verb
-    wins over a review word naming the work ("... validation ..."). The body
-    is read only when the title carries neither a review nor an implement verb.
+    Whichever verb appears FIRST decides, so the head verb wins over a review
+    word naming the work ("Implement input validation for config keys").
     """
     review = _REVIEW_TITLE_RE.search(title)
     implement = _IMPLEMENT_TITLE_RE.search(title)
     if review and implement:
-        return review.start() < implement.start()
+        return "review" if review.start() < implement.start() else "implement"
     if review:
-        return True
+        return "review"
     if implement:
-        return False
+        return "implement"
+    return None
+
+
+def _is_review_child(title: str, body: str) -> bool:
+    """True when the child judges/reviews/verifies/lands another child's work.
+
+    The title is authoritative — an implement child's body mentioning "verify"
+    in its acceptance criteria is still an implement child. The body is read
+    only when the title carries neither a review nor an implement verb.
+    """
+    governing = _title_governing_verb(title)
+    if governing is not None:
+        return governing == "review"
     return bool(_REVIEW_BODY_RE.search(body))
+
+
+def _is_operator_gate_child(title: str, body: str) -> bool:
+    """True when the child is an operator gate (restart / downtime window / USER GATE).
+
+    A review-led title is never a gate ("Verify post-restart gateway" judges the
+    restart; it does not perform it), and neither is an implement-led title that
+    merely names the gate in its work ("Implement gateway restart handoff" is
+    code, not the restart itself). A gate-led title is authoritative over the
+    body, so a USER GATE card whose body mentions a review is still a gate.
+    """
+    governing = _title_governing_verb(title)
+    if governing is not None:
+        return False
+    if _OPERATOR_GATE_RE.search(title):
+        return True
+    return bool(_OPERATOR_GATE_RE.search(body))
 
 
 def _edits_hermes_repo(title: str, body: str) -> bool:
@@ -568,6 +647,9 @@ def _clean_children(
     implementing sibling, a repo-editing child runs in a worktree, a review
     child belongs to the ``reviewer`` profile when one exists, and an index the
     graph cannot resolve rejects the fan-out instead of being silently dropped.
+    Pipeline order implement -> review -> operator gate is enforced too: a
+    review child's operator-gate parent edge is dropped and every operator gate
+    waits on the review children (2026-12-29 audit, defect 3).
     Every repair is appended to *repairs* and logged. Unknown assignees route
     to the default; never assignee=None.
     """
@@ -587,14 +669,17 @@ def _clean_children(
         body = entry.get("body")
         body_txt = body.strip() if isinstance(body, str) else ""
         title_txt = title.strip()
+        is_review = _is_review_child(title_txt, body_txt)
         entries.append({
             "entry": entry,
             "title": title_txt,
             "body": body_txt,
             "parents": parents,
-            "is_review": _is_review_child(title_txt, body_txt),
+            "is_review": is_review,
+            "is_operator_gate": (not is_review) and _is_operator_gate_child(title_txt, body_txt),
         })
 
+    review_siblings = [j for j, other in enumerate(entries) if other["is_review"]]
     children: list[dict] = []
     for idx, item in enumerate(entries):
         entry = item["entry"]
@@ -603,14 +688,32 @@ def _clean_children(
         parents = list(item["parents"])
         is_review = item["is_review"]
         if is_review:
+            gate_parents = [p for p in parents if entries[p]["is_operator_gate"]]
+            if gate_parents:
+                parents = [p for p in parents if p not in gate_parents]
+                _record_repair(
+                    repairs, task_id, idx,
+                    f"review task waited on operator gate {gate_parents} — dropped "
+                    f"parent edge(s), review runs before operator gates (parents {parents})",
+                )
             implement_siblings = [
-                j for j, other in enumerate(entries) if j != idx and not other["is_review"]
+                j for j, other in enumerate(entries)
+                if j != idx and not other["is_review"] and not other["is_operator_gate"]
             ]
             if implement_siblings and not any(p in implement_siblings for p in parents):
                 parents = sorted(set(parents) | set(implement_siblings))
                 _record_repair(
                     repairs, task_id, idx,
                     f"review task had no implementing parent — inferred parents {parents}",
+                )
+        elif item["is_operator_gate"] and review_siblings:
+            missing = [j for j in review_siblings if j not in parents]
+            if missing:
+                parents = sorted(set(parents) | set(review_siblings))
+                _record_repair(
+                    repairs, task_id, idx,
+                    f"operator gate did not follow review — parents {parents} "
+                    "(operator gates run strictly after review)",
                 )
         assignee = entry.get("assignee")
         chosen = _normalize_assignee_choice(

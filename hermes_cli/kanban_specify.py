@@ -72,6 +72,11 @@ Rules:
     feature branch once already.
   - A task that verifies, reviews or lands another task's output is not
     parallel work: say so, so the graph serialises it behind the producer.
+  - Operator gates — gateway restarts, downtime/boot-window compaction,
+    live-config flips, any USER GATE card — are strictly downstream of code
+    review: review never waits behind a downtime window. Keep an operator
+    gate a separate child that names the review child in "parents", never
+    the other way round.
   - Never add invented requirements the user didn't hint at.
   - Do NOT include Step-0 knowledge-lookup blocks, the kanban lifecycle
     protocol, or other worker boilerplate in the body — the worker prelude
