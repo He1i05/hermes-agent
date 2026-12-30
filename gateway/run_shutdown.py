@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, Optional
 
 from agent.i18n import t
 from gateway.config import PLATFORMS_WITHOUT_MESSAGING_INGRESS, Platform
+from gateway.kanban_shutdown_drain import drain_kanban_on_shutdown
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE,
     effective_stop_drain_timeout, effective_stop_watchdog_delay, resolve_cron_drain_budget
@@ -151,6 +152,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # ones a restart counts as stuck. Taken before the interrupt, while each marker is still held.
         stuck_strikes: dict = dataclasses.field(default_factory=dict)
         drain_elapsed: float = 0.0
+        # Session keys pre-marked resume_pending before the drain; cleared when the drain (or
+        # the kanban grace window) leaves their sessions no longer running.
+        pre_drain_keys: list = dataclasses.field(default_factory=list)
         # API-server runs still live when the adapters were released; the adapter map is empty by the
         # time the SessionDB close gate runs, so the count has to be taken before ``adapters.clear()``.
         api_live: int = 0
@@ -1598,6 +1602,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         self._running = False
         self._clear_plugin_message_injector()
         self._draining = True
+        # Close kanban admission for the rest of the process: a dispatcher tick already in a
+        # thread must not spawn a worker this stop is about to kill (see
+        # hermes_cli.kanban_restart_drain). Import guarded: a broken kanban module must not
+        # abort teardown.
+        try:
+            from hermes_cli.kanban_restart_drain import begin_shutdown_drain
+            begin_shutdown_drain()
+        except Exception:
+            logger.debug("Kanban shutdown drain gate unavailable", exc_info=True)
         from gateway.run_runtime import drain_gateway_runtime
         await drain_gateway_runtime(self)
         self._mark_api_runs_shutdown_requested()
@@ -1632,6 +1645,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         _pre_drain_keys = await GatewayRunner._mark_running_sessions_resume_pending(
             self, "pre-drain mark_resume_pending"
         )
+        ctx.pre_drain_keys = list(_pre_drain_keys)
         _cron_at_start = self._active_cron_job_count()
         _api_at_start = self._active_api_run_count()
         _deferred_at_start = ctx.deferred_count()
@@ -1668,7 +1682,11 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             return
         # Graceful drain: clear the pre-drain resume_pending markers so sessions that finished
         # during the drain window don't carry a stale flag.
-        for _sk in _pre_drain_keys:
+        await GatewayRunner._stop_clear_stale_resume_pending(self, _pre_drain_keys)
+
+    async def _stop_clear_stale_resume_pending(self, keys: list) -> None:
+        """Clear pre-drain resume_pending markers for sessions no longer running."""
+        for _sk in keys:
             if _sk not in self._running_agents:
                 try:
                     await self.async_session_store.clear_resume_pending(_sk)
@@ -1994,6 +2012,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
                 )
             await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
+            # Kanban cards do not resume like a chat turn: a stop that kills an in-flight
+            # worker books a crash (retry budget + false failure). Give them the bounded
+            # grace window, then requeue the survivors as requeued_on_restart instead.
+            await drain_kanban_on_shutdown(self, timeout=timeout, elapsed=ctx.elapsed())
+            if ctx.timed_out and not any(GatewayRunner._drain_work_counts(self)):
+                # The kanban grace window let the last in-flight worker finish; there is
+                # nothing left to interrupt and a clean exit marker is owed.
+                ctx.timed_out = False
+                await GatewayRunner._stop_clear_stale_resume_pending(self, ctx.pre_drain_keys)
             if ctx.timed_out:
                 await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
             from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left

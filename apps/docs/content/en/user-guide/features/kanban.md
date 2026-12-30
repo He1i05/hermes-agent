@@ -447,6 +447,11 @@ up on the next tick (60s by default).
 kanban:
   dispatch_in_gateway: true        # default
   dispatch_interval_seconds: 60    # default
+  shutdown_drain_grace_seconds: 30 # default: on gateway stop/restart, let in-flight
+                                   # workers finish this long before their cards are
+                                   # requeued as `requeued_on_restart` (not `crashed`).
+                                   # `kanban.shutdown_drain_grace_seconds` is clamped to
+                                   # the shutdown watchdog leash; 0 requeues at once.
   review_dispatch: true            # default: spawn the assigned profile with
                                    # the bundled sdlc-review skill. Set false
                                    # for human-only review boards.

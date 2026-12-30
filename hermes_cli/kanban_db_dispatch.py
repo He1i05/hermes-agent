@@ -2140,6 +2140,14 @@ def _tick_spawn_budget(
     every other board count against the same budget, else N boards multiply the
     cap by N — exactly the fan-out the memory-derived default exists to prevent.
     """
+    # The gateway stop closed admission (hermes_cli.kanban_restart_drain): a tick already
+    # running in a thread must not claim/spawn a worker the stop is about to kill. Reclaim
+    # work in this tick already happened above; only new spawns are refused.
+    from hermes_cli.kanban_restart_drain import shutdown_drain_active
+    if shutdown_drain_active():
+        result.spawning_paused = "gateway_shutdown_drain"
+        return False, None
+
     # Count already-running tasks so max_spawn enforces concurrency, not a per-tick
     # budget: "running" tasks stay until a terminal board call or TTL reclaims them.
     running_count = 0
