@@ -144,6 +144,15 @@ class DispatchResult:
     (:mod:`hermes_cli.kanban_db_deploy_tree`). The run is closed
     ``spawn_failed``/``infrastructure`` (no retry budget spent) and the card is
     blocked ``needs_input`` until a human restores the tree."""
+    worktree_checked_out: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, reason)`` parked BEFORE spawn because the card's ``wt/<task>``
+    branch is checked out in a worktree this resolution must not reuse (another
+    directory, a live Hermes session lock, or another live task's workspace —
+    :class:`hermes_cli.kanban_db_workspace.WorktreeBranchCheckedOut`, reason
+    ``worktree_branch_checked_out``). The run is closed ``spawn_failed``/
+    ``infrastructure`` (no retry budget spent — never a ``gave_up``) and the card
+    is blocked ``needs_input`` until a human frees the checkout or corrects
+    ``workspace_path``."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -1864,6 +1873,47 @@ def _fail_claimed_spawn(
     return False
 
 
+def _park_checked_out_worktree(
+    conn: sqlite3.Connection, claimed: Task, exc: Exception, result: DispatchResult, *,
+    lane: str, failure_limit: int,
+) -> bool:
+    """Park a card whose worktree branch another owner holds — without spending its budget.
+
+    ``worktree_branch_checked_out`` is board/host state, not a card defect: the branch is
+    checked out in someone else's tree (a directory not named for this card, a checkout a live
+    Hermes session locks, or one another live task records as its workspace), so the dispatcher
+    must not hand that tree to this card's worker. Booking the run ``infrastructure`` keeps
+    ``consecutive_failures`` untouched — two budgeted ``spawn_failed`` runs on this condition
+    burned ``t_0d7cad9e`` to ``gave_up`` with its review never run — and the sticky
+    ``needs_input`` block puts the exact path in front of a human. Always False (no spawn).
+    """
+    reason = str(exc)
+    _kb._log.warning("kanban dispatcher: parking %s: %s", claimed.id, reason)
+    _record_task_failure(
+        conn, claimed.id, reason,
+        outcome="spawn_failed", failure_limit=failure_limit,
+        release_claim=True, end_run=True, infrastructure=True,
+    )
+    result.worktree_checked_out.append((claimed.id, reason))
+    if lane == "review":
+        # A reviewer run's retry phase is `review`, which block_task leaves alone; park it in
+        # `ready` so the sticky block lands here too (same idiom as the deploy-tree gate).
+        with _kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status = 'ready' WHERE id = ? AND status = 'review'",
+                (claimed.id,),
+            )
+    _kb.block_task(
+        conn, claimed.id,
+        reason=(
+            f"{reason}; the branch belongs to another owner — move/unlock that checkout, or "
+            "point this card's workspace_path at its own worktree, then unblock"
+        ),
+        kind="needs_input",
+    )
+    return False
+
+
 def _lane_row_gate(
     conn: sqlite3.Connection,
     task_id: str,
@@ -1991,9 +2041,16 @@ def _dispatch_lane_task(
     try:
         resolved_branch_name = None
         if claimed.workspace_kind == "worktree":
-            workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
+            workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(
+                claimed, board=board, conn=conn
+            )
         else:
             workspace = _kbw.resolve_workspace(claimed, board=board)
+    except _kbw.WorktreeBranchCheckedOut as exc:
+        _drop_lease()
+        return _park_checked_out_worktree(
+            conn, claimed, exc, result, lane=lane, failure_limit=failure_limit,
+        )
     except Exception as exc:
         _drop_lease()
         return _fail_claimed_spawn(

@@ -50,6 +50,7 @@ _PROGRESS_FIELDS = (
     "timed_out",
     "stale",
     "deploy_tree_refused",
+    "worktree_checked_out",
     "rate_limited",
     "work_present",
     "infrastructure_crashed",
@@ -128,6 +129,9 @@ def describe_suppression(results: Iterable[Optional[Any]]) -> str:
         deploy_refused = getattr(res, "deploy_tree_refused", ()) or ()
         if deploy_refused:
             counts["deploy_tree_refused"] = counts.get("deploy_tree_refused", 0) + len(deploy_refused)
+        checked_out = getattr(res, "worktree_checked_out", ()) or ()
+        if checked_out:
+            counts["worktree_checked_out"] = counts.get("worktree_checked_out", 0) + len(checked_out)
         capped = getattr(res, "skipped_per_profile_capped", ()) or ()
         if capped:
             counts["per_profile_capped"] = counts.get("per_profile_capped", 0) + len(capped)

@@ -4,11 +4,13 @@
 a ~28.4k-file repo) it leaves a partial tree, an admin entry still locked ``initializing``, a
 half-written index (every tracked file reads as deleted) and the newly created branch. These
 tests pin the sweep, the re-raise, the branch-preservation rule and the reuse guard that keeps
-such a tree away from a worker.
+such a tree away from a worker. They also pin the branch-checkout lookup that keeps a review
+run from burning a card's failure budget when its ``wt/<task>`` worktree was relocated.
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 import types
@@ -16,6 +18,9 @@ from pathlib import Path
 
 import pytest
 
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 
 
@@ -478,3 +483,257 @@ def test_sweep_spares_the_repo_index_lock_of_an_unregistered_leftover(repo: Path
     repo_lock.unlink()
     assert _git("-C", str(repo), "status", "--porcelain").strip() == ""
     assert (repo / "README.md").read_text(encoding="utf-8") == "hello\n"
+
+
+# ---------------------------------------------------------------------------
+# Branch-checkout lookup: reuse a relocated checkout, refuse a foreign owner
+# ---------------------------------------------------------------------------
+
+
+def _relocate_worktree(repo: Path, dest: Path, branch: str) -> None:
+    """Check out *branch* at *dest* — the ``tmp-worktrees/<task>`` layout workers use."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    _git("-C", str(repo), "worktree", "add", "-q", "-b", branch, str(dest), "HEAD")
+
+
+def test_resolve_reuses_a_relocated_checkout_for_the_same_branch(
+    repo: Path, tmp_path: Path
+) -> None:
+    """t_0d7cad9e: branch ``wt/<task>`` sits at ``tmp-worktrees/<task>`` while the row still
+    records the stale ``<repo>/.worktrees/<task>`` path. Resolution must hand back the
+    relocated checkout instead of re-adding (``git worktree add`` refuses a branch that is
+    already checked out — the two budgeted spawn_failed runs that gave the card up) and must
+    leave the builder's uncommitted work untouched."""
+    task_id = "t_reloc01"
+    moved = tmp_path / "tmp-worktrees" / task_id
+    _relocate_worktree(repo, moved, f"wt/{task_id}")
+    (moved / "README.md").write_text("builder wip\n", encoding="utf-8")
+    stale = repo / ".worktrees" / task_id
+    task = types.SimpleNamespace(
+        id=task_id, branch_name=f"wt/{task_id}", workspace_path=str(stale)
+    )
+
+    path, branch = kbw._resolve_worktree_workspace(task)
+
+    assert kbw._path_key(Path(path).resolve()) == kbw._path_key(moved.resolve())
+    assert branch == f"wt/{task_id}"
+    assert not stale.exists(), "the stale <repo>/.worktrees/<task> target must not be re-added"
+    assert (moved / "README.md").read_text(encoding="utf-8") == "builder wip\n"
+    assert _branch_exists(repo, f"wt/{task_id}")
+
+
+def test_repo_root_workspace_path_reuses_the_relocated_branch_checkout(
+    repo: Path, tmp_path: Path
+) -> None:
+    """A row whose ``workspace_path`` is the repo root anchors ``.worktrees/<task>``; the branch
+    lookup must still find the relocated checkout before that anchored add is attempted."""
+    task_id = "t_reloc02"
+    moved = tmp_path / "tmp-worktrees" / task_id
+    _relocate_worktree(repo, moved, f"wt/{task_id}")
+    task = types.SimpleNamespace(
+        id=task_id, branch_name=f"wt/{task_id}", workspace_path=str(repo)
+    )
+
+    path, branch = kbw._resolve_worktree_workspace(task)
+
+    assert kbw._path_key(Path(path).resolve()) == kbw._path_key(moved.resolve())
+    assert branch == f"wt/{task_id}"
+    assert not (repo / ".worktrees" / task_id).exists()
+
+
+def test_unexpected_checkout_raises_worktree_branch_checked_out(
+    repo: Path, tmp_path: Path
+) -> None:
+    """A branch checked out under a directory NOT named for the task belongs to someone else:
+    resolution refuses it with the stable reason instead of adding at the stale target."""
+    task_id = "t_foreign01"
+    foreign = tmp_path / "hand-checkout"
+    _relocate_worktree(repo, foreign, f"wt/{task_id}")
+    stale = repo / ".worktrees" / task_id
+    task = types.SimpleNamespace(
+        id=task_id, branch_name=f"wt/{task_id}", workspace_path=str(stale)
+    )
+
+    with pytest.raises(kbw.WorktreeBranchCheckedOut) as excinfo:
+        kbw._resolve_worktree_workspace(task)
+
+    exc = excinfo.value
+    assert exc.reason == "worktree_branch_checked_out"
+    assert exc.branch_name == f"wt/{task_id}"
+    assert kbw._path_key(exc.path.resolve()) == kbw._path_key(foreign.resolve())
+    assert "worktree_branch_checked_out" in str(exc)
+    assert str(foreign) in str(exc)
+    assert not stale.exists()
+
+
+def test_task_named_checkout_locked_by_a_live_session_is_not_reused(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Even the task's own directory name is not enough when a live Hermes session holds the
+    worktree's ``hermes pid=`` lock — that session is the owner in flight."""
+    task_id = "t_lockses01"
+    moved = tmp_path / "tmp-worktrees" / task_id
+    _relocate_worktree(repo, moved, f"wt/{task_id}")
+    (repo / ".git" / "worktrees" / task_id / "locked").write_text(
+        f"hermes pid={os.getpid()}\n", encoding="utf-8"
+    )
+    task = types.SimpleNamespace(
+        id=task_id,
+        branch_name=f"wt/{task_id}",
+        workspace_path=str(repo / ".worktrees" / task_id),
+    )
+
+    with pytest.raises(kbw.WorktreeBranchCheckedOut, match="locked by a live Hermes session"):
+        kbw._resolve_worktree_workspace(task)
+
+
+# ---------------------------------------------------------------------------
+# Review-lane dispatch: reuse the relocated checkout or park without spending budget
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Isolated board (throwaway HERMES_HOME + kanban.db); no live board is touched."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(home / "kanban.db"))
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.delenv("HERMES_KANBAN_BRANCH", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+    kbd._recent_worker_exits.clear()
+    kb.init_db()
+    return types.SimpleNamespace(home=home, db=home / "kanban.db", tmp=tmp_path)
+
+
+def _board_repo(board) -> Path:
+    repo = board.tmp / "repo"
+    repo.mkdir()
+    env = dict(os.environ)
+    env.update({
+        "HOME": str(board.tmp),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Hermes Test",
+        "GIT_AUTHOR_EMAIL": "test@hermes.invalid",
+        "GIT_COMMITTER_NAME": "Hermes Test",
+        "GIT_COMMITTER_EMAIL": "test@hermes.invalid",
+    })
+    for args in (("init", "-q", "-b", "main"), ("add", "README.md"),
+                 ("commit", "-q", "-m", "seed")):
+        if args[0] == "add":
+            (repo / "README.md").write_text("seed\n", encoding="utf-8")
+        subprocess.run(["git", *args], cwd=repo, env=env, check=True,
+                       capture_output=True, text=True)
+    return repo
+
+
+def _review_card_with_relocated_worktree(board, *, named_for_task: bool):
+    """Create a builder card, relocate its ``wt/<task>`` tree, then send the card to review.
+
+    ``named_for_task=True`` moves the checkout to ``tmp-worktrees/<task>`` (the card's own
+    layout, safe to reuse); ``False`` moves it to a directory not named for the task (an
+    unexpected owner).
+    """
+    repo = _board_repo(board)
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="relocated worktree review",
+            assignee="builder",
+            workspace_kind="worktree",
+            workspace_path=str(repo / ".worktrees" / "placeholder"),
+        )
+        stale = repo / ".worktrees" / tid
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(stale), tid))
+        conn.commit()
+    moved = (board.tmp / "tmp-worktrees" / tid) if named_for_task else (board.tmp / "hand-checkout")
+    _relocate_worktree(repo, moved, f"wt/{tid}")
+    with kbc.connect() as conn:
+        claimed = kb.claim_task(conn, tid, ttl_seconds=600, expect_assignee="builder")
+        assert claimed is not None
+        assert kb.request_review(
+            conn, tid, summary="ready for review", reviewer="reviewer",
+            expected_run_id=claimed.current_run_id,
+        )
+    return tid, repo, moved, stale
+
+
+@pytest.mark.allow_real_home_io
+def test_review_lane_spawns_in_the_relocated_worktree(board) -> None:
+    """End-to-end: a review run for a card whose worktree moved to ``tmp-worktrees/<task>``
+    spawns in that checkout — no ``git worktree add`` refusal, no spawn_failed, no counter tick,
+    and the reused path is written back to the row."""
+    tid, _repo, moved, stale = _review_card_with_relocated_worktree(board, named_for_task=True)
+
+    spawns: list = []
+
+    def spawn(task, workspace, board=None):
+        spawns.append((task.id, task.assignee, str(workspace)))
+        return 70011
+
+    with kbc.connect() as conn:
+        res = kbd.dispatch_once(conn, spawn_fn=spawn, failure_limit=2)
+        assert res.worktree_checked_out == []
+        assert [(t, who) for t, who, _ in res.spawned] == [(tid, "reviewer")]
+        assert spawns and spawns[0][2] == str(moved)
+        task = kb.get_task(conn, tid)
+        assert task.consecutive_failures == 0
+        assert task.status == "running"
+        assert task.workspace_path == str(moved)
+        assert task.branch_name == f"wt/{tid}"
+        assert not stale.exists()
+        run = conn.execute(
+            "SELECT outcome, error FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        assert run["outcome"] != "spawn_failed" and run["error"] in (None, "")
+
+
+@pytest.mark.allow_real_home_io
+def test_review_lane_parks_an_unexpected_checkout_without_spending_budget(board) -> None:
+    """An unexpected checkout (directory not named for the task) must park the card with the
+    distinct ``worktree_branch_checked_out`` reason: run booked ``infrastructure`` so
+    ``consecutive_failures`` stays 0, no breaker, no ``gave_up``, sticky ``needs_input`` block."""
+    tid, _repo, foreign, stale = _review_card_with_relocated_worktree(board, named_for_task=False)
+    spawns: list = []
+
+    def spawn(task, workspace, board=None):
+        spawns.append((task.id, str(workspace)))
+        return 70012
+
+    with kbc.connect() as conn:
+        res = kbd.dispatch_once(conn, spawn_fn=spawn, failure_limit=2)
+        assert res.spawned == [] and spawns == []
+        assert [t for t, _ in res.worktree_checked_out] == [tid]
+        assert res.worktree_checked_out[0][1].startswith("worktree_branch_checked_out")
+        task = kb.get_task(conn, tid)
+        assert task.consecutive_failures == 0
+        assert task.status == "blocked"
+        assert task.block_kind == "needs_input"
+        assert "worktree_branch_checked_out" in (task.last_failure_error or "")
+        assert str(foreign) in (task.last_failure_error or "")
+        blocked = [e for e in kb.list_events(conn, tid) if e.kind == "blocked"]
+        assert len(blocked) == 1
+        assert blocked[0].payload.get("kind") == "needs_input"
+        assert blocked[0].payload.get("reason", "").startswith("worktree_branch_checked_out")
+        assert str(foreign) in blocked[0].payload.get("reason", "")
+        runs = conn.execute(
+            "SELECT outcome, error, metadata FROM task_runs WHERE task_id = ? ORDER BY id",
+            (tid,),
+        ).fetchall()
+        spawn_failed = [r for r in runs if r["outcome"] == "spawn_failed"]
+        assert len(spawn_failed) == 1, [r["outcome"] for r in runs]
+        assert '"infrastructure": true' in (spawn_failed[0]["metadata"] or "")
+        assert "worktree_branch_checked_out" in (spawn_failed[0]["error"] or "")
+        assert not [r for r in runs if r["outcome"] == "gave_up"]
+        assert not stale.exists()
+
+        # A follow-up tick leaves the parked card alone: no respawn, no budget spent.
+        res2 = kbd.dispatch_once(conn, spawn_fn=spawn, failure_limit=2)
+        assert res2.spawned == [] and res2.worktree_checked_out == []
+        assert kb.get_task(conn, tid).consecutive_failures == 0
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert spawns == []
