@@ -1411,6 +1411,33 @@ def test_acer_flag_off_overrides_env_opt_in_and_never_calls_acer(tmp_path: Path)
     assert "1 tests passed" in proc.stdout
 
 
+def test_acer_auto_offloads_checkout_with_launcher_shim_dir(tmp_path: Path) -> None:
+    """A repo root carrying only the git-ignored `.hermes/bin/{hermes,hermes-acp}` launcher
+    shims is not a secret checkout: the D4 wrapper must still offload instead of falling back."""
+    root = _acer_probe_root(tmp_path)
+    shim = root / ".hermes" / "bin"
+    shim.mkdir(parents=True)
+    for name in ("hermes", "hermes-acp"):
+        (shim / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake = _fake_acer(tmp_path, "acer-run-ok", _FAKE_ACER_RUN_OK)
+    proc = _run_acer_runner(root, _acer_env(root, fake), "--acer", "auto")
+    assert proc.returncode == 0, proc.stdout
+    assert "acer_offloaded=1 acer_fallback=0" in proc.stdout, proc.stdout
+    assert "secret-dir" not in proc.stdout
+
+
+def test_acer_auto_keeps_denying_hermes_dir_with_secret_files(tmp_path: Path) -> None:
+    root = _acer_probe_root(tmp_path)
+    hermes_dir = root / ".hermes"
+    hermes_dir.mkdir()
+    (hermes_dir / "config.yaml").write_text("model: x\n", encoding="utf-8")
+    fake = _fake_acer(tmp_path, "acer-run-ok", _FAKE_ACER_RUN_OK)
+    proc = _run_acer_runner(root, _acer_env(root, fake), "--acer", "auto")
+    assert proc.returncode == 0, proc.stdout
+    assert "but unavailable (secret-dir:.hermes); running locally" in proc.stdout, proc.stdout
+    assert "acer_offloaded=0 acer_fallback=1" in proc.stdout
+
+
 def test_acer_flag_is_listed_in_runner_help(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     proc = subprocess.run(

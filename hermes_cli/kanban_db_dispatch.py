@@ -35,6 +35,7 @@ from hermes_cli.kanban_acer_preflight import (
 )
 from hermes_cli.kanban_ssh_preflight import spawn_callable, ssh_preflight_gate
 from hermes_cli.kanban_acer_overflow import (
+    _ALLOWED_ROLES,
     AcerOverflowConfig,
     AcerOverflowTick,
     OverflowTickSummary,
@@ -2538,6 +2539,13 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # kanban_comment reads HERMES_PROFILE for its default author; `-p` alone
     # doesn't set the env var.
     env["HERMES_PROFILE"] = profile_arg
+    # D4 test offload: a worker in the offload role allowlist opts its
+    # `scripts/run_tests.sh` runs into the Acer wrapper (auto falls back
+    # Pi-local when the Acer is busy/unreachable). An explicit
+    # HERMES_TEST_ACER on the dispatcher env wins; other profiles stay off,
+    # so their test runs remain byte-identical.
+    if profile_arg in _ALLOWED_ROLES:
+        env["HERMES_TEST_ACER"] = os.environ.get("HERMES_TEST_ACER") or "auto"
     # This is the grant boundary: the dispatcher assigned this new worker's task. HERMES_TUI: older
     # hermes builds on PATH predate `--cli`'s precedence.
     from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER

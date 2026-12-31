@@ -1435,7 +1435,10 @@ Heavy pytest work can also run on the Acer through `scripts/run_tests_acer.py`, 
 | `--acer require` / `HERMES_TEST_ACER=require` | Eligible files must run on the Acer. The first condition that would need the Pi-local fallback fails the run with exit `69` (unreachable/busy/ineligible/remote interpreter missing). |
 
 `HERMES_TEST_ACER_TIMEOUT` (default 600 s) caps one remote file; `HERMES_TEST_ACER_BIN` overrides
-the `acer-run` binary path. Per runner the wrapper does one bounded `acer-run status --json` probe
+the `acer-run` binary path. Dispatcher-spawned kanban workers whose profile is in the offload
+role allowlist (`builder`, `scout`, `reviewer`) receive `HERMES_TEST_ACER=auto` in their spawn
+environment unless the dispatcher environment already sets the knob; every other profile stays
+`off`. Per runner the wrapper does one bounded `acer-run status --json` probe
 (<= 4 s), one `--sync-dir <repo_root>` push into the named workdir `hermes-tests-<task_id|pid>`
 plus one `uv sync --frozen --group dev --group test --python 3.14` there, one `acer-run exec`
 per file (`--memory-mb 3584 --cpu-quota 150 --tasks-max 256 --nice 10 --io-weight 100 --wait-lock 0`,
@@ -1463,7 +1466,7 @@ markers are not copied).
 | any | kanban worktree/dir card without `ACER-ELIGIBLE: worktree` and a remote-mappable workspace, or any card without an opt-in marker | Pi only (scratch-only card gate) |
 | any | test run outside a scratch/worktree (no `HERMES_KANBAN_WORKSPACE`) | Pi only |
 | any | test file with any of the 18 deny tokens, or outside `tests/` | Pi only |
-| any | secret-bearing checkout (a `.env` file or a `.hermes/` directory at the repo root) | Pi only |
+| any | secret-bearing checkout (a `.env` file, or a `.hermes/` directory holding anything beyond the repo launcher shims `bin/hermes` / `bin/hermes-acp`) | Pi only |
 
 The plain card gate (`ACER-ELIGIBLE: yes`, scratch-only, all 18 deny tokens) is unchanged; the
 `remote` and `worktree` markers are the only explicit opt-ins that widen read-only repo/wiki
