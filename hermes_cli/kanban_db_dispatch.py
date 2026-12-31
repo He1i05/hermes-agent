@@ -1626,31 +1626,6 @@ def _system_memory_sample() -> dict:
         return {}
 
 
-def derive_default_max_in_progress(sample: Optional[Mapping[str, Any]] = None) -> Optional[int]:
-    """Memory-derived default for ``kanban.max_in_progress`` when unset:
-    ``clamp(MemTotal / MEMORY_GUARD_MB_PER_WORKER, FLOOR, CEILING)``. Returns
-    ``None`` (no cap) when total memory is unknown, so macOS/Windows dev
-    machines are unaffected.
-    """
-    if sample is None:
-        sample = _system_memory_sample()
-    total_kib = sample.get("mem_total_kib")
-    if isinstance(total_kib, bool) or not isinstance(total_kib, int) or total_kib <= 0:
-        return None
-    workers = (total_kib // 1024) // MEMORY_GUARD_MB_PER_WORKER
-    return max(DERIVED_MAX_IN_PROGRESS_FLOOR, min(workers, DERIVED_MAX_IN_PROGRESS_CEILING))
-
-
-def resolve_max_in_progress(configured: Optional[int]) -> Optional[int]:
-    """Effective global concurrency cap: explicit config wins, else the
-    memory-derived default. All config-parsing callers route through this so
-    both paths agree.
-    """
-    if configured is not None:
-        return configured
-    return derive_default_max_in_progress()
-
-
 def resolve_dispatch_caps(max_spawn: Optional[int] = None) -> dict:
     """Configured ``dispatch_once`` caps (``None`` = uncapped) for every manual entry point (#143222)."""
     cfg = _kg.kanban_config()  # explicit max_spawn (--max / ?max=) replaces kanban.max_spawn only
@@ -1662,23 +1637,6 @@ def resolve_dispatch_caps(max_spawn: Optional[int] = None) -> dict:
             "max_in_progress_per_profile_overrides": _parse_per_profile_overrides(
                 cfg.get("max_in_progress_per_profile_overrides"), logger=_kb._log),
             "default_assignee": a.strip() or None if isinstance(a := cfg.get("default_assignee"), str) else None}
-
-
-def count_running_tasks(conn: sqlite3.Connection) -> int:
-    """Number of tasks in ``status='running'``.
-
-    Used by the multi-board sweep to count OTHER boards' workers against the
-    host-level budget — the memory-derived cap bounds the machine, not the
-    board. Fails open to 0 so a broken board doesn't brick dispatch on healthy ones.
-    """
-    try:
-        return int(
-            conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
-            ).fetchone()[0]
-        )
-    except Exception:
-        return 0
 
 
 def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
@@ -2687,3 +2645,10 @@ from hermes_cli.kanban_db_dispatch_crash import (
 
 # Sibling overflow module (imported last: it reaches back here late-bound via ``_kbd``).
 from hermes_cli.kanban_db_dispatch_overflow import _overflow_summary, _tick_spawn_budget
+
+# Sibling dispatch-caps module (imported last: it reaches back here late-bound via ``_kbd``).
+from hermes_cli.kanban_db_dispatch_caps import (
+    count_running_tasks,
+    derive_default_max_in_progress,
+    resolve_max_in_progress,
+)
