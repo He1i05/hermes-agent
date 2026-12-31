@@ -45,6 +45,16 @@ def _pm_generation_dirs(prefixes) -> set[Path]:
     return found
 
 
+def _checkout_git_dir(repo_root: Path) -> Path:
+    """``repo_root``'s git dir: ``<repo>/.git``, or the gitdir a linked worktree's ``.git`` file names."""
+    dot_git = repo_root / ".git"
+    if dot_git.is_file():
+        text = dot_git.read_text(encoding="utf-8-sig").strip()
+        if text.startswith("gitdir:"):
+            return (repo_root / text[len("gitdir:"):].strip()).resolve()
+    return dot_git.resolve()
+
+
 _INTERPRETER_PREFIXES = tuple({
     Path(p).resolve() for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)
 } | {
@@ -62,8 +72,10 @@ _INTERPRETER_PREFIXES = tuple({
     # The default install checks the repo out INSIDE the home (install.sh:
     # INSTALL_DIR=$HERMES_HOME/hermes-agent). Reading test data, sources for tracebacks, or the
     # checkout's own .venv is not Hermes state; without this every run from a default install
-    # trips on its first traceback.
+    # trips on its first traceback. A linked worktree's gitdir is the checkout's own .git too
+    # (interrupted-pull marker probes it at import), just outside the worktree root.
     Path(__file__).resolve().parent.parent,
+    _checkout_git_dir(Path(__file__).resolve().parent.parent),
 })
 # The same prefixes as plain strings for the check() fast path. PurePath comparison folds case on
 # Windows; ``os.path.normcase`` (identity on POSIX) reproduces that for string compares. Prefixes

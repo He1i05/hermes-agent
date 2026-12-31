@@ -87,6 +87,7 @@ has a CLI flag on ``scripts/session_store_retention.py``)::
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -1071,11 +1072,38 @@ def _backup_integrity(path: Path) -> str:
         conn.close()
 
 
-def _safe_glob(base: Path, pattern: str) -> list[Path]:
+_ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR)
+
+
+def _profile_backup_candidates(base: Path, name: str) -> tuple[list[tuple[float, Path]], list[str]]:
+    """Candidate ``(mtime, state.db)`` copies under one backup root, plus unreadable paths.
+
+    The fleet snapshot layout is ``<snapshot>/hermes/profiles/<name>/state.db``,
+    where ``<snapshot>`` is a dated directory (``<root>/<YYYY-MM-DD>``), the
+    ``latest`` symlink beside it, or the root itself when ``profile_backup_paths``
+    names a snapshot directory.  The root is listed with ``os.scandir`` rather
+    than ``Path.glob`` so an unreachable mount (EIO/ESTALE/EACCES) is reported
+    instead of silently reading as "no backup": glob swallows ``OSError``.
+    Dot-prefixed entries (``.staging``, ``.partial-*``) are not snapshots, as
+    under the old glob.  A path that simply does not exist is not an error.
+    """
     try:
-        return list(base.glob(pattern))
-    except OSError:
-        return []
+        entries = list(os.scandir(base))
+    except OSError as exc:
+        if exc.errno in _ABSENT_ERRNOS:
+            return [], []
+        return [], [f"{base}: {type(exc).__name__}: {exc}"]
+    snapshots = [base] + [Path(entry.path) for entry in entries if not entry.name.startswith(".")]
+    candidates: list[tuple[float, Path]] = []
+    unreadable: list[str] = []
+    for snapshot in snapshots:
+        path = snapshot / "hermes" / "profiles" / name / "state.db"
+        try:
+            candidates.append((path.stat().st_mtime, path))
+        except OSError as exc:
+            if exc.errno not in _ABSENT_ERRNOS:
+                unreadable.append(f"{path}: {type(exc).__name__}: {exc}")
+    return candidates, unreadable
 
 
 def _profile_manifest_entry(backup_path: Path, name: str) -> Mapping[str, Any] | None:
@@ -1124,29 +1152,34 @@ def profile_backup_gate(
     """Find the newest attested off-SD Layer-2 snapshot copy for a profile store.
 
     The copy must be under ``profile_backup_paths`` at
-    ``<snapshot>/hermes/profiles/<name>/state.db``, fresh within
-    ``profile_backup_max_age_hours`` from its manifest ``carried_at_epoch``
-    (file mtime fallback), and attested by its ``PROFILE-STORES.json`` entry:
-    a carried status, ``quick_check == "ok"`` and ``dst_bytes`` equal to the
-    file size.  An unreadable manifest falls back to a direct ``quick_check``
-    on the copy; any other gap fails closed with a coded reason.
+    ``<snapshot>/hermes/profiles/<name>/state.db`` — ``<snapshot>`` is a dated
+    directory, the ``latest`` symlink beside it, or the root itself — fresh
+    within ``profile_backup_max_age_hours`` from its manifest
+    ``carried_at_epoch`` (file mtime fallback), and attested by its
+    ``PROFILE-STORES.json`` entry: a carried status, ``quick_check == "ok"`` and
+    ``dst_bytes`` equal to the file size.  An unreadable manifest falls back to
+    a direct ``quick_check`` on the copy; a root or copy that cannot be read
+    fails closed as ``profile_backup_unreadable``; any other gap fails closed
+    with a coded reason.
     """
     if not gate_policy.enabled:
         return BackupGateResult(checked=False, ok=True, reason="gate disabled by policy")
     now = time.time() if now is None else now
     newest: tuple[float, Path] | None = None
+    unreadable: list[str] = []
     for root in gate_policy.profile_backup_paths:
         base = Path(root).expanduser()
-        for pattern in (f"latest/hermes/profiles/{target.name}/state.db",
-                        f"*/hermes/profiles/{target.name}/state.db"):
-            for path in _safe_glob(base, pattern):
-                try:
-                    mtime = path.stat().st_mtime
-                except OSError:
-                    continue
-                if newest is None or mtime > newest[0]:
-                    newest = (mtime, path)
+        candidates, root_errors = _profile_backup_candidates(base, target.name)
+        unreadable.extend(root_errors)
+        for mtime, path in candidates:
+            if newest is None or mtime > newest[0]:
+                newest = (mtime, path)
     if newest is None:
+        if unreadable:
+            return BackupGateResult(
+                checked=True, ok=False,
+                reason=f"profile_backup_unreadable: cannot read backup copy for profile "
+                       f"{target.name!r} ({'; '.join(unreadable)})")
         return BackupGateResult(
             checked=True, ok=False,
             reason=f"profile_backup_missing: no state.db for profile {target.name!r} under "

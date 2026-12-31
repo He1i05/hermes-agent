@@ -379,7 +379,16 @@ def _profile_backup(root: Path, name: str, *, epoch: float, status: str = "carri
                     quick_check: str | None = "ok", dst_bytes: int | None = None,
                     make_db: bool = True) -> Path:
     """Write ``<root>/latest/hermes/profiles/<name>/state.db`` + ``PROFILE-STORES.json``."""
-    snap = root / "latest" / "hermes" / "profiles"
+    return _snapshot_profile_backup(root / "latest", name, epoch=epoch, status=status,
+                                    quick_check=quick_check, dst_bytes=dst_bytes,
+                                    make_db=make_db)
+
+
+def _snapshot_profile_backup(snapshot: Path, name: str, *, epoch: float, status: str = "carried",
+                             quick_check: str | None = "ok", dst_bytes: int | None = None,
+                             make_db: bool = True) -> Path:
+    """Write ``<snapshot>/hermes/profiles/<name>/state.db`` + ``PROFILE-STORES.json``."""
+    snap = snapshot / "hermes" / "profiles"
     db_path = snap / name / "state.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     db_path.unlink(missing_ok=True)
@@ -456,6 +465,92 @@ def test_profile_backup_gate_rejects_missing_stale_unattested_and_size_mismatch(
     (root / "latest" / "hermes" / "profiles" / "PROFILE-STORES.json").unlink()
     direct = profile_backup_gate(target, policy, now=NOW)
     assert direct.ok is True and direct.reason == "manifest_unreadable_quick_check"
+
+
+def test_profile_backup_gate_discovers_symlinked_latest_and_dated_snapshots(tmp_path: Path):
+    """The fleet layout: dated snapshot + ``latest`` symlink, and a dated root alone."""
+    target = _profile_target(tmp_path)
+    root = tmp_path / "backups"
+    dated = root / "2026-12-30"
+    _snapshot_profile_backup(dated, "builder", epoch=NOW - 3600.0)
+    (root / "latest").symlink_to(dated, target_is_directory=True)
+    policy = StoreBackupGatePolicy(profile_backup_paths=(str(root),))
+
+    linked = profile_backup_gate(target, policy, now=NOW)
+    assert linked.checked is True and linked.ok is True
+    assert linked.integrity == "ok"
+    assert linked.path and linked.path.endswith("profiles/builder/state.db")
+
+    (root / "latest").unlink()
+    dated_only = profile_backup_gate(target, policy, now=NOW)
+    assert dated_only.ok is True and dated_only.integrity == "ok"
+
+
+def test_profile_backup_gate_discovers_a_snapshot_root_directory(tmp_path: Path):
+    """``profile_backup_paths`` may name a snapshot dir itself (no latest/date wrapper)."""
+    target = _profile_target(tmp_path)
+    root = tmp_path / "backups"
+    _snapshot_profile_backup(root, "builder", epoch=NOW - 3600.0)
+    gate = profile_backup_gate(
+        target, StoreBackupGatePolicy(profile_backup_paths=(str(root),)), now=NOW)
+    assert gate.checked is True and gate.ok is True
+    assert gate.integrity == "ok"
+
+
+def test_profile_backup_gate_missing_profile_under_readable_root_fails_closed(tmp_path: Path):
+    target = _profile_target(tmp_path)
+    root = tmp_path / "backups"
+    _snapshot_profile_backup(root / "latest", "scout", epoch=NOW - 3600.0)
+    gate = profile_backup_gate(
+        target, StoreBackupGatePolicy(profile_backup_paths=(str(root),)), now=NOW)
+    assert gate.checked is True and gate.ok is False
+    assert gate.reason.startswith("profile_backup_missing")
+
+
+def test_profile_backup_gate_reports_unreadable_root_instead_of_missing(tmp_path: Path, monkeypatch):
+    """An unreachable backup mount fails closed with its own reason, not 'missing'."""
+    import errno
+
+    from hermes_cli import session_store_retention as retention
+
+    target = _profile_target(tmp_path)
+    root = tmp_path / "backups"
+    root.mkdir()
+    real_scandir = os.scandir
+
+    def failing_scandir(path="."):
+        if Path(path) == root:
+            raise OSError(errno.EIO, "backup host unreachable")
+        return real_scandir(path)
+
+    monkeypatch.setattr(retention.os, "scandir", failing_scandir)
+    gate = profile_backup_gate(
+        target, StoreBackupGatePolicy(profile_backup_paths=(str(root),)), now=NOW)
+    assert gate.checked is True and gate.ok is False
+    assert gate.reason.startswith("profile_backup_unreadable")
+    assert str(root) in gate.reason
+
+
+def test_profile_backup_gate_reports_unreadable_copy_instead_of_missing(tmp_path: Path):
+    """A copy whose metadata cannot be read fails closed as unreadable, not missing.
+
+    A ``state.db`` symlink loop (ELOOP) stands in for a mount whose directory
+    reads fail: the old glob discovery swallowed the stat error and reported
+    ``profile_backup_missing``.
+    """
+    target = _profile_target(tmp_path)
+    root = tmp_path / "backups"
+    dated = root / "2026-12-30"
+    _snapshot_profile_backup(dated, "builder", epoch=NOW - 3600.0)
+    db_path = dated / "hermes" / "profiles" / "builder" / "state.db"
+    db_path.unlink()
+    db_path.symlink_to(db_path)
+    (root / "latest").symlink_to(dated, target_is_directory=True)
+    gate = profile_backup_gate(
+        target, StoreBackupGatePolicy(profile_backup_paths=(str(root),)), now=NOW)
+    assert gate.checked is True and gate.ok is False
+    assert gate.reason.startswith("profile_backup_unreadable")
+    assert str(db_path) in gate.reason
 
 
 def test_gate_disabled_by_policy_is_not_a_refusal(tmp_path: Path):
