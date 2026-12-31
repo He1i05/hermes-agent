@@ -72,7 +72,9 @@ _INTERPRETER_PREFIXES = tuple({
     # The default install checks the repo out INSIDE the home (install.sh:
     # INSTALL_DIR=$HERMES_HOME/hermes-agent). Reading test data, sources for tracebacks, or the
     # checkout's own .venv is not Hermes state; without this every run from a default install
-    # trips on its first traceback. A linked worktree's gitdir is the checkout's own .git too
+    # trips on its first traceback. The sibling payload manifest the install reads
+    # (<repo>/../manifest.json) is exempt for reads only; see _PAYLOAD_MANIFEST_PROBES.
+    # A linked worktree's gitdir is the checkout's own .git too
     # (interrupted-pull marker probes it at import), just outside the worktree root.
     Path(__file__).resolve().parent.parent,
     _checkout_git_dir(Path(__file__).resolve().parent.parent),
@@ -82,6 +84,14 @@ _INTERPRETER_PREFIXES = tuple({
 # resolve once at import, as before: they are fixed for the process lifetime.
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
+# The sealed-payload manifest probe beside the checkout: the default install checks the repo
+# out INSIDE the home (install.sh: INSTALL_DIR=$HERMES_HOME/hermes-agent), so
+# pm.environments._payload_manifest probes <repo>/../manifest.json. Reading that one install
+# metadata file is not Hermes user state; writes stay refused.
+_PAYLOAD_MANIFEST_PROBES = frozenset({
+    _normcase(os.path.realpath(os.fspath(
+        Path(__file__).resolve().parent.parent.parent / "manifest.json"))),
+})
 
 
 def _within(path: str, prefix: str) -> bool:
@@ -127,6 +137,8 @@ class HomeIOGuard:
                     raise AssertionError("TEST BUG: untracked dir_fd in guarded filesystem I/O")
                 candidate = os.path.join(os.fspath(parent), candidate)
             absolute = _normcase(os.path.abspath(candidate))
+            if not destructive and absolute in _PAYLOAD_MANIFEST_PROBES:
+                return
             # /proc/<pid>/fd/N is descriptor inspection (deleted-WAL holder scans stat the magic
             # link to compare inode identity); resolving it names whatever file that fd holds,
             # which is not I/O against the home.
@@ -161,6 +173,8 @@ class HomeIOGuard:
                     self.refuse(value)
             if resolved is None:
                 resolved = _normcase(os.path.realpath(absolute))
+            if not destructive and resolved in _PAYLOAD_MANIFEST_PROBES:
+                return
             if metadata and resolved in roots:
                 return
             # A fixture symlink to the running interpreter resolves into its installation.

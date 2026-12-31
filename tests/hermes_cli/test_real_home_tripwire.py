@@ -250,6 +250,24 @@ def test_checkout_inside_a_guarded_root_is_not_hermes_state():
         guard.check(PROJECT_ROOT.parent / "config.yaml")
 
 
+def test_payload_manifest_probe_beside_the_checkout_is_read_only_exempt():
+    """The default install checks the repo out INSIDE the home (install.sh:
+    INSTALL_DIR=$HERMES_HOME/hermes-agent), so ``pm.environments._payload_manifest`` probes
+    ``<repo-root>/../manifest.json`` — the sealed-payload manifest beside the checkout. That
+    install-metadata probe is exempt for non-destructive reads/metadata only: a destructive
+    open of the same path and any sibling path (``config.yaml``) stay refused."""
+    from tests.home_io_guard import HomeIOGuard
+
+    guard = HomeIOGuard(lambda: [PROJECT_ROOT.parent])
+    manifest = PROJECT_ROOT.parent / "manifest.json"
+    guard.check(manifest)
+    guard.check(manifest, metadata=True)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(manifest, destructive=True)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(PROJECT_ROOT.parent / "config.yaml")
+
+
 @pytest.mark.parametrize("kind", ["environments", "test-environment"])
 def test_pm_generation_dir_around_the_running_venv_is_the_interpreter(tmp_path, kind):
     """scripts/run_tests.sh runs ``<home>/installs/<key>/<kind>/<gen>/venv`` with HOME pointed at the
