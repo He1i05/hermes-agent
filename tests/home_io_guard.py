@@ -118,24 +118,36 @@ class HomeIOGuard:
         self.checking = threading.local()
         self.directories: dict[int, Path] = {}
 
+    def _candidate_path(self, value, dir_fd):
+        """The filesystem path *value* names: ``~`` expanded, and a relative path resolved
+        against its tracked ``dir_fd``."""
+        candidate = _uri_path(os.fsdecode(value))
+        if candidate.startswith("~"):
+            # A test may have patched Path.expanduser to fail; the guard must not
+            # turn that into its own crash — the unexpanded path is checked instead.
+            try:
+                candidate = os.fspath(Path(candidate).expanduser())
+            except Exception:
+                pass
+        if dir_fd is not None and not os.path.isabs(candidate):
+            parent = self.directories.get(dir_fd)
+            if parent is None:
+                raise AssertionError("TEST BUG: untracked dir_fd in guarded filesystem I/O")
+            candidate = os.path.join(os.fspath(parent), candidate)
+        return candidate
+
+    def _refuse_under_roots(self, value, path, roots):
+        """Refuse *value* when *path* is one of the protected *roots* or inside one."""
+        for root in roots:
+            if _within(path, root):
+                self.refuse(value)
+
     def check(self, value, *, dir_fd=None, metadata=False, destructive=False):
         if value is None or isinstance(value, int) or getattr(self.checking, "active", False):
             return
         self.checking.active = True
         try:
-            candidate = _uri_path(os.fsdecode(value))
-            if candidate.startswith("~"):
-                # A test may have patched Path.expanduser to fail; the guard must not
-                # turn that into its own crash — the unexpanded path is checked instead.
-                try:
-                    candidate = os.fspath(Path(candidate).expanduser())
-                except Exception:
-                    pass
-            if dir_fd is not None and not os.path.isabs(candidate):
-                parent = self.directories.get(dir_fd)
-                if parent is None:
-                    raise AssertionError("TEST BUG: untracked dir_fd in guarded filesystem I/O")
-                candidate = os.path.join(os.fspath(parent), candidate)
+            candidate = self._candidate_path(value, dir_fd)
             absolute = _normcase(os.path.abspath(candidate))
             if not destructive and absolute in _PAYLOAD_MANIFEST_PROBES:
                 return
@@ -168,9 +180,7 @@ class HomeIOGuard:
                     return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
-            for root in roots:
-                if _within(absolute, root):
-                    self.refuse(value)
+            self._refuse_under_roots(value, absolute, roots)
             if resolved is None:
                 resolved = _normcase(os.path.realpath(absolute))
             if not destructive and resolved in _PAYLOAD_MANIFEST_PROBES:
@@ -181,9 +191,7 @@ class HomeIOGuard:
             for prefix in _INTERPRETER_PREFIX_STRS:
                 if _within(resolved, prefix):
                     return
-            for root in roots:
-                if _within(resolved, root):
-                    self.refuse(value)
+            self._refuse_under_roots(value, resolved, roots)
         finally:
             self.checking.active = False
 
