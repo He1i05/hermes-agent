@@ -144,6 +144,15 @@ class DispatchResult:
     (:mod:`hermes_cli.kanban_db_deploy_tree`). The run is closed
     ``spawn_failed``/``infrastructure`` (no retry budget spent) and the card is
     blocked ``needs_input`` until a human restores the tree."""
+    worktree_checked_out: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, reason)`` parked BEFORE spawn because the card's ``wt/<task>``
+    branch is checked out in a worktree this resolution must not reuse (another
+    directory, a live Hermes session lock, or another live task's workspace —
+    :class:`hermes_cli.kanban_db_workspace.WorktreeBranchCheckedOut`, reason
+    ``worktree_branch_checked_out``). The run is closed ``spawn_failed``/
+    ``infrastructure`` (no retry budget spent — never a ``gave_up``) and the card
+    is blocked ``needs_input`` until a human frees the checkout or corrects
+    ``workspace_path``."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -1756,73 +1765,6 @@ def dispatch_once(
     return result
 
 
-def _apply_deploy_tree_gate(
-    conn: sqlite3.Connection, claimed: Task, workspace: Path, result: DispatchResult, *,
-    lane: str, failure_limit: int,
-) -> bool:
-    """Deploy-tree precondition: a card that can write to the install tree systemd
-    runs must not spawn while that tree is off-lane or dirty — the worker would
-    serve unreviewed WIP to every newly spawned process (incident 2026-11-10).
-    A refusal is booked ``infrastructure`` so the card keeps its retry budget
-    (the cause is the host's tree, not the card) and blocked ``needs_input`` so
-    only a human clears it, after restoring the checkout. The escape hatch
-    covers a repair card: it logs which tree state it overrode.
-
-    Returns True when the spawn may proceed.
-    """
-    deploy_reason = _kbdt.deploy_tree_precondition(claimed, str(workspace), retries=2)
-    deploy_bypass = (
-        _kbdt.deploy_tree_bypass(claimed, str(workspace), reason=deploy_reason)
-        if deploy_reason is not None else None
-    )
-    if deploy_bypass is not None:
-        with _kb.write_txn(conn):
-            _kb._append_event(conn, claimed.id, "deploy_tree_bypassed", deploy_bypass)
-        _kb._log.warning(
-            "kanban dispatcher: deploy-tree precondition BYPASSED for %s (%s overrides %s)",
-            claimed.id, deploy_bypass.get("via"), deploy_reason,
-        )
-        return True
-    if deploy_reason is None:
-        return True
-    _kb._log.warning(
-        "kanban dispatcher: refusing to spawn %s: %s", claimed.id, deploy_reason,
-    )
-    _record_task_failure(
-        conn, claimed.id, deploy_reason,
-        outcome="spawn_failed", failure_limit=failure_limit,
-        release_claim=True, end_run=True, infrastructure=True,
-    )
-    result.deploy_tree_refused.append((claimed.id, deploy_reason))
-    if _kbdt.deploy_tree_reason_is_transient(deploy_reason):
-        # The probe could not READ the tree — that is a host condition, not evidence the card
-        # may not spawn. Book it infrastructure (no retry budget spent) and leave the card
-        # retryable: `check_respawn_guard` re-spaces it. A sticky `needs_input` here parked a
-        # scratch-only card for 16 s of host load (t_73238712) and stayed until a human looked.
-        _kb._log.warning(
-            "kanban dispatcher: deploy-tree probe unreadable for %s; leaving it retryable",
-            claimed.id,
-        )
-        return False
-    if lane == "review":
-        # A reviewer run's retry phase is `review`, which block_task only
-        # leaves alone; park it in `ready` so the sticky block lands here too.
-        with _kb.write_txn(conn):
-            conn.execute(
-                "UPDATE tasks SET status = 'ready' WHERE id = ? AND status = 'review'",
-                (claimed.id,),
-            )
-    _kb.block_task(
-        conn, claimed.id,
-        reason=(
-            f"{deploy_reason}; restore the deploy checkout to the newest carry/* "
-            "lane with an empty porcelain before unblocking"
-        ),
-        kind="needs_input",
-    )
-    return False
-
-
 def _skip_unknown_profile(
     conn: sqlite3.Connection, task_id: str, assignee: str, result: DispatchResult, *, dry_run: bool,
 ) -> bool:
@@ -1991,9 +1933,16 @@ def _dispatch_lane_task(
     try:
         resolved_branch_name = None
         if claimed.workspace_kind == "worktree":
-            workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
+            workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(
+                claimed, board=board, conn=conn
+            )
         else:
             workspace = _kbw.resolve_workspace(claimed, board=board)
+    except _kbw.WorktreeBranchCheckedOut as exc:
+        _drop_lease()
+        return _park_checked_out_worktree(
+            conn, claimed, exc, result, lane=lane, failure_limit=failure_limit,
+        )
     except Exception as exc:
         _drop_lease()
         return _fail_claimed_spawn(
@@ -2651,4 +2600,10 @@ from hermes_cli.kanban_db_dispatch_caps import (
     count_running_tasks,
     derive_default_max_in_progress,
     resolve_max_in_progress,
+)
+
+# Sibling pre-spawn park module (imported last: it reaches back here late-bound via ``_kbd``).
+from hermes_cli.kanban_db_dispatch_park import (
+    _apply_deploy_tree_gate,
+    _park_checked_out_worktree,
 )

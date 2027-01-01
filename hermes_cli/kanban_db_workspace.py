@@ -18,7 +18,11 @@ from typing import Optional
 from typing import TYPE_CHECKING
 import contextlib
 
-from hermes_cli.worktree_ops import _cleanup_failed_worktree_add, release_lsp_clients
+from hermes_cli.worktree_ops import (
+    _cleanup_failed_worktree_add,
+    _worktree_lock_is_live,
+    release_lsp_clients,
+)
 from utils.git import run_git
 
 if TYPE_CHECKING:
@@ -751,6 +755,92 @@ def _is_linked_worktree_checkout(path: Path) -> bool:
     )
 
 
+class WorktreeBranchCheckedOut(RuntimeError):
+    """The card's branch is checked out in a worktree this resolution must not reuse.
+
+    ``reason`` is the stable token the dispatcher keys on: a branch another owner holds is a
+    board/host state, not a card defect, so the card is parked WITHOUT spending its spawn-failure
+    budget (two budgeted failures on this condition gave up ``t_0d7cad9e`` with its review never
+    run).
+    """
+
+    reason = "worktree_branch_checked_out"
+
+    def __init__(self, branch_name: str, path: Path, *, owner: str):
+        self.branch_name = branch_name
+        self.path = path
+        self.owner = owner
+        super().__init__(
+            f"{self.reason}: branch {branch_name!r} is checked out at {path} ({owner})"
+        )
+
+
+def _worktree_list_branch_paths(repo_root: Path) -> Optional[dict[str, Path]]:
+    """``branch name -> checkout path`` from ``git worktree list --porcelain``.
+
+    ``None`` when the listing cannot be read: the caller then loses only the lookup and keeps the
+    old path-guess behaviour, never an invented reuse. A card's worktree can live outside
+    ``<repo>/.worktrees`` (``<home>/tmp-worktrees/<task-id>`` is a layout workers use when a test
+    under the deploy tree trips ``home_io_guard``), so the target path alone cannot tell whether
+    ``git worktree add`` will be refused.
+    """
+    try:
+        result = _git(repo_root, "worktree", "list", "--porcelain", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    paths: dict[str, Path] = {}
+    current: Optional[Path] = None
+    for raw in (result.stdout or "").splitlines():
+        line = raw.strip()
+        if line.startswith("worktree "):
+            current = Path(line[len("worktree "):].strip())
+        elif line.startswith("branch refs/heads/") and current is not None:
+            paths.setdefault(line[len("branch refs/heads/"):].strip(), current)
+        elif not line:
+            current = None
+    return paths
+
+
+def _worktree_for_branch(repo_root: Path, branch_name: str) -> Optional[Path]:
+    """Where *branch_name* is checked out right now, or ``None`` (also when unreadable)."""
+    listed = _worktree_list_branch_paths(repo_root)
+    return None if listed is None else listed.get(branch_name)
+
+
+def _branch_checkout_owner_reason(
+    repo_root: Path, path: Path, task: Task, conn: Optional[sqlite3.Connection] = None
+) -> Optional[str]:
+    """Why the existing checkout at *path* is NOT this card's to reuse (None = safe to reuse).
+
+    Reuse is safe for the card's OWN checkout: the canonical ``<root>/<task-id>`` layout both
+    ``<repo>/.worktrees/<task-id>`` and ``<home>/tmp-worktrees/<task-id>`` use, or a path the row
+    already records. Any other directory on the branch is someone else's working tree, and a
+    checkout a live Hermes session holds locked, or one another live task records as its
+    workspace, is an owner in flight — handing an autonomous worker that tree would collide with
+    uncommitted work.
+    """
+    try:
+        key = _path_key(path.resolve(strict=False))
+    except OSError:
+        return "path unresolvable"
+    recorded = str(getattr(task, "workspace_path", "") or "").strip()
+    if recorded and _path_key(Path(recorded).expanduser().resolve(strict=False)) == key:
+        return None
+    if path.name != task.id:
+        return f"checkout directory {path.name!r} is not task {task.id}"
+    if conn is not None:
+        try:
+            if _conn_uses_path(conn, task.id, key):
+                return "another live task records this workspace_path"
+        except sqlite3.Error:
+            pass  # an unreadable board cannot prove an owner; the path check still stands
+    if _worktree_lock_is_live(str(repo_root), str(path)) == "live":
+        return "worktree is locked by a live Hermes session"
+    return None
+
+
 def _nearest_existing_path(path: Path) -> Path:
     current = path
     while not current.exists() and current != current.parent:
@@ -1044,21 +1134,73 @@ def _materialize_worktree(repo_root: Path, target: Path, branch_name: str) -> No
         )
 
 
-def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
+def _reuse_worktree_for_branch(
+    repo_root: Path, target: Path, branch_name: str, task: Task,
+    conn: Optional[sqlite3.Connection],
+) -> Optional[Path]:
+    """Checkout to reuse for *branch_name* instead of adding at *target* (None = add at target).
+
+    Must be called while holding :func:`_worktree_add_slot`. ``git worktree add`` refuses a
+    branch that is already checked out; a card whose worktree was relocated off the
+    ``<repo>/.worktrees/<task-id>`` path (``<home>/tmp-worktrees/<task-id>`` is a standard
+    layout) keeps a stale ``workspace_path``, so the old code re-added at the stale target and
+    died with "already used by worktree" — a spawn_failed that burned the card's budget until
+    ``gave_up``. This returns the card's own existing checkout when safe, and raises
+    :class:`WorktreeBranchCheckedOut` when another owner holds it.
+    """
+    existing = _worktree_for_branch(repo_root, branch_name)
+    if existing is not None and not existing.exists():
+        # A registration whose directory was deleted without ``worktree prune`` still holds the
+        # branch; prune clears the stale admin entry so the branch can be checked out at target.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            _git(repo_root, "worktree", "prune", timeout=60)
+        existing = _worktree_for_branch(repo_root, branch_name)
+        if existing is not None and not existing.exists():
+            raise WorktreeBranchCheckedOut(
+                branch_name, existing, owner="stale registration that prune could not clear"
+            )
+    if existing is None or _path_key(existing.resolve(strict=False)) == _path_key(
+        target.resolve(strict=False)
+    ):
+        return None
+    unsafe = _branch_checkout_owner_reason(repo_root, existing, task, conn)
+    if unsafe is not None:
+        raise WorktreeBranchCheckedOut(branch_name, existing, owner=unsafe)
+    _kb._log.warning(
+        "kanban: task %s branch %s is already checked out at %s (target %s); reusing it",
+        task.id, branch_name, existing, target,
+    )
+    return existing
+
+
+def _ensure_git_worktree(
+    repo_root: Path, target: Path, branch_name: str,
+    *, task: Optional[Task] = None, conn: Optional[sqlite3.Connection] = None,
+) -> Path:
     """Materialize ``target`` as a linked git worktree under ``repo_root``.
 
     Creation is serialized per repository and its RESULT is validated: an add that exits 0 but
     leaves a tree without a usable index (an OS-level truncation, a killed sibling write) is
     swept and rebuilt once, and if it is still unready the caller gets an exception — never a
     checkout that reads as a 28 450-file deletion.
+
+    With *task* given, a branch already checked out elsewhere is reused instead of re-added (and
+    raises :class:`WorktreeBranchCheckedOut` when that checkout is another owner's); the caller
+    must use the returned path rather than assuming *target*.
     """
     target = target.expanduser()
     if _worktree_reusable(repo_root, target):
-        return
+        return target
     with _worktree_add_slot(repo_root):
         # Another process may have finished this very add while we waited for the slot.
         if _worktree_reusable(repo_root, target):
-            return
+            return target
+        if task is not None:
+            # Branch lookup under the same slot as the add: no sibling add can claim the branch
+            # between the lookup and ``git worktree add``.
+            reused = _reuse_worktree_for_branch(repo_root, target, branch_name, task, conn)
+            if reused is not None:
+                return reused
         failure: Optional[str] = None
         for _attempt in range(2):
             _materialize_worktree(repo_root, target, branch_name)
@@ -1066,7 +1208,7 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
                 target, repo_root=repo_root, freshly_created=True
             )
             if failure is None:
-                return
+                return target
             _kb._log.warning(
                 "kanban: worktree %s is not checkout-ready after `git worktree add` (%s); rebuilding",
                 target, failure,
@@ -1077,15 +1219,19 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
     )
 
 
+def _anchored_worktree(
+    repo_root: Path, task: Task, branch_name: str,
+    *, conn: Optional[sqlite3.Connection] = None,
+) -> tuple[Path, str]:
+    """Materialize the canonical ``<repo>/.worktrees/<task-id>`` worktree (or the branch's own)."""
+    target = repo_root / ".worktrees" / task.id
+    path = _ensure_git_worktree(repo_root, target, branch_name, task=task, conn=conn)
+    return path, branch_name
 
-def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple[Path, str]:
-    """Materialize the canonical ``<repo>/.worktrees/<task-id>`` worktree."""
-    target = repo_root / ".worktrees" / task_id
-    _ensure_git_worktree(repo_root, target, branch_name)
-    return target, branch_name
 
-
-def _resolve_worktree_workspace_ungated(task: Task, *, board: Optional[str] = None) -> tuple[Path, str]:
+def _resolve_worktree_workspace_ungated(
+    task: Task, *, board: Optional[str] = None, conn: Optional[sqlite3.Connection] = None,
+) -> tuple[Path, str]:
     """Resolve + materialize a linked git worktree for ``task``. With no
     ``task.workspace_path`` the anchor is the board's ``default_workdir`` so
     every worktree lands under a board-owned repo (``<repo>/.worktrees/<id>``)
@@ -1114,7 +1260,7 @@ def _resolve_worktree_workspace_ungated(task: Task, *, board: Optional[str] = No
                 f"task {task.id} has workspace_kind=worktree but board "
                 f"{board_slug!r} default_workdir {board_default!r} is not inside a git repo"
             )
-        return _anchored_worktree(repo_root, task.id, branch_name)
+        return _anchored_worktree(repo_root, task, branch_name, conn=conn)
 
     requested = Path(task.workspace_path).expanduser()
     if not requested.is_absolute():
@@ -1150,15 +1296,17 @@ def _resolve_worktree_workspace_ungated(task: Task, *, board: Optional[str] = No
             if fallback_root is not None:
                 fallback = fallback_root / ".worktrees" / task.id
                 if _path_key(fallback.resolve(strict=False)) != _path_key(requested_resolved):
-                    _ensure_git_worktree(fallback_root, fallback, branch_name)
-                    return fallback.resolve(strict=False), branch_name
+                    landed = _ensure_git_worktree(
+                        fallback_root, fallback, branch_name, task=task, conn=conn
+                    )
+                    return landed.resolve(strict=False), branch_name
             # No repo to anchor a fallback on (or the occupied path IS this task's
             # own canonical worktree): keep the legacy reuse rather than fail dispatch.
             return requested_resolved, actual_branch or branch_name
 
     repo_root = _git_toplevel(requested)
     if repo_root is not None and _path_key(requested_resolved) == _path_key(repo_root):
-        return _anchored_worktree(repo_root, task.id, branch_name)
+        return _anchored_worktree(repo_root, task, branch_name, conn=conn)
 
     repo_root = _repo_root_for_worktree_target(requested.parent)
     if repo_root is None:
@@ -1166,21 +1314,25 @@ def _resolve_worktree_workspace_ungated(task: Task, *, board: Optional[str] = No
             f"task {task.id} worktree path {task.workspace_path!r} is not inside a git repo "
             "and does not point at a git repo root"
         )
-    _ensure_git_worktree(repo_root, requested, branch_name)
-    return requested, branch_name
+    landed = _ensure_git_worktree(repo_root, requested, branch_name, task=task, conn=conn)
+    return landed, branch_name
 
 
-def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> tuple[Path, str]:
+def _resolve_worktree_workspace(
+    task: Task, *, board: Optional[str] = None, conn: Optional[sqlite3.Connection] = None,
+) -> tuple[Path, str]:
     """Resolve + materialize a worktree, and refuse to hand out an unready one.
 
-    The single choke point for the five hand-off returns in
+    The single choke point for the six hand-off returns in
     :func:`_resolve_worktree_workspace_ungated` (anchored add, caller-named reuse, fallback add,
-    legacy reuse). A checkout without a usable index reports every tracked file of HEAD as a
-    staged deletion — a worker must never receive one, however it came to exist. A poisoned tree
-    of this repo is swept and rebuilt once (its branch may carry work, so it is kept); anything
-    else fails closed to the dispatcher's ``spawn_failed`` path.
+    legacy reuse, branch-checkout reuse). A checkout without a usable index reports every tracked
+    file of HEAD as a staged deletion — a worker must never receive one, however it came to
+    exist. A poisoned tree of this repo is swept and rebuilt once (its branch may carry work, so
+    it is kept); a branch another owner holds raises :class:`WorktreeBranchCheckedOut` (the
+    dispatcher parks that without spending the card's failure budget); anything else fails closed
+    to the dispatcher's ``spawn_failed`` path.
     """
-    path, branch = _resolve_worktree_workspace_ungated(task, board=board)
+    path, branch = _resolve_worktree_workspace_ungated(task, board=board, conn=conn)
     reason = _worktree_checkout_ready(path)
     if reason is None:
         return path, branch
