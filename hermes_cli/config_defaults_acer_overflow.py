@@ -47,7 +47,7 @@ ACER_OVERFLOW_DEFAULTS: dict[str, Any] = {
     # Acer-side capacity gates from the probe sample (0 disables).
     "acer_min_mem_available_mb": 1536,
     "acer_max_load_per_core": 1.0,
-    # Acquire the exclusive /run/lock/acer-hermes-job.lock lease per routed card.
+    # Acquire the exclusive /run/acer-hermes/acer-hermes-job.lock lease per routed card.
     "admission_lock": True,
     # Require the Acer's acer-ssh.slice and user bus before routing (staged false until the
     # host is provisioned).

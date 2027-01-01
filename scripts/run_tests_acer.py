@@ -172,7 +172,7 @@ def acer_probe(
     ``/run/lock/acer-hermes.lock`` with ``sudo -n flock`` as the SSH user, and under
     ``NoNewPrivileges=yes`` on the Acer that sudo is refused, so the field reads ``no`` even on
     an idle host (verified live 2026-12-29). The exclusive admission lock
-    (``/run/lock/acer-hermes-job.lock``) is tested authoritatively by the first
+    (``/run/acer-hermes/acer-hermes-job.lock``) is tested authoritatively by the first
     ``acer-run exec --wait-lock 0``: exit 75 signals busy and the session latches ``acer-busy``.
     """
     binary = acer_bin(env)

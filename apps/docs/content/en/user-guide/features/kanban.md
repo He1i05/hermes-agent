@@ -1309,7 +1309,7 @@ before the local cap is compared.
 | `kanban.acer_overflow.tunnel_connect_timeout_seconds` | `4.0` (clamped `0.5..10`) | `ConnectTimeout` for the tunnel endpoint. |
 | `kanban.acer_overflow.acer_min_mem_available_mb` | `1536` (clamped `0..6144`, `0` disables) | Acer `MemAvailable` floor from the probe sample before routing. |
 | `kanban.acer_overflow.acer_max_load_per_core` | `1.0` (clamped `0..8`, `0` disables) | Acer `load1 / nproc` ceiling from the probe sample. |
-| `kanban.acer_overflow.admission_lock` | `true` | Take the exclusive Acer job lock (`/run/lock/acer-hermes-job.lock`) lease per routed card and hold the shared idle-poweroff lock for the same interval. Strict bool (default on). |
+| `kanban.acer_overflow.admission_lock` | `true` | Take the exclusive Acer job lock (`/run/acer-hermes/acer-hermes-job.lock`) lease per routed card and hold the shared idle-poweroff lock for the same interval. Strict bool (default on). |
 | `kanban.acer_overflow.acer_ssh_slice` | `false` | Require the Acer's `acer-ssh.slice` and user bus before routing (`slice_present`/`bus_present` from the probe). Strict bool; staged `false` until the host is provisioned. |
 | `kanban.acer_overflow.acer_memory_mb` | `3072` (clamped `512..3584`) | Per-command scope `MemoryMax` recorded for the Acer shim limits file. |
 | `kanban.acer_overflow.acer_cpu_quota` | `150` (clamped `25..400`) | Per-command scope `CPUQuota%` recorded for the Acer shim limits file. |
@@ -1389,7 +1389,8 @@ preflight gate is skipped, so a tunnel-only outage never writes `ssh_fallback_lo
 offloads the card back to the Pi.
 
 **Admission lease.** With `admission_lock: true` a routed card also takes the exclusive
-`/run/lock/acer-hermes-job.lock` (the same inode `acer-run` jobs lock) plus the shared idle
+`/run/acer-hermes/acer-hermes-job.lock` (the same inode `acer-run` jobs lock; the legacy
+`/run/lock/acer-hermes-job.lock` is a root-owned symlink to it) plus the shared idle
 poweroff lock, held by a detached Acer-side `sleep` token (`hermes-acr-<task>-<stamp>`) for the
 effective TTL. Contention defers the card as `acer_overflow_deferred` with reason
 `admission-lock-busy` (non-failing, retried next tick); the lease is released on every pre-spawn

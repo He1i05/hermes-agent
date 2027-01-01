@@ -952,7 +952,7 @@ def test_admission_lease_acquire_busy_release_sweep(
     assert lease.acquired is True and lease.token.startswith("hermes-acr-t_lease-")
     assert lease.expires_at == 5000 + 14400
     acquire_cmd = calls[-1][-1]
-    assert "8</run/lock/acer-hermes-job.lock" in acquire_cmd
+    assert "8</run/acer-hermes/acer-hermes-job.lock" in acquire_cmd
     assert "flock -x -n -E 75" in acquire_cmd
     assert "9>>/run/lock/acer-hermes.lock" in acquire_cmd and "flock -s -n 9" in acquire_cmd
     assert f"exec -a {lease.token} sleep 14400" in acquire_cmd
@@ -980,7 +980,7 @@ def test_admission_lease_acquire_busy_release_sweep(
     assert acer.release_acer_lease(cfg, task_id="t_lease") is True
     release_cmd = calls[-1][-1]
     assert "pkill -f '[h]ermes-acr-t_lease-" in release_cmd
-    assert "flock -x -n /run/lock/acer-hermes-job.lock true" in release_cmd
+    assert "flock -x -n /run/acer-hermes/acer-hermes-job.lock true" in release_cmd
     assert "t_lease" not in acer.read_leases(cfg)
 
     # --- sweep: done card, moved run and expired TTL released; live matching run kept ---

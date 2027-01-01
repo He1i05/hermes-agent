@@ -99,7 +99,10 @@ _DEFAULT_LAN_HOST = "192.168.8.231"
 _LAN_HOST_RE = re.compile(r"^[A-Za-z0-9.:-]+$")
 _AVAILABILITY_SCHEMA = 2
 # The Acer locks shared with ``acer-run``/``acer-hermes-job.sh`` (design §3.2).
-_LOCK_ADMISSION = "/run/lock/acer-hermes-job.lock"
+# The admission lock lives in the root-owned non-sticky /run/acer-hermes dir so
+# fs.protected_regular=2 never blocks root's O_CREAT open; /run/lock/acer-hermes-job.lock
+# stays a root-owned symlink to it for older consumers (card t_a416bd71).
+_LOCK_ADMISSION = "/run/acer-hermes/acer-hermes-job.lock"
 _LOCK_SHARED = "/run/lock/acer-hermes.lock"
 _LOCK_CONTENTION_EXIT = 75
 _LEASE_TOKEN_PREFIX = "hermes-acr-"
@@ -619,7 +622,7 @@ _PROBE_COMMAND = (
     '"$(awk \'$1=="MemAvailable:"{print int($2/1024)}\' /proc/meminfo)" '
     '"$(cut -d\' \' -f1 /proc/loadavg)" '
     '"$(nproc)" '
-    '"$(flock -x -n /run/lock/acer-hermes-job.lock true >/dev/null 2>&1 && echo 1 || echo 0)" '
+    '"$(flock -x -n ' + _LOCK_ADMISSION + ' true >/dev/null 2>&1 && echo 1 || echo 0)" '
     '"$(test -f /etc/systemd/user/acer-ssh.slice && echo 1 || echo 0)" '
     '"$(test -S /run/user/1001/bus && echo 1 || echo 0)"'
 )
