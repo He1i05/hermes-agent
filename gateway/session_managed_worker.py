@@ -1174,14 +1174,14 @@ async def _pump(authority, ref, row, worker, process, scope):
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
                 continue
-            if kind == 'delta' and set(frame) == {'type': 'text'} and isinstance(frame['text'], str):
+            if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
                 authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
                 continue
             if publish_worker_tool_event(authority, ref.session_id, row['generation'], frame):
                 continue
             if _schedule_outcome_frame(authority, ref, row, frame):
                 continue
-            if kind == 'result' and set(frame) == {'type': 'result'} and accepted is None:
+            if kind == 'result' and set(frame) == {'type', 'result'} and accepted is None:
                 try:
                     accepted, usage = accept_result(frame['result'])
                 except ValueError as exc:
